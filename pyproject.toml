@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "turboquant-qnn"
+version = "0.1.0"
+description = "CPU reference implementation for a Qualcomm-oriented TurboQuant KV cache"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+hf = ["transformers>=5.0"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+
