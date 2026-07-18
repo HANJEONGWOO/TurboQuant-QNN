@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "status": "smoke-only",
+  "measured_at": "2026-07-17T18:13:48+09:00",
+  "quality_approved": false,
+  "quality_note": "The built-in 57-token text validates 8B BF16/CUDA loading and a compressed past-cache path; it is not a representative perplexity gate.",
+  "provenance": {
+    "model_id": "Qwen/Qwen3-8B",
+    "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "model_parameter_count": 8190735360,
+    "model_dtype": "bfloat16",
+    "gpu_name": "NVIDIA GeForce RTX 3090",
+    "gpu_vram_bytes": 25769803776,
+    "torch_version": "2.13.0+cu126",
+    "transformers_version": "5.13.1",
+    "cuda_version": "12.6",
+    "source_sha256": "de60f2fcc2e4cf04ac96a8702254616520911948fb87def1b1581a817f5c8d6b",
+    "evaluation_text_sha256": "ca3840f6cb123dfaf71eb33db8836ed94bdcd834a4d253428e6a4f183d9d6116",
+    "token_ids_sha256": "bb17eb53c8472f35a906b11642a0f4710b10df68a666f6446b1334fd754be002"
+  },
+  "evaluation": {
+    "source": "built-in-smoke",
+    "input_tokens": 57,
+    "evaluated_tokens": 56,
+    "max_tokens": 64,
+    "chunk_size": 8,
+    "modes": [
+      "fp16",
+      "tq4-lm"
+    ],
+    "cache_return_contract": "dequantized_past_plus_exact_current",
+    "attention_device": "cuda:0",
+    "cache_storage_device": "cpu"
+  },
+  "results": [
+    {
+      "mode": "fp16",
+      "perplexity": 175.15660800062147,
+      "perplexity_delta_vs_fp16": 0.0,
+      "relative_perplexity_delta_vs_fp16": 0.0,
+      "kv_payload_bytes": 8257536,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 0,
+      "cuda_peak_allocated_bytes": 16402463744,
+      "cuda_peak_reserved_bytes": 16429088768
+    },
+    {
+      "mode": "tq4-lm",
+      "perplexity": 181.22188306788354,
+      "perplexity_delta_vs_fp16": 6.065275067262064,
+      "relative_perplexity_delta_vs_fp16": 0.03462772621881638,
+      "kv_payload_bytes": 2128896,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 4727520,
+      "payload_reduction_vs_fp16": 0.7421875,
+      "cuda_peak_allocated_bytes": 16402463744,
+      "cuda_peak_reserved_bytes": 16429088768
+    }
+  ]
+}

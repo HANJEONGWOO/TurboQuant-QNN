@@ -1,18 +1,27 @@
 from __future__ import annotations
 
+import math
 import unittest
+from dataclasses import replace
 
 import torch
+import torch.nn.functional as functional
 
 try:
-    from transformers import LlamaConfig, LlamaForCausalLM
-
-    from turboquant_qnn import preset
-    from turboquant_qnn.hf_cache import TurboQuantCache
-
-    HAS_TRANSFORMERS = True
+    from transformers import LlamaConfig, LlamaForCausalLM, Qwen3Config, Qwen3ForCausalLM
 except ImportError:
     HAS_TRANSFORMERS = False
+else:
+    from turboquant_qnn import MixedPrecisionQuantizer, preset, preset_names
+    from turboquant_qnn.hf_cache import (
+        KVCachePolicy,
+        TurboQuantCache,
+        TurboQuantCacheLayer,
+        cache_policy,
+        cache_policy_names,
+    )
+
+    HAS_TRANSFORMERS = True
 
 
 @unittest.skipUnless(HAS_TRANSFORMERS, "transformers is not installed")
@@ -36,12 +45,51 @@ class HuggingFaceCacheTest(unittest.TestCase):
         cls.prompt = torch.tensor([[1, 7, 11, 13, 17]], dtype=torch.long)
         cls.next_token = torch.tensor([[19]], dtype=torch.long)
 
+        # Qwen3 decouples hidden_size / num_attention_heads from head_dim.  This
+        # tiny random model exercises the target head_dim=128 path without a
+        # checkpoint download while still running the real HF attention code.
+        torch.manual_seed(17)
+        qwen_config = Qwen3Config(
+            vocab_size=97,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=128,
+            max_position_embeddings=64,
+        )
+        qwen_config._attn_implementation = "eager"
+        cls.qwen_config = qwen_config
+        cls.qwen_model = Qwen3ForCausalLM(qwen_config).eval()
+        cls.quality_tokens = torch.tensor(
+            [[1, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67]],
+            dtype=torch.long,
+        )
+
     def _run_two_steps(self, mode: str):
         cache = TurboQuantCache(self.config, preset(mode))
         with torch.inference_mode():
             first = self.model(input_ids=self.prompt, past_key_values=cache, use_cache=True)
             second = self.model(input_ids=self.next_token, past_key_values=cache, use_cache=True)
         return cache, first, second
+
+    def _run_qwen_stream(self, mode: str):
+        cache = TurboQuantCache(self.qwen_config, preset(mode))
+        logits = []
+        with torch.inference_mode():
+            for position in range(self.quality_tokens.shape[1] - 1):
+                output = self.qwen_model(
+                    input_ids=self.quality_tokens[:, position : position + 1],
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                logits.append(output.logits[:, -1, :])
+
+        continuation_logits = torch.cat(logits, dim=0)
+        targets = self.quality_tokens[:, 1:].reshape(-1)
+        nll = functional.cross_entropy(continuation_logits, targets).item()
+        return cache, continuation_logits, nll
 
     def test_fp16_cache_runs_through_real_llama_attention(self) -> None:
         cache, first, second = self._run_two_steps("fp16")
@@ -69,8 +117,210 @@ class HuggingFaceCacheTest(unittest.TestCase):
         self.assertEqual(tq_cache.get_seq_length(), 4)
         tq_cache.reorder_cache(torch.tensor([0, 0]))
         self.assertEqual(tq_cache.batch_size, 2)
+        self.assertEqual(tq_cache.max_batch_size, 2)
         tq_cache.batch_select_indices(torch.tensor([1]))
         self.assertEqual(tq_cache.batch_size, 1)
+
+    def test_large_norm_stays_finite_at_fp16_attention_boundary(self) -> None:
+        layer = TurboQuantCacheLayer(head_dim=128, config=preset("tq4-lm"), layer_idx=0)
+        states = torch.zeros(1, 1, 1, 128, dtype=torch.float16)
+        states[..., 0] = torch.finfo(torch.float16).max
+
+        keys, values = layer.update(states, states)
+
+        self.assertEqual(keys.dtype, torch.float16)
+        self.assertEqual(values.dtype, torch.float16)
+        self.assertTrue(torch.isfinite(keys).all())
+        self.assertTrue(torch.isfinite(values).all())
+
+    def test_update_returns_exact_current_chunk_but_stores_it_compressed(self) -> None:
+        layer = TurboQuantCacheLayer(head_dim=16, config=preset("tq4-lm"), layer_idx=0)
+        generator = torch.Generator().manual_seed(23)
+        first = torch.randn(1, 2, 3, 16, generator=generator)
+        returned_keys, returned_values = layer.update(first, first)
+        stored_keys, stored_values = layer.materialize()
+
+        self.assertTrue(torch.equal(returned_keys, first))
+        self.assertTrue(torch.equal(returned_values, first))
+        self.assertFalse(torch.equal(stored_keys, first))
+        self.assertFalse(torch.equal(stored_values, first))
+
+        current = torch.randn(1, 2, 2, 16, generator=generator)
+        returned_keys, returned_values = layer.update(current, current)
+        self.assertTrue(torch.equal(returned_keys[..., -2:, :], current))
+        self.assertTrue(torch.equal(returned_values[..., -2:, :], current))
+
+    def test_update_rejects_device_or_dtype_changes_after_initialization(self) -> None:
+        layer = TurboQuantCacheLayer(head_dim=16, config=preset("tq4-lm"), layer_idx=0)
+        states = torch.randn(1, 2, 2, 16)
+        layer.update(states, states)
+
+        with self.assertRaisesRegex(ValueError, "dtype changed"):
+            layer.update(states.to(torch.float16), states.to(torch.float16))
+        if torch.cuda.is_available():
+            with self.assertRaisesRegex(ValueError, "device changed"):
+                layer.update(states.cuda(), states.cuda())
+
+    def test_update_requires_matching_key_value_device_and_dtype(self) -> None:
+        layer = TurboQuantCacheLayer(head_dim=16, config=preset("tq4-lm"), layer_idx=0)
+        states = torch.randn(1, 2, 2, 16)
+
+        with self.assertRaisesRegex(ValueError, "same dtype"):
+            layer.update(states, states.to(torch.float16))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_attention_boundary_keeps_reference_payload_on_cpu(self) -> None:
+        device = torch.device("cuda:0")
+        layer = TurboQuantCacheLayer(head_dim=16, config=preset("tq4-lm"), layer_idx=0)
+        first = torch.randn(1, 2, 3, 16, device=device, dtype=torch.float16)
+
+        returned_keys, returned_values = layer.update(first, first)
+        stored_keys, stored_values = layer.materialize()
+
+        self.assertEqual(returned_keys.device, device)
+        self.assertEqual(returned_values.device, device)
+        self.assertEqual(stored_keys.device, device)
+        self.assertEqual(stored_values.device, device)
+        self.assertEqual(stored_keys.dtype, torch.float16)
+        self.assertTrue(torch.equal(returned_keys, first))
+        payload = layer._key_stream.compressed_chunks[0]
+        self.assertEqual(payload.packed_indices.device.type, "cpu")
+        self.assertEqual(payload.norms.device.type, "cpu")
+
+        current = torch.randn(1, 2, 1, 16, device=device, dtype=torch.float16)
+        returned_keys, returned_values = layer.update(current, current)
+        self.assertEqual(returned_keys.device, device)
+        self.assertTrue(torch.equal(returned_keys[..., -1:, :], current))
+        self.assertTrue(torch.equal(returned_values[..., -1:, :], current))
+
+        layer.reset()
+        empty_keys, empty_values = layer.materialize()
+        self.assertEqual(empty_keys.device, device)
+        self.assertEqual(empty_values.device, device)
+        self.assertEqual(empty_keys.shape, (1, 2, 0, 16))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_tiny_qwen_attention_runs_with_cuda_model_and_cpu_cache(self) -> None:
+        device = torch.device("cuda:0")
+        torch.manual_seed(43)
+        model = Qwen3ForCausalLM(self.qwen_config).eval().to(device=device, dtype=torch.bfloat16)
+        tokens = self.quality_tokens[:, :9].to(device)
+        cache = TurboQuantCache(self.qwen_config, preset("tq4-lm"))
+
+        with torch.inference_mode():
+            first = model(input_ids=tokens[:, :8], past_key_values=cache, use_cache=True)
+            second = model(input_ids=tokens[:, 8:], past_key_values=cache, use_cache=True)
+
+        self.assertEqual(first.logits.device, device)
+        self.assertEqual(second.logits.device, device)
+        self.assertTrue(torch.isfinite(second.logits).all())
+        self.assertEqual(cache.get_seq_length(), 9)
+        self.assertEqual(
+            cache.layers[0]._key_stream.compressed_chunks[0].packed_indices.device.type,
+            "cpu",
+        )
+
+    def test_asymmetric_policy_preserves_key_sink_and_exact_recent_tail(self) -> None:
+        policy = KVCachePolicy(
+            key_quantization=preset("tq4-lm"),
+            value_quantization=preset("tq4-lm"),
+            key_sink_tokens=1,
+            key_recent_tokens=2,
+            value_recent_tokens=2,
+        )
+        layer = TurboQuantCacheLayer(head_dim=16, config=policy, layer_idx=0)
+        generator = torch.Generator().manual_seed(29)
+        first = torch.randn(1, 2, 4, 16, generator=generator)
+        keys, values = layer.update(first, first)
+        self.assertTrue(torch.equal(keys, first))
+        self.assertTrue(torch.equal(values, first))
+        keys, values = layer.materialize()
+
+        # K keeps token 0 plus the last two positions exact; V keeps only the
+        # last two.  The middle payload is actually compressed in both paths.
+        expected_key = first.to(torch.float16).to(torch.float32)
+        self.assertTrue(torch.equal(keys[..., 0, :], expected_key[..., 0, :]))
+        self.assertTrue(torch.equal(keys[..., -2:, :], expected_key[..., -2:, :]))
+        self.assertTrue(torch.equal(values[..., -2:, :], expected_key[..., -2:, :]))
+        self.assertFalse(torch.equal(values[..., 0, :], expected_key[..., 0, :]))
+        self.assertGreater(layer.exact_payload_nbytes, 0)
+
+        second = torch.randn(1, 2, 2, 16, generator=generator)
+        layer.update(second, second)
+        self.assertEqual(layer.get_seq_length(), 6)
+        layer.crop(5)
+        self.assertEqual(layer.get_seq_length(), 5)
+        layer.reorder_cache(torch.tensor([0, 0]))
+        self.assertEqual(layer.batch_size, 2)
+
+    def test_named_cache_modes_are_quantizer_presets_only(self) -> None:
+        self.assertEqual(cache_policy_names(), preset_names())
+        for name in preset_names():
+            with self.subTest(name=name):
+                policy = cache_policy(name)
+                self.assertEqual(policy.key_quantization, preset(name))
+                self.assertEqual(policy.value_quantization, preset(name))
+
+    def test_mixed_key_calibration_is_independent_of_input_chunking(self) -> None:
+        policy = KVCachePolicy(
+            key_quantization=replace(
+                preset("tq2-4"), low_bits=4, high_bits=8
+            ),
+            value_quantization=preset("tq4-lm"),
+            key_sink_tokens=1,
+            key_calibration_tokens=128,
+        )
+        generator = torch.Generator().manual_seed(37)
+        states = torch.randn(1, 2, 130, 128, generator=generator)
+        whole = TurboQuantCacheLayer(head_dim=128, config=policy, layer_idx=0)
+        streamed = TurboQuantCacheLayer(head_dim=128, config=policy, layer_idx=0)
+
+        whole.update(states, states)
+        for position in range(states.shape[-2]):
+            streamed.update(
+                states[..., position : position + 1, :],
+                states[..., position : position + 1, :],
+            )
+
+        self.assertIsInstance(whole.key_quantizer, MixedPrecisionQuantizer)
+        self.assertIsInstance(streamed.key_quantizer, MixedPrecisionQuantizer)
+        self.assertTrue(
+            torch.equal(
+                whole.key_quantizer.high_indices,
+                streamed.key_quantizer.high_indices,
+            )
+        )
+        whole_keys, _ = whole.materialize()
+        streamed_keys, _ = streamed.materialize()
+        self.assertTrue(torch.allclose(whole_keys, streamed_keys, atol=1e-6, rtol=0.0))
+        self.assertEqual(whole.payload_nbytes, streamed.payload_nbytes)
+
+    def test_policy_rejects_negative_retention(self) -> None:
+        with self.assertRaisesRegex(ValueError, "cannot be negative"):
+            KVCachePolicy(
+                key_quantization=preset("tq4-lm"),
+                value_quantization=preset("tq4-lm"),
+                key_sink_tokens=-1,
+            )
+
+    def test_all_compressed_presets_run_qwen_attention_integration(self) -> None:
+        fp16_cache, fp16_logits, fp16_nll = self._run_qwen_stream("fp16")
+        self.assertEqual(fp16_cache.head_dim, 128)
+        self.assertEqual(fp16_cache.get_seq_length(), self.quality_tokens.shape[1] - 1)
+
+        for mode in preset_names():
+            if mode == "fp16":
+                continue
+            with self.subTest(mode=mode):
+                cache, logits, nll = self._run_qwen_stream(mode)
+                logit_rmse = torch.mean((logits - fp16_logits).square()).sqrt().item()
+                relative_perplexity_delta = abs(math.exp(nll - fp16_nll) - 1.0)
+
+                self.assertEqual(cache.head_dim, 128)
+                self.assertTrue(torch.isfinite(logits).all())
+                self.assertLess(cache.payload_nbytes, fp16_cache.payload_nbytes)
+                self.assertLess(logit_rmse, 0.08)
+                self.assertLess(relative_perplexity_delta, 0.06)
 
 
 if __name__ == "__main__":

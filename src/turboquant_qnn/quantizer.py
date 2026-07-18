@@ -12,6 +12,9 @@ from .packing import pack_bits, pack_signs, tensor_nbytes, unpack_bits, unpack_s
 from .rotations import make_rotation
 
 
+_FP16_MAX = torch.finfo(torch.float16).max
+
+
 class CompressedTensor(Protocol):
     shape: tuple[int, ...]
 
@@ -168,7 +171,13 @@ class Fp16Quantizer:
     @torch.no_grad()
     def quantize(self, values: torch.Tensor) -> Fp16Tensor:
         _validate_values(values, self.dimension)
-        stored = values.detach().to(device="cpu", dtype=torch.float16).contiguous()
+        stored = (
+            values.detach()
+            .to(device="cpu", dtype=torch.float32)
+            .clamp(min=-_FP16_MAX, max=_FP16_MAX)
+            .to(torch.float16)
+            .contiguous()
+        )
         return Fp16Tensor(values=stored, shape=tuple(values.shape))
 
     @torch.no_grad()
@@ -250,11 +259,13 @@ class TurboQuantizer:
             )
             positive = self.qjl.signs(residual_unit)
             packed_qjl_signs = pack_signs(positive).reshape(*original_shape[:-1], -1)
-            residual_norms = gamma.squeeze(-1).reshape(*original_shape[:-1]).to(torch.float16)
+            residual_norms = _store_fp16_norms(
+                gamma.squeeze(-1).reshape(*original_shape[:-1])
+            )
 
         return PackedQuantizedTensor(
             packed_indices=packed_indices,
-            norms=norms.squeeze(-1).reshape(*original_shape[:-1]).to(torch.float16),
+            norms=_store_fp16_norms(norms.squeeze(-1).reshape(*original_shape[:-1])),
             shape=original_shape,
             bits=self.mse_bits,
             packed_qjl_signs=packed_qjl_signs,
@@ -301,26 +312,35 @@ class MixedPrecisionQuantizer:
     def __init__(self, dimension: int, config: QuantizationConfig, seed: int | None = None) -> None:
         if config.scheme != "mixed":
             raise ValueError("MixedPrecisionQuantizer requires scheme='mixed'")
-        if not 3 <= config.high_channels <= dimension - 3:
+        high_channels = config.resolve_high_channels(dimension)
+        if not 3 <= high_channels <= dimension - 3:
             raise ValueError("mixed precision needs at least three high and three low channels")
 
         self.dimension = dimension
-        self.config = config
+        # Store the resolved count because every compressed chunk in this
+        # quantizer instance must use one stable high/low payload layout.
+        self.config = replace(config, high_channels=high_channels)
+        self.high_channels = high_channels
         self.seed = config.seed if seed is None else seed
         self.high_indices: torch.Tensor | None = None
         self.low_indices: torch.Tensor | None = None
+        self._layout_frozen = False
 
-        high_config = replace(config, scheme="turbo", bits=config.high_bits)
-        low_config = replace(config, scheme="turbo", bits=config.low_bits)
-        self.high_quantizer = TurboQuantizer(config.high_channels, high_config, self.seed)
+        high_config = replace(self.config, scheme="turbo", bits=config.high_bits)
+        low_config = replace(self.config, scheme="turbo", bits=config.low_bits)
+        self.high_quantizer = TurboQuantizer(high_channels, high_config, self.seed)
         self.low_quantizer = TurboQuantizer(
-            dimension - config.high_channels, low_config, self.seed + 1
+            dimension - high_channels, low_config, self.seed + 1
         )
 
     def set_outlier_indices(self, indices: torch.Tensor) -> None:
+        """Set an offline-calibrated layout before the first payload is encoded."""
+
+        if self._layout_frozen:
+            raise RuntimeError("outlier channel layout is frozen after the first quantize call")
         indices = indices.detach().to(device="cpu", dtype=torch.int64).flatten().sort().values
-        if indices.numel() != self.config.high_channels:
-            raise ValueError(f"expected {self.config.high_channels} outlier indices")
+        if indices.numel() != self.high_channels:
+            raise ValueError(f"expected {self.high_channels} outlier indices")
         if indices.numel() and (indices[0].item() < 0 or indices[-1].item() >= self.dimension):
             raise ValueError("outlier index is outside the vector dimension")
         if torch.unique(indices).numel() != indices.numel():
@@ -333,10 +353,21 @@ class MixedPrecisionQuantizer:
     def _calibrate_if_needed(self, values: torch.Tensor) -> None:
         if self.high_indices is not None:
             return
+        # The first chunk is a one-shot calibration and is assumed to represent
+        # later tokens. Freezing is required: already packed high/low payloads
+        # can only be decoded with the exact channel layout used to encode them.
+        # Call set_outlier_indices() first when offline calibration is available.
         flat = values.detach().reshape(-1, self.dimension).to(torch.float32)
         magnitude = flat.abs().mean(dim=0)
-        indices = torch.topk(magnitude, self.config.high_channels).indices
+        indices = torch.topk(magnitude, self.high_channels).indices
         self.set_outlier_indices(indices)
+
+    def calibrate(self, values: torch.Tensor) -> None:
+        """Calibrate the channel layout without encoding a payload."""
+
+        _validate_values(values, self.dimension)
+        _require_cpu(values)
+        self._calibrate_if_needed(values)
 
     @torch.no_grad()
     def quantize(self, values: torch.Tensor) -> MixedQuantizedTensor:
@@ -346,6 +377,7 @@ class MixedPrecisionQuantizer:
         assert self.high_indices is not None and self.low_indices is not None
         high = self.high_quantizer.quantize(values.index_select(-1, self.high_indices))
         low = self.low_quantizer.quantize(values.index_select(-1, self.low_indices))
+        self._layout_frozen = True
         return MixedQuantizedTensor(high=high, low=low, shape=tuple(values.shape))
 
     @torch.no_grad()
@@ -361,7 +393,11 @@ class MixedPrecisionQuantizer:
 
     @property
     def static_nbytes(self) -> int:
-        index_bytes = 0 if self.high_indices is None else tensor_nbytes(self.high_indices) + tensor_nbytes(self.low_indices)
+        index_bytes = (
+            0
+            if self.high_indices is None
+            else tensor_nbytes(self.high_indices) + tensor_nbytes(self.low_indices)
+        )
         return self.high_quantizer.static_nbytes + self.low_quantizer.static_nbytes + index_bytes
 
 
@@ -384,8 +420,18 @@ def _validate_values(values: torch.Tensor, dimension: int) -> None:
         raise ValueError(f"last dimension is {values.shape[-1]}, expected {dimension}")
     if not values.is_floating_point():
         raise TypeError("TurboQuant input must be floating point")
+    if not torch.isfinite(values).all():
+        raise ValueError("TurboQuant input must contain only finite values")
 
 
 def _require_cpu(values: torch.Tensor) -> None:
     if values.device.type != "cpu":
         raise ValueError("phase-1 reference quantizers intentionally support CPU tensors only")
+
+
+def _store_fp16_norms(norms: torch.Tensor) -> torch.Tensor:
+    """Store non-negative norms without allowing FP16 overflow to create infinities."""
+
+    return torch.nan_to_num(norms, nan=0.0, posinf=_FP16_MAX, neginf=0.0).clamp(
+        min=0.0, max=_FP16_MAX
+    ).to(torch.float16)

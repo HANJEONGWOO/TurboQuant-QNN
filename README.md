@@ -1,8 +1,16 @@
 # TurboQuant QNN
 
 이 저장소는 정확성을 우선하는 CPU reference 구현부터 시작하여 TurboQuant를
-Qualcomm NPU로 이식하기 위한 프로젝트입니다. 현재 프로젝트 로드맵의 1단계를
-구현했으며, QNN 또는 HTP kernel은 아직 포함하지 않습니다.
+Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU
+reference cache를 연결할 수 있지만, 현재 프로젝트 로드맵의 1단계 구현이며 QNN
+또는 HTP kernel은 아직 포함하지 않습니다.
+
+> [!NOTE]
+> 현재 primary quality result는 **Qwen3-8B BF16/CUDA + WikiText-2 1,024
+> tokens** 측정입니다. Phase 1 필수 preset이 fp16 대비 10% perplexity
+> gate를 통과했고, 압축 preset의 KV payload는 73.44–82.81% 감소했습니다. 수치와 provenance는
+> [`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
+> 저장했습니다.
 
 CPU reference는 TurboQuant Algorithm 1을 따르며, 선택적으로 Algorithm 2의
 QJL residual 경로를 제공합니다. 또한 향후 HTP custom operation으로 옮기기
@@ -34,6 +42,9 @@ Algorithm 2는 Algorithm 1의 residual에 1-bit QJL correction을 추가합니�
 논문의 이론은 unit-norm vector를 기준으로 설명합니다. 실제 KV vector는 norm이
 1이 아니므로 이 프로젝트는 먼저 `gamma = ||x||2`를 FP16으로 저장하고
 `u = x/gamma`를 quantize합니다. 복원 마지막에 `gamma`를 다시 곱합니다.
+입력의 모든 값은 finite여야 하며, FP16 범위를 넘는 finite norm은 65504로
+포화시켜 `inf`가 dequantization과 softmax에 전파되지 않게 합니다. 이 방어 경로는
+NaN을 피하기 위한 것이므로 포화가 발생한 vector에는 scale 오차가 생깁니다.
 
 ### Algorithm 1: MSE Optimal TurboQuant
 
@@ -184,6 +195,7 @@ variance가 softmax에서 attention noise로 확대될 수 있습니다.
 
 - Algorithm 1 계열을 주요 reconstruction 및 HTP 이식 대상으로 사용
 - Algorithm 2/QJL은 논문 재현과 비교 실험을 위한 optional preset으로 유지
+- QJL의 효과는 같은 3-bit MSE stage만 사용하는 `tq3-lm` 통제군과 비교
 - 최종 채택 여부는 synthetic IP metric만으로 정하지 않고 perplexity, generation,
   long-context retrieval까지 검증
 
@@ -222,13 +234,28 @@ coordinate가 비슷한 분포를 갖게 합니다. Quantizer는 회전된 각 c
 
 ## 구현된 preset 한눈에 보기
 
+Phase 1 체크리스트의 필수 preset은 기존 다섯 개(`fp16`, `tq4-lm`,
+`tq4-uniform`, `tq2-4`, `tq4-lm-qjl`) 그대로입니다. 여기에 Algorithm 2의
+QJL correction만 분리해 측정할 수 있도록 진단용 `tq3-lm`을 추가했고,
+WHT와 Lloyd-Max의 조합을 검증하기 위한 Phase 2 후보 `tq4-lm-wht`도
+제공합니다. 두 mode 모두 Phase 1 필수 항목이나 `phase1_reference_gate`에는
+포함되지 않으므로 필수 항목의 1:1 대응은 바뀌지 않습니다.
+
 | Preset | Rotation | Index 구성 | vector별 부가 정보 | 주 용도 |
 | --- | --- | --- | --- | --- |
 | `fp16` | 없음 | 없음 | 없음 | 정확도 및 메모리 baseline |
 | `tq4-lm` | dense Haar | 4-bit Lloyd-Max | FP16 norm 1개 | 논문에 가까운 MSE reference |
+| `tq4-lm-wht` | signed WHT | 4-bit Lloyd-Max | FP16 norm 1개 | WHT + Lloyd-Max Phase 2 후보 |
 | `tq4-uniform` | signed WHT | 4-bit uniform | FP16 norm 1개 | 단순하고 NPU 친화적인 비교 대상 |
 | `tq2-4` | split별 dense Haar | regular 2-bit, outlier channel 4-bit | FP16 norm 2개 | channel mixed-precision 실험 |
+| `tq3-lm` | dense Haar | 3-bit Lloyd-Max | FP16 norm 1개 | QJL 없는 matched control (진단용) |
 | `tq4-lm-qjl` | dense Haar + QJL projection | 3-bit Lloyd-Max, 1-bit QJL sign | FP16 norm 2개 | Algorithm 2/QJL 비교 실험 |
+
+위 quantizer preset을 HF cache에서 사용할 때는 현재 attention 호출의
+K/V를 원본 그대로 반환하고, 저장된 current chunk를 다음 호출부터
+compressed past cache로 사용합니다. `KVCachePolicy`는 실험에 필요한 K/V별
+quantizer와 exact retention을 구성할 수 있지만, 공개 evaluator mode로
+노출하지 않습니다.
 
 아래 저장 구조는 `head_dim=128`인 vector 하나를 예로 듭니다. 괄호 안의
 크기는 현재 CPU reference가 계산하는 순수 payload이며 padding, allocator 및
@@ -239,13 +266,17 @@ flowchart TB
     ROOT["head_dim=128<br/>vector 하나의 payload"]
     FP16["fp16<br/>128 x FP16 values<br/>256 B"]
     LM["tq4-lm<br/>128 x 4-bit index + FP16 norm<br/>64 B + 2 B = 66 B"]
+    LMWHT["tq4-lm-wht (Phase 2 후보)<br/>128 x 4-bit index + FP16 norm<br/>64 B + 2 B = 66 B"]
     UNI["tq4-uniform<br/>128 x 4-bit index + FP16 norm<br/>64 B + 2 B = 66 B"]
     MIX["tq2-4<br/>32 x 4-bit + 96 x 2-bit + FP16 norm 2개<br/>16 B + 24 B + 4 B = 44 B"]
+    LM3["tq3-lm (진단용)<br/>128 x 3-bit index + FP16 norm<br/>48 B + 2 B = 50 B"]
     QJL["tq4-lm-qjl<br/>128 x 3-bit index + 128 x 1-bit sign + FP16 norm 2개<br/>48 B + 16 B + 4 B = 68 B"]
     ROOT --> FP16
     ROOT --> LM
+    ROOT --> LMWHT
     ROOT --> UNI
     ROOT --> MIX
+    ROOT --> LM3
     ROOT --> QJL
 ```
 
@@ -284,6 +315,31 @@ x -> gamma=||x||2 -> x/gamma -> dense rotation
 
 `head_dim=128`에서는 64 B의 index와 2 B의 FP16 norm으로 총 66 B/vector입니다.
 
+### `tq4-lm-wht`: WHT + Lloyd-Max Phase 2 후보
+
+`tq4-lm-wht`는 `tq4-lm`의 dense Haar rotation만 signed WHT `D2 * H * D1`으로
+바꾸고, 동일한 4-bit Lloyd-Max scalar quantization과 bit packing을 사용합니다.
+문서의 `RoPE K -> WHT -> quantize -> pack` 경로를 CPU reference에서 직접
+검증하기 위한 조합입니다.
+
+```text
+x -> gamma=||x||2 -> x/gamma -> D1 -> WHT -> D2
+  -> 16-level Lloyd-Max -> 4-bit indices + FP16 gamma
+```
+
+- **복잡도:** dense `O(head_dim^2)` rotation 대신
+  `O(head_dim log head_dim)` WHT를 사용하고 dense matrix를 저장하지 않음
+- **rotation-only 비교:** `tq4-lm`과 codebook, bit 수 및 payload가 같아
+  dense Haar와 WHT의 영향만 비교할 수 있음
+- **codebook-only 비교:** `tq4-uniform`과 rotation, bit 수 및 payload가 같아
+  Lloyd-Max와 uniform codebook의 영향만 비교할 수 있음
+- **제약:** WHT를 사용하므로 현재 `head_dim`은 2의 거듭제곱이어야 함
+- **범위:** Phase 2 custom attention을 설계하기 위한 후보이며, 현재 결과가
+  HTP custom op 또는 production packed ABI 구현 완료를 의미하지는 않음
+
+`head_dim=128`에서는 payload가 66 B/vector이고, 아래 synthetic 측정의 static
+data는 1.12 KiB입니다.
+
 ### `tq4-uniform`: NPU 친화적인 4-bit 비교 대상
 
 `tq4-uniform`은 dense matrix 대신 두 개의 random sign vector와 normalized
@@ -311,8 +367,9 @@ data는 dense rotation보다 훨씬 작습니다.
 
 `tq2-4`는 모든 coordinate에 같은 bit 수를 쓰지 않습니다. 첫 번째 KV chunk에서
 channel별 평균 절댓값을 계산하고, 크기가 가장 큰 `high_channels`개 channel을
-outlier channel로 선택합니다. 기본 `head_dim=128` 설정은 32개 channel에 4-bit,
-나머지 96개 channel에 2-bit를 사용합니다.
+outlier channel로 선택합니다. 기본 정책은 `high_channels=head_dim//4`입니다.
+따라서 `head_dim=128`이면 32/96개, `head_dim=64`이면 16/48개 channel로 나누어
+각각 high group에 4-bit, low group에 2-bit를 사용합니다.
 
 ```mermaid
 flowchart LR
@@ -328,14 +385,24 @@ High/low group은 서로 독립적으로 norm을 분리하고 dense rotation과 
 quantization을 수행합니다. 선택된 channel index는 cache layer가 유지되는 동안
 고정되므로 token마다 selection mask를 저장하지 않습니다.
 
-- **장점:** 기본 128차원 설정의 평균 index bit 수는
-  `(32*4 + 96*2) / 128 = 2.5 bits/value`
+- **장점:** 4로 나누어지는 `head_dim`에서 평균 index bit 수는 2.5 bits/value.
+  예를 들어 128차원에서는 `(32*4 + 96*2) / 128 = 2.5`
 - **용도:** 중요한 channel에 더 많은 bit를 배정하는 mixed-precision 연구
 - **payload:** 두 group의 packed index와 FP16 norm 2개, 총 44 B/vector
 - **주의:** 여기서 outlier는 개별 token의 큰 값이 아니라 calibration chunk에서
   지속적으로 크다고 판단된 **channel**을 의미함
+- **주의:** 첫 chunk가 이후 token의 channel 중요도를 대표한다는 가정이 있으며,
+  offline calibration 결과는 `set_outlier_indices()`로 명시적으로 주입할 수 있음
 - **주의:** calibration data에 따라 선택이 달라지며 production의
-  `turbo2/3/4` 또는 K/V asymmetric policy와 동일한 format이 아님
+  `turbo2/3/4`와 동일한 format이 아님
+
+### `tq3-lm`: QJL 비교를 위한 3-bit matched control
+
+`tq3-lm`은 `tq4-lm-qjl`의 첫 단계와 같은 dense rotation, 3-bit Lloyd-Max
+codebook 및 seed를 사용하지만 QJL residual correction은 저장하거나 더하지
+않습니다. Phase 1 체크리스트를 확장하는 production 후보가 아니라 QJL의 비용과
+효과를 분리하는 통제군입니다. `head_dim=128`에서는 48 B index와 FP16 norm 2 B,
+총 50 B/vector를 사용합니다.
 
 ### `tq4-lm-qjl`: 3-bit Lloyd-Max + 1-bit residual
 
@@ -366,18 +433,26 @@ flowchart LR
   `TheTom/turboquant_plus`의 QR-orthogonal QJL variant 및 llama.cpp legacy
   layout과 byte 호환되지 않음
 
+기본 validation의 `m=d=128` 설정에서는 QJL correction의 분산 때문에
+`tq4-lm-qjl`이 matched control인 `tq3-lm`보다 reconstruction MSE와 IP MSE가
+커질 수 있습니다. 반면 아래 고정 seed 예시의 IP bias 절댓값은 작아집니다.
+Unbiased 성질은 projection randomness에 대한 기댓값이므로 한 projection에서의
+MSE 우위를 뜻하지 않습니다. 두 행을 함께 출력하는 이유가 바로 이 차이를
+분리하기 위해서입니다.
+
 ## Payload와 static data의 차이
 
 Index와 QJL sign은 실제 `uint8` bitstream으로 packing됩니다. 메모리는 두 종류로
 나누어 보고합니다.
 
 - **Payload:** token이 추가될 때마다 증가하는 KV cache 데이터. Packed index,
-  FP16 norm, QJL sign 및 residual norm을 포함합니다.
+  FP16 norm, QJL sign/residual norm 및 policy의 exact sink/recent tensor를 포함합니다.
 - **Static data:** sequence length와 관계없이 quantizer가 보유하는 rotation matrix,
   sign vector, codebook, decision boundary, QJL projection 및 mixed-precision channel
   index입니다.
 
-현재 `TurboQuantCache`는 layer마다 K quantizer와 V quantizer를 별도로 만듭니다.
+현재 `TurboQuantCache`는 layer마다 K quantizer와 V quantizer를 별도로 만들며,
+`KVCachePolicy`로 서로 다른 config와 exact retention 길이를 줄 수 있습니다.
 따라서 standalone validation의 `static KiB`는 quantizer 하나의 값이고, 실제 HF
 cache의 static data는 layer 수와 K/V quantizer 수에 따라 더 커집니다. 향후 HTP
 구현에서는 동일한 WHT sign과 codebook을 graph 또는 op package 상수로 공유할 수
@@ -389,25 +464,31 @@ cache의 static data는 layer 수와 K/V quantizer 수에 따라 더 커집니�
 `M`개를 만들고, 각 preset의 reconstruction 품질과 저장 비용을 출력합니다.
 
 ```text
-preset                  MSE     cosine     IP MSE   payload/vector   static KiB
+preset                  MSE     cosine     IP MSE     IP bias   payload/vector   static KiB
 ```
 
 기본 인자 `dimension=128`, `vectors=256`, `queries=64`, `seed=7`로 실행한
 예시는 다음과 같습니다.
 
 ```text
-preset                  MSE     cosine     IP MSE   payload/vector   static KiB
--------------------------------------------------------------------------------
-fp16               0.000000   1.000000   0.000000        256.00 B        0.00
-tq4-lm             0.009661   0.995252   0.000077         66.00 B       64.12
-tq4-uniform        0.013614   0.993292   0.000106         66.00 B        1.12
-tq2-4              0.085609   0.956543   0.000674         44.00 B       41.15
-tq4-lm-qjl         0.053336   0.974500   0.000411         68.00 B      128.06
+preset                  MSE     cosine     IP MSE     IP bias   payload/vector   static KiB
+-------------------------------------------------------------------------------------------
+fp16               0.000000   1.000000   0.000000  -7.162e-09        256.00 B        0.00
+tq4-lm             0.009661   0.995252   0.000077   3.706e-05         66.00 B       64.12
+tq4-lm-wht         0.009343   0.995402   0.000073  -6.725e-05         66.00 B        1.12
+tq4-uniform        0.013614   0.993292   0.000106   1.065e-05         66.00 B        1.12
+tq2-4              0.085609   0.956543   0.000674   2.433e-04         44.00 B       41.15
+tq3-lm             0.034407   0.982888   0.000271   2.572e-04         50.00 B       64.06
+tq4-lm-qjl         0.053336   0.974500   0.000411   2.222e-05         68.00 B      128.06
 ```
 
-이 예시에서는 `tq4-lm`이 compressed preset 중 reconstruction 품질이 가장
-높고, `tq2-4`가 가장 작은 payload를 제공하는 대신 오차가 커집니다.
-`tq4-uniform`은 `tq4-lm`과 payload가 같지만 static data가 훨씬 작습니다.
+이 고정 seed 예시에서는 `tq4-lm-wht`가 compressed preset 중 reconstruction
+MSE와 IP MSE가 가장 작고, `tq2-4`가 가장 작은 payload를 제공하는 대신 오차가
+커집니다. `tq4-lm-wht`와 `tq4-lm`의 차이는 rotation뿐이므로 WHT와 dense Haar를
+통제 비교할 수 있고, `tq4-lm-wht`와 `tq4-uniform`의 차이는 codebook뿐이므로
+Lloyd-Max와 uniform quantization을 통제 비교할 수 있습니다.
+`tq3-lm`과 `tq4-lm-qjl`을 비교하면 QJL이 추가하는 18 B/vector와 IP bias/MSE
+변화를 같은 3-bit MSE stage 위에서 분리할 수 있습니다.
 이 숫자는 synthetic random vector에 대한 결과이며 실제 모델의 우열을 확정하지
 않습니다. `fp16` error도 정확히 0이라기보다 출력 정밀도인 소수점 6자리에서
 0으로 반올림되어 보일 수 있습니다.
@@ -457,6 +538,19 @@ IP MSE = (1/(M*N)) * sum_j sum_i
 - softmax, attention scaling, mask, V accumulation 및 model layer propagation은
   포함하지 않으므로 낮은 IP MSE가 실제 perplexity나 generation 품질을 보장하지 않음
 
+### `IP bias`: inner-product error의 평균 방향성
+
+```text
+IP bias = (1/(M*N)) * sum_j sum_i
+          (dot(q_j, x_hat_i) - dot(q_j, x_i))
+```
+
+- **절댓값이 낮을수록 좋음**, 이상적인 값은 0
+- 양수/음수 부호는 각각 평균적인 과대/과소 추정을 뜻함
+- QJL의 unbiased 목표를 관찰하는 지표지만, 유한한 query/vector 표본과 하나의
+  고정 projection에서는 정확히 0일 필요가 없음
+- 작은 bias가 작은 variance 또는 작은 IP MSE를 보장하지 않으므로 두 열을 함께 비교
+
 ### `payload/vector`: KV vector 하나의 실제 payload bytes
 
 ```text
@@ -497,9 +591,9 @@ static KiB = quantizer.static_nbytes / 1024
 - 특히 dense rotation은 `O(head_dim^2)`, signed WHT는 `O(head_dim)` static data를
   사용하므로 두 rotation 방식의 구현 비용 차이를 잘 보여줌
 
-`metrics.py`는 표에 표시되지 않는 `relative_l2`, `ip_bias`, `ip_max_abs`도
-계산할 수 있습니다. 이는 평균 상대 error, inner-product error의 평균 방향성,
-가장 큰 단일 inner-product error를 진단할 때 사용합니다.
+`metrics.py`는 표에 표시되지 않는 `relative_l2`, `ip_max_abs`도 계산할 수
+있습니다. 이는 평균 상대 error와 가장 큰 단일 inner-product error를 진단할 때
+사용합니다.
 
 ## 기존 개발 환경 사용
 
@@ -521,51 +615,325 @@ PYTHONPATH=src python scripts/validate_reference.py
 python -m pip install -e .
 ```
 
+실제 dataset 기반 평가에는 별도 optional dependency를 설치합니다.
+
+```bash
+python -m pip install -e '.[eval]'
+```
+
 ## Hugging Face 평가
 
 `TurboQuantCache`는 `past_key_values`로 전달되며 Transformers를 전역적으로
 patch하지 않습니다. 따라서 Llama 및 Qwen 계열 attention은 기존 cache
 interface를 통해 packed cache를 사용합니다.
 
-다음 명령은 선택한 모델을 내려받고 모든 1단계 preset을 CPU에서 평가합니다.
+기본 정확도 평가 모델은 **[`Qwen/Qwen3-8B`](https://huggingface.co/Qwen/Qwen3-8B)를
+BF16으로 단일 CUDA GPU에서 실행**하는 구성입니다. Qwen3-8B는 약 8.2B parameter이고
+BF16 checkpoint가 약 16.4 GB여서
+24 GB VRAM에 KV와 실행 여유를 남깁니다. 반면
+[`Qwen/Qwen3-14B`](https://huggingface.co/Qwen/Qwen3-14B)는 약 14.8B parameter이고
+BF16 checkpoint만 약 29.6 GB이므로 24 GB VRAM 단일 GPU 기본값으로는 부적합합니다.
+14B를 4/8-bit weight quantization이나 CPU offload로 실행하면 KV-cache 양자화만의
+정확도 영향을 분리하기 어려워 기본 quality gate에서는 사용하지 않습니다.
+
+모델 forward와 attention은 CUDA에서 실행하지만 compressed payload, rotation 및
+dequantization은 CPU reference에 남아 있습니다. 복원한 past K/V를 attention 직전에
+GPU로 옮기는 bridge이므로 이 evaluator는 **정확도 reference이며 throughput
+benchmark가 아닙니다**.
+
+`--device`와 `--dtype`의 기본값 `auto`는 CUDA가 있으면 이를 선택하고 checkpoint의
+dtype을 유지합니다. 아래처럼 명시하면 24 GB 환경의 의도를 재현할 수 있으며,
+`eval` extra의 `accelerate`가 model을 선택한 GPU에 직접 적재하는 경로를 지원합니다.
+`torch.cuda.is_available()`이 false이면서 CUDA driver mismatch 경고가 나오면 설치된
+driver와 맞는 [공식 PyTorch CUDA wheel](https://pytorch.org/get-started/locally/)을
+사용해야 합니다. RTX 3090/driver 560.94 검증 환경은 PyTorch 2.13.0의 CUDA 12.6
+wheel을 사용했습니다.
+
+다음 명령은 기본 8B 모델을 내려받고 Phase 1 필수 preset 다섯 개, 진단용
+`tq3-lm`, Phase 2 후보 `tq4-lm-wht`를 BF16/CUDA에서 평가합니다.
 
 ```bash
 PYTHONPATH=src python scripts/evaluate_hf.py \
-  --model Qwen/Qwen3-0.6B \
+  --model Qwen/Qwen3-8B \
+  --device cuda \
+  --dtype bfloat16 \
   --text-file /path/to/evaluation.txt \
   --max-tokens 2048 \
   --chunk-size 128
 ```
 
-이미 cache된 모델만 사용하고 network에 접근하지 않으려면
+이미 cache된 모델/tokenizer만 사용하고 그 다운로드에 network로 접근하지 않으려면
 `--local-files-only`를 추가합니다.
 
 의미 있는 perplexity 결과를 얻으려면 실제 사용 환경을 대표하는 local corpus를
 사용해야 합니다. 내장 text는 smoke test 용도입니다.
 
+WikiText-2 test split을 직접 불러와 fp16 대비 상대 perplexity delta까지 기록하려면
+다음처럼 실행합니다. `--max-relative-perplexity-delta`를 지정하면 어느 compressed
+preset이든 허용치를 넘을 때 non-zero로 종료합니다. 아래 명령은 Phase 1 필수
+mode만 명시하므로 후보나 진단 mode를 gate에 섞지 않고 정기 benchmark/CI에
+사용할 수 있습니다.
+
+```bash
+PYTHONPATH=src python scripts/evaluate_hf.py \
+  --model Qwen/Qwen3-8B \
+  --device cuda \
+  --dtype bfloat16 \
+  --dataset Salesforce/wikitext \
+  --dataset-config wikitext-2-raw-v1 \
+  --dataset-split test \
+  --max-tokens 1024 \
+  --chunk-size 128 \
+  --modes fp16,tq4-lm,tq4-uniform,tq2-4,tq4-lm-qjl \
+  --max-relative-perplexity-delta 0.10
+```
+
+위 10% 기준은 저장된 Qwen3-8B 1,024-token primary 측정의 Phase 1
+reference preset에 적용했으며 gate를 통과했습니다. 더 긴 context나 다른
+corpus/model에 대한 승인은 해당 조건으로
+다시 측정해야 합니다.
+
+출력 JSON에는 preset별 `perplexity_delta_vs_fp16`과
+`relative_perplexity_delta_vs_fp16`이 포함됩니다. `fp16`을 `--modes`에서 빼도
+delta 계산을 위한 baseline pass는 자동으로 별도 실행합니다. Qwen checkpoint가
+BF16 logits를 출력하더라도 NLL은 항상 FP32로 계산합니다. BF16에서
+cross-entropy를 누적하면 이 짧은 평가에서도 baseline PPL이 수% 움직이기 때문에
+quality gate용 수치로 사용할 수 없습니다.
+
+자동 테스트는 외부 checkpoint 다운로드 없이 deterministic tiny Qwen3의 실제
+eager attention을 `head_dim=128`로 실행합니다. 모든 compressed preset에 대해
+fp16 대비 logit RMSE와 relative perplexity delta를 assert하므로 cache/attention
+연동 회귀를 잡지만, random weight 모델의 수치가 pretrained 모델 품질을 대신하지는
+않습니다. 최종 품질 판단에는 위 dataset 평가를 사용해야 합니다.
+
+### Qwen3-8B / WikiText-2 primary quality result
+
+실제 `Qwen/Qwen3-8B` revision
+`b968826d9c46dd6066d109eabc6255188de91218`을 BF16/CUDA SDPA로 적재하고,
+WikiText-2 raw test split revision
+`b08601e04326c79dfdd32d625aee71d232d685c3`의 처음 1,024 token을
+128-token chunk로 측정했습니다. 전체 report와 model/dataset/token hash,
+library version, source fingerprint는
+[`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
+보존했습니다. RTX 3090에서 peak CUDA reservation은 15.55 GiB였습니다.
+
+| Mode | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
+| --- | ---: | ---: | ---: | ---: |
+| `fp16` | 7.13 | 0.00% | 143.86 | 0.00% |
+| `tq4-lm` | 7.11 | -0.22% | 37.09 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | 7.16 | +0.37% | 37.09 | 74.22% |
+| `tq4-uniform` | 7.21 | +1.13% | 37.09 | 74.22% |
+| `tq2-4` | 7.13 | -0.02% | 24.73 | **82.81%** |
+| `tq3-lm` (진단용) | 7.54 | +5.74% | 28.10 | 80.47% |
+| `tq4-lm-qjl` | 7.66 | +7.45% | 38.21 | 73.44% |
+
+`phase1_reference_gate`는 fp16 대비 상대 PPL delta 10%를 기준으로
+기존 Phase 1 압축 preset 네 개만 판정해 통과했습니다. `tq4-lm-wht`는 이
+gate에 포함되지 않은 Phase 2 후보이며, 관측값은 PPL 7.16, fp16 대비
++0.37%였습니다. 후보의 payload는 37.09 MiB로 fp16보다 74.22%
+작았고 static data는 0.08 MiB였습니다. 이는 dense `tq4-lm`의 static data
+4.51 MiB보다 98.25% 작은 값입니다. 이 수치와 표의 음수 delta는 모두
+1,024-token 표본의 관측값이며, 양자화가 일반적으로 fp16보다 더 높은 품질을
+보장한다는 뜻은 아닙니다.
+`tq2-4`는 PPL을 거의 유지하면서 payload를 82.81% 줄인 가장 공격적인
+Phase 1 preset입니다. 반면 `tq4-lm-qjl`은 matched 3-bit control인 `tq3-lm`보다
+PPL과 payload가 모두 불리해 현재는 알고리즘 재현용 optional preset으로 유지합니다.
+
+동일한 Lloyd-Max codebook을 쓰는 `tq4-lm`과 비교하면 이 8B 표본에서 WHT
+후보의 상대 PPL delta가 0.59%p 높아 rotation의 영향을 볼 수 있습니다.
+동일한 WHT를 쓰는 `tq4-uniform`과 비교하면 Lloyd-Max 후보의 상대 delta가
+0.76%p 낮아 codebook의 영향을 분리해 볼 수 있습니다. 이 차이는 한 모델과
+1,024-token 표본의 관측이며 장문 context나 HTP 실행 성능을 대신하지 않습니다.
+
+동일 입력과 전체 mode를 재현하는 pinned 명령은 다음과 같습니다.
+
+```bash
+PYTHONPATH=src python scripts/evaluate_hf.py \
+  --model Qwen/Qwen3-8B \
+  --revision b968826d9c46dd6066d109eabc6255188de91218 \
+  --device cuda \
+  --dtype bfloat16 \
+  --dataset Salesforce/wikitext \
+  --dataset-config wikitext-2-raw-v1 \
+  --dataset-revision b08601e04326c79dfdd32d625aee71d232d685c3 \
+  --dataset-split test \
+  --max-tokens 1024 \
+  --chunk-size 128 \
+  --threads 8 \
+  --modes fp16,tq4-lm,tq4-lm-wht,tq4-uniform,tq2-4,tq3-lm,tq4-lm-qjl
+```
+
+이 전체 측정 명령에는 global threshold를 넣지 않습니다. 저장된 report의
+`phase1_reference_gate`가 기존 Phase 1 압축 preset 네 개만 10% 기준으로
+판정하고, `tq3-lm`과 `tq4-lm-wht`는 각각 진단 및 후보 관측값으로 분리합니다.
+
+### Qwen3-4B / Qwen3-1.7B / WikiText-2 배포 타깃 크기 측정
+
+8B는 실제 Qualcomm 모바일 배포 예산을 넘어서므로, 문서 §11이 권장하는 배포
+타깃 크기인 `Qwen/Qwen3-4B`(약 4.02B)와 `Qwen/Qwen3-1.7B`(약 1.72B)를 8B와
+**동일한 조건**(BF16/CUDA SDPA, WikiText-2 raw test split revision
+`b08601e04326c79dfdd32d625aee71d232d685c3`의 처음 1,024 token, 128-token chunk,
+FP32 loss)으로 측정했습니다. 전체 report와 model/dataset/token hash는
+[`benchmarks/qwen3-4b-wikitext2.json`](benchmarks/qwen3-4b-wikitext2.json)와
+[`benchmarks/qwen3-1.7b-wikitext2.json`](benchmarks/qwen3-1.7b-wikitext2.json)에
+보존했습니다. RTX 3090 peak CUDA reservation은 4B 7.78 GiB, 1.7B 4.10 GiB였습니다.
+
+**Qwen3-4B** (revision `1cfa9a7208912126459214e8b04321603b3df60c`, fp16 PPL 9.99)
+
+| Mode | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
+| --- | ---: | ---: | ---: | ---: |
+| `fp16` | 9.99 | 0.00% | 143.86 | 0.00% |
+| `tq4-lm` | 10.64 | +6.50% | 37.09 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | 10.43 | +4.41% | 37.09 | 74.22% |
+| `tq4-uniform` | 10.33 | +3.38% | 37.09 | 74.22% |
+| `tq2-4` | 11.28 | +12.92% | 24.73 | **82.81%** |
+| `tq3-lm` (진단용) | 12.24 | +22.58% | 28.10 | 80.47% |
+| `tq4-lm-qjl` | 16.92 | +69.35% | 38.21 | 73.44% |
+
+**Qwen3-1.7B** (revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`, fp16 PPL 10.74)
+
+| Mode | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
+| --- | ---: | ---: | ---: | ---: |
+| `fp16` | 10.74 | 0.00% | 111.89 | 0.00% |
+| `tq4-lm` | 12.71 | +18.39% | 28.85 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | 11.78 | +9.65% | 28.85 | 74.22% |
+| `tq4-uniform` | 18.65 | +73.68% | 28.85 | 74.22% |
+| `tq2-4` | 11.96 | +11.35% | 19.23 | **82.81%** |
+| `tq3-lm` (진단용) | 62.37 | +480.74% | 21.85 | 80.47% |
+| `tq4-lm-qjl` | 350.05 | +3159.48% | 29.72 | 73.44% |
+
+이 배포 타깃 측정에서 관찰되는 핵심은 다음과 같습니다.
+
+- **8B의 near-lossless는 배포 크기로 내려오지 않습니다.** 동일 대칭 preset이
+  모델이 작아질수록 단조 악화합니다(`tq4-lm`: 8B −0.22% → 4B +6.50% →
+  1.7B +18.39% → historical 0.6B +113.02%).
+- **`phase1_reference_gate`(gate preset 네 개, 10% 기준)를 4B·1.7B 모두 통과하지
+  못합니다.** 4B는 `tq2-4`(+12.92%)와 `tq4-lm-qjl`(+69.35%)이, 1.7B는 gate 네 개가
+  전부(`tq4-lm` +18.39% 포함) 실패합니다. 현재 gate를 통과한 크기는 8B뿐입니다.
+- **codebook 효과가 배포 크기에서 극적입니다.** 1.7B에서 동일 WHT rotation 위의
+  `tq4-lm-wht`(Lloyd-Max, +9.65%)와 `tq4-uniform`(uniform, +73.68%) 차이가 큽니다.
+  8B에서 근접했던 uniform이 작은 모델에서는 붕괴하므로, 배포 타깃에서는
+  uniform이 아니라 **WHT + Lloyd-Max**가 필요함을 시사합니다.
+- **WHT + Lloyd-Max(`tq4-lm-wht`)가 dense `tq4-lm`보다 오히려 유리합니다.** 4B에서
+  +4.41% vs +6.50%, 1.7B에서 +9.65% vs +18.39%로 delta가 낮으면서 static data도
+  훨씬 작습니다(1.7B 64,288 B vs 3,676,960 B). 1.7B에서 10% 미만인 유일한 preset이
+  바로 이 gate 밖 후보입니다.
+- **outlier 채널 보호(mixed)는 여전히 유효합니다.** 1.7B에서 `tq2-4`(2.5-bit,
+  +11.35%)가 `tq4-lm`(4-bit, +18.39%)보다 낫습니다.
+- 이 수치는 `chunk_size=128`의 prefill 위주 측정이므로 token-by-token
+  decode(`chunk_size=1`)나 장문 context 품질은 별도로 측정해야 합니다.
+
+정리하면 8B 결과는 알고리즘 정확성의 상한 검증이고, 실제 배포 타깃(1.7B/3–4B)에서
+near-lossless를 얻으려면 비대칭 K/V 정책(K bit 상향 + token-0 sink + outlier 채널
+보호)과 WHT + Lloyd-Max codebook 조합이 필요합니다. 위 표의 대칭 preset run은 그
+조합을 포함하지 않습니다.
+
+### Qwen3-8B CUDA smoke
+
+실제 `Qwen/Qwen3-8B` revision
+`b968826d9c46dd6066d109eabc6255188de91218`(8,190,735,360 parameters)을 RTX
+3090에서 BF16으로 직접 적재해 8-token chunk 여러 개와 `tq4-lm` compressed past
+cache를 실행했습니다. Peak CUDA allocation은 15.28 GiB, reservation은 15.30
+GiB로 24 GB VRAM 안에 들어왔습니다. 재현 정보와 수치는
+[`benchmarks/qwen3-8b-cuda-smoke.json`](benchmarks/qwen3-8b-cuda-smoke.json)에
+보존했습니다. 내장 57-token text에서 관측한 PPL delta는 +3.46%, payload 감소는
+74.22%였지만 이 artifact는 loader/cache 경로만 확인하는 **smoke-only**입니다.
+품질 판정에는 위 WikiText-2 primary report를 사용합니다.
+
+### Historical Phase 1 Qwen3 / WikiText-2 정확도 측정
+
+실제 `Qwen/Qwen3-0.6B` checkpoint와 WikiText-2 raw test split의 처음 1,024
+token으로 측정한 historical Phase 1 결과를
+[`benchmarks/qwen3-0.6b-wikitext2.json`](benchmarks/qwen3-0.6b-wikitext2.json)에
+저장했습니다. 이 artifact는 진단 재현과 regression 비교를 위해 그대로 보존하며
+Qwen3-8B의 품질 또는 gate 통과를 의미하지 않습니다. Model revision, dataset/token
+hash, library version 및 당시 평가 코드 fingerprint가 함께 저장되어 있고, 기본
+테스트는 report의 유한성·delta 계산과 historical fingerprint가 바뀌지 않았는지
+검증합니다.
+
+| Mode | Perplexity | fp16 대비 상대 delta | KV payload (MiB) |
+| --- | ---: | ---: | ---: |
+| `fp16` | 12.86 | 0.00% | 111.89 |
+| `tq4-lm` | 27.40 | +113.02% | 28.85 |
+| `tq4-uniform` | 52.22 | +306.01% | 28.85 |
+| `tq2-4` | 32.78 | +154.89% | 19.23 |
+| `tq3-lm` (진단용) | 618.79 | +4711.47% | 21.85 |
+| `tq4-lm-qjl` | 1546.45 | +11924.64% | 29.72 |
+
+이 historical 0.6B run에서는 Phase 1 quantizer preset 네 개가 10%
+`phase1_reference_gate`를 통과하지 못했습니다. 현재 quality 판정은 위 8B
+primary report로 대체되었으며, 8B에서는 해당 gate를 통과했습니다.
+
+당시 0.6B/Qwen2.5 비교 범위에서 수행한 원인 진단의 수치와 반증된 가설은
+[`benchmarks/qwen3-0.6b-kv-diagnostics.json`](benchmarks/qwen3-0.6b-kv-diagnostics.json)에
+별도로 기록했습니다. 핵심은 다음과 같습니다.
+
+- real K/V의 회전 후 분포와 reconstruction error는 sphere-marginal 이론과 일치해
+  코드북/분포 불일치는 원인이 아니었음
+- K top-32 채널은 energy의 평균 87.0%를 차지하지만 V top-32는 34.5%뿐이어서
+  동일한 mixed policy를 K/V에 쓰면 V만 불필요하게 손상됨
+- 후반 query의 token-0 attention mass는 layer 평균 51.0%지만 token-0 norm은
+  오히려 작아, sink는 large-norm이 아니라 Q/K 방향 정렬 현상이었음
+- 현재 chunk까지 즉시 양자화하는 기존 계약과 BF16 loss 누적이 측정을 크게
+  악화시켰으며, exact-current 계약과 FP32 loss로 각각 수정함
+- Qwen2.5-1.5B/512-token 대조에서 global `tq4-lm`은 +544.6%였음.
+  당시 0.6B/1.5B 범위에서는 모델 크기 하나만으로 원인을 설명할 수 없었지만,
+  현재 8B에서 Phase 1 preset이 gate를 통과한 결과는 scale에 따라 robustness가
+  달라질 수 있음을 보여 그 결론을 다른 크기로 일반화할 수 없음
+
+동일 입력을 재현하는 명령은 다음과 같습니다.
+
+```bash
+PYTHONPATH=src python scripts/evaluate_hf.py \
+  --model Qwen/Qwen3-0.6B \
+  --revision c1899de289a04d12100db370d81485cdf75e47ca \
+  --dataset Salesforce/wikitext \
+  --dataset-config wikitext-2-raw-v1 \
+  --dataset-revision b08601e04326c79dfdd32d625aee71d232d685c3 \
+  --dataset-split test \
+  --max-tokens 1024 \
+  --chunk-size 128 \
+  --threads 8 \
+  --modes fp16,tq4-lm,tq4-uniform,tq2-4,tq3-lm,tq4-lm-qjl
+```
+
 ## Reference data flow
 
 ```text
 K/V head vector
-  -> FP32 CPU normalization
-  -> dense orthogonal rotation 또는 signed WHT
-  -> Lloyd-Max 또는 uniform scalar quantization
+  -> 현재 attention에는 원본 K/V 전달
+  -> 저장 policy에서 exact sink/recent와 compressed middle 분리
+  -> middle: FP32 normalization + rotation + scalar quantization
   -> packed indices + FP16 norm (+ optional packed QJL residual)
-  -> Hugging Face attention의 cache 요청 시 CPU dequantization
+  -> 다음 attention부터 past middle cache를 CPU dequantization
 ```
 
-CPU attention을 호출할 때마다 전체 cache를 복원합니다. 이는 1단계에서 수치적
-동작과 안정적인 packed layout을 확립하기 위한 의도적인 구현입니다. 이후
-HTP fused attention operation은 전체 dequantized cache를 materialize하지 않고
-packed cache를 직접 사용해야 합니다.
+`update()`는 저장된 past를 복원한 뒤 현재 원본 K/V를 이어 붙여 attention에
+반환하고, 현재 K/V 자체는 policy에 따라 저장합니다. attention을 호출할 때마다
+`materialize()`가 저장된 past chunk를 복원하므로 호출 한 번의 dequantization 양은
+현재 sequence length에 선형이고, 한 token씩 길이 `L`까지 decode하면 누적 복원량은
+`O(L^2)`입니다.
+Dense rotation preset은 vector당 `O(head_dim^2)` inverse도 수행하므로 이 경로는
+메모리 layout과 정확도 검증용이지 long-context 처리량 reference가 아닙니다.
+이는 1단계에서 수치적 동작과 안정적인 packed layout을 확립하기 위한 의도적인
+구현입니다. 이후 HTP fused attention operation은 전체 dequantized cache를
+materialize하지 않고 packed cache를 직접 사용해야 합니다.
 
 ## 현재 범위
 
-- CPU tensor만 지원
-- Llama/Qwen 계열 모델을 위한 dynamic full-attention cache
+- Quantizer와 compressed payload는 CPU tensor만 지원. HF model은 CUDA에서 실행할
+  수 있고 CPU reference cache가 복원한 past K/V를 model device로 다시 전달
+- Llama/Qwen 계열 모델을 위한 dynamic full-attention cache. `layer_types`에
+  sliding/chunked/기타 attention이 있거나, layer type 정보 없이
+  `sliding_window`/`attention_chunk_size`가 설정된 모델은 생성 시 `ValueError`로
+  거부하여 full-attention mask로 조용히 실행되지 않음
 - QNN graph, HTP op package, Android runtime 및 shared buffer는 아직 미포함
 - Dense QR rotation은 논문 reference이며 signed WHT는 구현 변형
 - QJL은 비교 용도로 제공하지만 주요 4-bit preset에서는 비활성화
+- `crop()`으로 recent window보다 깊게 speculative rollback하면 이미 middle에서
+  양자화된 token의 원본 FP16 값을 복구할 수 없습니다. 순서와 cache 길이는
+  정확하지만, rollback 뒤 recent exact 구간은 다시 채워질 때까지 설정값보다 짧을
+  수 있으므로 speculative decoding 품질은 별도 검증 대상입니다.
 
 ## 참고 자료
 

@@ -22,7 +22,9 @@ class QuantizationConfig:
     uniform_clip_sigma: float = 3.0
     low_bits: int = 2
     high_bits: int = 4
-    high_channels: int = 32
+    # None keeps the mixed-precision split dimension-relative. An explicit
+    # integer remains available for controlled experiments and old callers.
+    high_channels: int | None = None
 
     def __post_init__(self) -> None:
         if self.scheme not in {"fp16", "turbo", "mixed"}:
@@ -39,7 +41,7 @@ class QuantizationConfig:
             raise ValueError("mixed-precision bit widths must be in [1, 8]")
         if self.high_bits < self.low_bits:
             raise ValueError("high_bits must be greater than or equal to low_bits")
-        if self.high_channels < 0:
+        if self.high_channels is not None and self.high_channels < 0:
             raise ValueError("high_channels cannot be negative")
         if self.uniform_clip_sigma <= 0:
             raise ValueError("uniform_clip_sigma must be positive")
@@ -49,16 +51,30 @@ class QuantizationConfig:
             return 16.0
         if self.scheme == "turbo":
             return float(self.bits)
-        if not 0 <= self.high_channels <= dimension:
+        high_channels = self.resolve_high_channels(dimension)
+        low_channels = dimension - high_channels
+        return (high_channels * self.high_bits + low_channels * self.low_bits) / dimension
+
+    def resolve_high_channels(self, dimension: int) -> int:
+        """Resolve the mixed-precision high group for a concrete head dimension."""
+
+        if dimension <= 0:
+            raise ValueError("dimension must be positive")
+        high_channels = dimension // 4 if self.high_channels is None else self.high_channels
+        if not 0 <= high_channels <= dimension:
             raise ValueError("high_channels must fit inside the vector dimension")
-        low_channels = dimension - self.high_channels
-        return (self.high_channels * self.high_bits + low_channels * self.low_bits) / dimension
+        return high_channels
 
 
 _PRESETS: dict[str, QuantizationConfig] = {
     "fp16": QuantizationConfig(scheme="fp16"),
     "tq4-lm": QuantizationConfig(
         scheme="turbo", bits=4, codebook="lloyd-max", rotation="dense"
+    ),
+    # PolarQuant candidate: keep the MSE-optimal scalar codebook while using
+    # the signed Walsh-Hadamard rotation intended for the accelerator path.
+    "tq4-lm-wht": QuantizationConfig(
+        scheme="turbo", bits=4, codebook="lloyd-max", rotation="wht"
     ),
     "tq4-uniform": QuantizationConfig(
         scheme="turbo", bits=4, codebook="uniform", rotation="wht"
@@ -69,7 +85,11 @@ _PRESETS: dict[str, QuantizationConfig] = {
         rotation="dense",
         low_bits=2,
         high_bits=4,
-        high_channels=32,
+    ),
+    # Matched Algorithm 1 control for tq4-lm-qjl: the same 3-bit MSE stage,
+    # without the additional 1-bit QJL residual correction.
+    "tq3-lm": QuantizationConfig(
+        scheme="turbo", bits=3, codebook="lloyd-max", rotation="dense"
     ),
     "tq4-lm-qjl": QuantizationConfig(
         scheme="turbo", bits=4, codebook="lloyd-max", rotation="dense", qjl=True
@@ -78,7 +98,7 @@ _PRESETS: dict[str, QuantizationConfig] = {
 
 
 def preset(name: str) -> QuantizationConfig:
-    """Return one of the phase-1 configurations named in the implementation plan."""
+    """Return a named reference, diagnostic, or accelerator-candidate config."""
 
     try:
         return _PRESETS[name]
@@ -89,4 +109,3 @@ def preset(name: str) -> QuantizationConfig:
 
 def preset_names() -> tuple[str, ...]:
     return tuple(_PRESETS)
-

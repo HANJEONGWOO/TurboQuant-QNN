@@ -37,7 +37,7 @@ def main() -> None:
     )
 
     header = (
-        f"{'preset':<16} {'MSE':>10} {'cosine':>10} {'IP MSE':>10} "
+        f"{'preset':<16} {'MSE':>10} {'cosine':>10} {'IP MSE':>10} {'IP bias':>11} "
         f"{'payload/vector':>16} {'static KiB':>12}"
     )
     print(header)
@@ -53,11 +53,11 @@ def main() -> None:
         payload_per_vector = compressed.payload_nbytes / args.vectors
         print(
             f"{name:<16} {reconstruction['mse']:>10.6f} {reconstruction['cosine']:>10.6f} "
-            f"{inner_product['ip_mse']:>10.6f} {payload_per_vector:>13.2f} B "
+            f"{inner_product['ip_mse']:>10.6f} {inner_product['ip_bias']:>11.3e} "
+            f"{payload_per_vector:>13.2f} B "
             f"{quantizer.static_nbytes / 1024:>11.2f}"
         )
 
 
 if __name__ == "__main__":
     main()
-

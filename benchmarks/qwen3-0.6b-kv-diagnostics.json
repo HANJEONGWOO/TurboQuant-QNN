@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "measured_at": "2026-07-17T13:51:20+09:00",
+  "provenance": {
+    "model_id": "Qwen/Qwen3-0.6B",
+    "model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+    "dataset_id": "Salesforce/wikitext",
+    "dataset_config": "wikitext-2-raw-v1",
+    "dataset_revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+    "transformers_version": "5.13.1",
+    "torch_version": "2.13.0+cu130",
+    "capture": "post-RoPE native DynamicCache K/V",
+    "captured_shape": [
+      28,
+      8,
+      256,
+      128
+    ]
+  },
+  "conclusions": {
+    "real_kv_distribution_mismatch": false,
+    "uniform_clip_saturation_is_primary_cause": false,
+    "key_channel_outliers": true,
+    "value_channel_outliers": false,
+    "token0_attention_sink": true,
+    "token0_large_norm_sink": false,
+    "immediate_current_chunk_quantization_is_primary_cause": true,
+    "symmetric_key_value_policy_is_appropriate": false,
+    "bfloat16_cross_entropy_is_accurate_enough": false
+  },
+  "real_kv_reconstruction": {
+    "K": {
+      "tq4-lm": {
+        "relative_l2": 0.09497,
+        "mean_cosine": 0.99547
+      },
+      "tq3-lm": {
+        "relative_l2": 0.18553,
+        "mean_cosine": 0.98306
+      },
+      "tq2-4": {
+        "relative_l2": 0.11031,
+        "mean_cosine": 0.98791
+      }
+    },
+    "V": {
+      "tq4-lm": {
+        "relative_l2": 0.09646,
+        "mean_cosine": 0.99542
+      },
+      "tq3-lm": {
+        "relative_l2": 0.18398,
+        "mean_cosine": 0.9831
+      },
+      "tq2-4": {
+        "relative_l2": 0.28724,
+        "mean_cosine": 0.96
+      }
+    }
+  },
+  "rotated_coordinate_fit": {
+    "sphere_marginal_ks_mean": {
+      "K": 0.0111,
+      "V": 0.00654
+    },
+    "kurtosis": {
+      "K": -0.0368,
+      "V": -0.0459,
+      "sphere_theory": -0.04615
+    },
+    "three_sigma_tail_ratio_vs_theory": {
+      "K": 0.976,
+      "V": 0.954
+    },
+    "uniform_hard_clip_rate": {
+      "K": 0.00054,
+      "V": 0.00219
+    }
+  },
+  "channel_outliers": {
+    "top32_energy_share_mean": {
+      "K": 0.87,
+      "V": 0.345
+    },
+    "max_over_median_channel_mean_abs": {
+      "K": 33.0,
+      "V": 1.5
+    },
+    "first128_vs_second128_top32_jaccard": {
+      "K": 0.832,
+      "V": 0.64
+    },
+    "k_norm_weight_log_correlation_mean": 0.53,
+    "activation_vs_k_norm_weight_top32_overlap_mean": 21.0
+  },
+  "attention_sink": {
+    "queries": "positions 128 through 255",
+    "token0_attention_mass_layer_mean": 0.5095,
+    "token0_attention_mass_layer_median": 0.482,
+    "token0_attention_mass_layer_max": 0.8157,
+    "token0_attention_mass_head_layer_p90": 0.862,
+    "token0_norm": {
+      "K": 37.98,
+      "V": 2.79
+    },
+    "later_token_norm_median": {
+      "K": 50.66,
+      "V": 26.28
+    }
+  },
+  "evaluation_contract_256_tokens": {
+    "loss_dtype": "float32",
+    "chunk128_perplexity": {
+      "native": 29.7153,
+      "fp16_cache": 29.7153,
+      "tq4_immediate_current_quantization": 111.1367,
+      "tq4_exact_current": 38.7115,
+      "tq2_4_immediate_current_quantization": 75.4134,
+      "tq2_4_exact_current": 33.7953
+    }
+  },
+  "key_value_path_ablation_128_tokens": {
+    "contract": "legacy immediate-current quantization",
+    "perplexity": {
+      "fp16_fp16": 24.13,
+      "tq4_key_fp16_value": 66.93,
+      "fp16_key_tq4_value": 23.69,
+      "tq2_4_key_fp16_value": 41.41,
+      "fp16_key_tq2_4_value": 26.67,
+      "tq2_4_key_tq4_value": 44.57
+    }
+  },
+  "cross_model_check": {
+    "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+    "model_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+    "input_tokens": 512,
+    "chunk_size": 128,
+    "head_dim": 128,
+    "perplexity": {
+      "fp16": 8.886572567805278,
+      "tq4-lm": 57.285392251222696
+    },
+    "relative_delta_vs_fp16": {
+      "tq4-lm": 5.446286441046922
+    }
+  }
+}

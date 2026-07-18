@@ -1,0 +1,128 @@
+{
+  "schema_version": 2,
+  "measured_at": "2026-07-17T13:51:20+09:00",
+  "phase1_reference_gate": {
+    "max_relative_perplexity_delta": 0.1,
+    "modes": [
+      "tq4-lm",
+      "tq4-uniform",
+      "tq2-4",
+      "tq4-lm-qjl"
+    ],
+    "passed": false,
+    "failed_modes": [
+      "tq4-lm",
+      "tq4-uniform",
+      "tq2-4",
+      "tq4-lm-qjl"
+    ]
+  },
+  "provenance": {
+    "model_id": "Qwen/Qwen3-0.6B",
+    "model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+    "dataset_id": "Salesforce/wikitext",
+    "dataset_config": "wikitext-2-raw-v1",
+    "dataset_revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+    "dataset_split": "test",
+    "dataset_fingerprint": "a46124b21ac53738",
+    "dataset_arrow_sha256": "2b8a3efac7b468cbe6432edba5f55c21e435d93873acc6727431f08d5ed328ea",
+    "joined_text_sha256": "c5b5caea5bd655cb221545a484f2f0f59d35092a17a66840d7b9513d0b99687d",
+    "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f",
+    "source_sha256": "7d4208dfd67365a113d3fd1bfaa5bc83ff5abe4bcca563f79e41aacee89eabe4",
+    "source_tree_base_commit": "0d1bc71744bea2c49aaf3c14d4905140dee5bca3",
+    "model_dtype": "torch.bfloat16",
+    "loss_dtype": "torch.float32",
+    "attention_implementation": "sdpa",
+    "torch_version": "2.13.0+cu130",
+    "transformers_version": "5.13.1",
+    "datasets_version": "5.0.0"
+  },
+  "evaluation": {
+    "input_tokens": 1024,
+    "evaluated_tokens": 1023,
+    "chunk_size": 128,
+    "threads": 8,
+    "preset_seed": 42,
+    "dataset_max_rows": 10000,
+    "add_special_tokens": true,
+    "cache_return_contract": "dequantized_past_plus_exact_current",
+    "required_phase1_modes": [
+      "fp16",
+      "tq4-lm",
+      "tq4-uniform",
+      "tq2-4",
+      "tq4-lm-qjl"
+    ],
+    "diagnostic_modes": [
+      "tq3-lm"
+    ]
+  },
+  "results": [
+    {
+      "mode": "fp16",
+      "perplexity": 12.860666934388778,
+      "perplexity_delta_vs_fp16": 0.0,
+      "relative_perplexity_delta_vs_fp16": 0.0,
+      "kv_payload_bytes": 117325824,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 0,
+      "key_effective_index_bits": 16.0,
+      "value_effective_index_bits": 16.0
+    },
+    {
+      "mode": "tq4-lm",
+      "perplexity": 27.39519907666872,
+      "perplexity_delta_vs_fp16": 14.534532142279943,
+      "relative_perplexity_delta_vs_fp16": 1.1301538416655,
+      "kv_payload_bytes": 30248064,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 3676960,
+      "key_effective_index_bits": 4.0,
+      "value_effective_index_bits": 4.0
+    },
+    {
+      "mode": "tq4-uniform",
+      "perplexity": 52.2153259169307,
+      "perplexity_delta_vs_fp16": 39.35465898254192,
+      "relative_perplexity_delta_vs_fp16": 3.060079168780084,
+      "kv_payload_bytes": 30248064,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 64288,
+      "key_effective_index_bits": 4.0,
+      "value_effective_index_bits": 4.0
+    },
+    {
+      "mode": "tq2-4",
+      "perplexity": 32.780432579932395,
+      "perplexity_delta_vs_fp16": 19.919765645543617,
+      "relative_perplexity_delta_vs_fp16": 1.548890562765385,
+      "kv_payload_bytes": 20165376,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 2359616,
+      "key_effective_index_bits": 2.5,
+      "value_effective_index_bits": 2.5
+    },
+    {
+      "mode": "tq3-lm",
+      "perplexity": 618.7869593120352,
+      "perplexity_delta_vs_fp16": 605.9262923776464,
+      "relative_perplexity_delta_vs_fp16": 47.11468662308872,
+      "kv_payload_bytes": 22915200,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 3673376,
+      "key_effective_index_bits": 3.0,
+      "value_effective_index_bits": 3.0
+    },
+    {
+      "mode": "tq4-lm-qjl",
+      "perplexity": 1546.448499826574,
+      "perplexity_delta_vs_fp16": 1533.5878328921854,
+      "relative_perplexity_delta_vs_fp16": 119.24636884821645,
+      "kv_payload_bytes": 31164672,
+      "kv_exact_payload_bytes": 0,
+      "kv_static_bytes": 7343392,
+      "key_effective_index_bits": 4.0,
+      "value_effective_index_bits": 4.0
+    }
+  ]
+}
