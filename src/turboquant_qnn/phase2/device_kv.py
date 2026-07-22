@@ -156,17 +156,24 @@ class DeviceKVLayout:
             "logical_bhsd_view": [batch, head, token, channel],
         }
 
-    def to_manifest(self, *, layer_index: int) -> dict[str, object]:
-        if not 0 <= layer_index < self.num_layers:
+    def to_manifest(self, *, layer_index: int | None = None) -> dict[str, object]:
+        """Describe the fixed allocation, optionally binding one invocation layer.
+
+        ``layer_index`` is deliberately optional: it is an execution argument,
+        not part of the multi-layer cache geometry.  The one-layer Phase-2B
+        harness records it for convenience, while the full-model ABI omits it so
+        every decoder layer shares one geometry hash.
+        """
+
+        if layer_index is not None and not 0 <= layer_index < self.num_layers:
             raise ValueError(f"layer_index {layer_index} is outside the allocation")
-        return {
+        manifest: dict[str, object] = {
             "name": "tqkv-device-v2",
             "version": DEVICE_KV_VERSION,
             "owner": "S26_CPU",
             "allocation": "MAP_SHARED fixed-capacity file",
             "batch_size": self.batch_size,
             "num_layers": self.num_layers,
-            "active_layer": layer_index,
             "num_kv_heads": self.num_kv_heads,
             "head_dim": self.head_dim,
             "max_tokens": self.max_tokens,
@@ -205,6 +212,9 @@ class DeviceKVLayout:
                 "total_bytes": self.total_bytes,
             },
         }
+        if layer_index is not None:
+            manifest["active_layer"] = layer_index
+        return manifest
 
 
 def inspect_device_kv_cache(

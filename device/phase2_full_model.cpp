@@ -1,0 +1,1981 @@
+// Copyright (c) 2026.
+//
+// Phase-2 full-model Android runner for Qwen3-1.7B.  The process keeps every
+// offline-prepared QNN context binary and every CPU-side model constant alive,
+// creates the HTP backend/device exactly once, retrieves all graph handles, and
+// interleaves native W8A16 HTP linears with the CPU TurboQuant attention path.
+//
+// The runner deliberately consumes native QNN uFxp16 tensors.  It does not use
+// qnn-net-run, temporary tensor files, a host process, or a host fallback.
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <fstream>
+#include <iomanip>
+#include <initializer_list>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "QnnInterface.h"
+#include "QnnProperty.h"
+#include "System/QnnSystemContext.h"
+#include "System/QnnSystemInterface.h"
+
+namespace {
+
+constexpr std::array<char, 8> kCacheMagic = {'T', 'Q', 'K', 'V', 'D', 'V', '2', '\0'};
+constexpr uint32_t kCacheVersion = 2;
+constexpr uint32_t kCacheHeaderBytes = 256;
+constexpr uint32_t kLayerStateBytes = 64;
+constexpr uint32_t kCacheAlignment = 64;
+constexpr uint32_t kCacheFlags = 0x3;
+constexpr uint32_t kQnnUfixedPoint16 = 0x0416;
+constexpr uint32_t kQnnFloat16 = 0x0216;
+constexpr uint32_t kProjectionLayoutBshd = 1;
+constexpr uint32_t kCacheLayoutLhtc = 2;
+constexpr size_t kExpectedLayers = 28;
+constexpr size_t kExpectedHiddenSize = 2048;
+constexpr size_t kExpectedIntermediateSize = 6144;
+constexpr size_t kExpectedQueryHeads = 16;
+constexpr size_t kExpectedKvHeads = 8;
+constexpr size_t kExpectedHeadDim = 128;
+constexpr size_t kExpectedVocabSize = 151936;
+constexpr size_t kExpectedPrefillTokens = 16;
+constexpr size_t kExpectedDecodeSteps = 2;
+constexpr size_t kLinearsPerLayer = 7;
+constexpr size_t kExpectedContexts = 8;
+constexpr size_t kPageBytes = 4096;
+constexpr uint64_t kContextMemoryLimitMb = 512;
+
+using CliArgs = std::unordered_map<std::string, std::string>;
+
+[[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
+
+size_t checked_mul(size_t left, size_t right, const std::string& what) {
+  if (left != 0 && right > std::numeric_limits<size_t>::max() / left) {
+    fail(what + " exceeds the addressable size range");
+  }
+  return left * right;
+}
+
+size_t checked_product(std::initializer_list<size_t> values, const std::string& what) {
+  size_t result = 1;
+  for (const size_t value : values) result = checked_mul(result, value, what);
+  return result;
+}
+
+uint64_t checked_add_u64(uint64_t left, uint64_t right, const std::string& what) {
+  if (right > std::numeric_limits<uint64_t>::max() - left) {
+    fail(what + " exceeds the uint64 range");
+  }
+  return left + right;
+}
+
+uint64_t checked_mul_u64(uint64_t left, uint64_t right, const std::string& what) {
+  if (left != 0 && right > std::numeric_limits<uint64_t>::max() / left) {
+    fail(what + " exceeds the uint64 range");
+  }
+  return left * right;
+}
+
+uint64_t align_up_u64(uint64_t value, uint64_t alignment, const std::string& what) {
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+    fail("invalid alignment for " + what);
+  }
+  return checked_add_u64(value, alignment - 1, what) & ~(alignment - 1);
+}
+
+std::string trim(const std::string& input) {
+  const size_t first = input.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) return {};
+  const size_t last = input.find_last_not_of(" \t\r\n");
+  return input.substr(first, last - first + 1);
+}
+
+std::string parent_directory(const std::string& path) {
+  const size_t separator = path.find_last_of('/');
+  if (separator == std::string::npos) return ".";
+  if (separator == 0) return "/";
+  return path.substr(0, separator);
+}
+
+std::string relative_path(const std::string& root, const std::string& value,
+                          const std::string& key) {
+  if (value.empty() || value.front() == '/') {
+    fail(key + " must be a non-empty stage-root-relative path");
+  }
+  std::istringstream components(value);
+  std::string component;
+  while (std::getline(components, component, '/')) {
+    if (component.empty() || component == "." || component == "..") {
+      fail(key + " contains an unsafe path component");
+    }
+  }
+  return root == "/" ? root + value : root + "/" + value;
+}
+
+CliArgs parse_cli(int argc, char** argv) {
+  CliArgs result;
+  for (int index = 1; index < argc; index += 2) {
+    const std::string key = argv[index];
+    if (key.rfind("--", 0) != 0 || index + 1 >= argc) {
+      fail("arguments must be --name value pairs");
+    }
+    const auto inserted = result.emplace(key.substr(2), argv[index + 1]);
+    if (!inserted.second) fail("duplicate CLI argument --" + key.substr(2));
+  }
+  return result;
+}
+
+const std::string& require_cli(const CliArgs& args, const std::string& name) {
+  const auto found = args.find(name);
+  if (found == args.end()) fail("missing --" + name);
+  return found->second;
+}
+
+class Plan {
+ public:
+  explicit Plan(const std::string& path) : path_(path), root_(parent_directory(path)) {
+    std::ifstream stream(path);
+    if (!stream) fail("cannot open plan " + path + ": " + std::strerror(errno));
+    std::string line;
+    size_t line_number = 0;
+    while (std::getline(stream, line)) {
+      ++line_number;
+      line = trim(line);
+      if (line.empty() || line.front() == '#') continue;
+      const size_t separator = line.find('=');
+      if (separator == std::string::npos || separator == 0) {
+        fail(path + ":" + std::to_string(line_number) + " is not key=value");
+      }
+      const std::string key = trim(line.substr(0, separator));
+      const std::string value = trim(line.substr(separator + 1));
+      if (key.empty() || value.empty()) {
+        fail(path + ":" + std::to_string(line_number) + " has an empty key/value");
+      }
+      if (!values_.emplace(key, value).second) {
+        fail(path + ": duplicate key " + key);
+      }
+    }
+    if (!stream.eof()) fail("failed reading plan " + path);
+  }
+
+  const std::string& get(const std::string& key) const {
+    const auto found = values_.find(key);
+    if (found == values_.end()) fail("plan is missing " + key);
+    return found->second;
+  }
+
+  bool has(const std::string& key) const { return values_.find(key) != values_.end(); }
+
+  size_t size_value(const std::string& key) const {
+    const std::string& text = get(key);
+    if (text.empty() || text.front() == '-') fail(key + " must be non-negative");
+    size_t consumed = 0;
+    const unsigned long long value = std::stoull(text, &consumed);
+    if (consumed != text.size() || value > std::numeric_limits<size_t>::max()) {
+      fail("invalid size value for " + key + ": " + text);
+    }
+    return static_cast<size_t>(value);
+  }
+
+  int32_t int32_value(const std::string& key) const {
+    const std::string& text = get(key);
+    size_t consumed = 0;
+    const long long value = std::stoll(text, &consumed);
+    if (consumed != text.size() || value < std::numeric_limits<int32_t>::min() ||
+        value > std::numeric_limits<int32_t>::max()) {
+      fail("invalid int32 value for " + key + ": " + text);
+    }
+    return static_cast<int32_t>(value);
+  }
+
+  float float_value(const std::string& key) const {
+    const std::string& text = get(key);
+    size_t consumed = 0;
+    const float value = std::stof(text, &consumed);
+    if (consumed != text.size() || !std::isfinite(value)) {
+      fail("invalid finite float for " + key + ": " + text);
+    }
+    return value;
+  }
+
+  std::string file(const std::string& key) const { return relative_path(root_, get(key), key); }
+  const std::string& root() const { return root_; }
+
+ private:
+  std::string path_;
+  std::string root_;
+  std::unordered_map<std::string, std::string> values_;
+};
+
+std::vector<uint8_t> read_all_bytes(const std::string& path) {
+  std::ifstream stream(path, std::ios::binary | std::ios::ate);
+  if (!stream) fail("cannot open " + path + ": " + std::strerror(errno));
+  const std::streamoff end = stream.tellg();
+  if (end <= 0 || static_cast<uint64_t>(end) > std::numeric_limits<size_t>::max()) {
+    fail(path + " is empty or too large");
+  }
+  const size_t bytes = static_cast<size_t>(end);
+  if (bytes > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+    fail(path + " exceeds the stream size range");
+  }
+  std::vector<uint8_t> result(bytes);
+  stream.seekg(0);
+  stream.read(reinterpret_cast<char*>(result.data()), static_cast<std::streamsize>(bytes));
+  if (!stream) fail("failed reading " + path);
+  return result;
+}
+
+template <typename T>
+std::vector<T> read_exact(const std::string& path, size_t count) {
+  const size_t expected = checked_mul(count, sizeof(T), path + " bytes");
+  std::vector<uint8_t> bytes = read_all_bytes(path);
+  if (bytes.size() != expected) {
+    fail(path + " has " + std::to_string(bytes.size()) + " bytes; expected " +
+         std::to_string(expected));
+  }
+  std::vector<T> result(count);
+  std::memcpy(result.data(), bytes.data(), bytes.size());
+  return result;
+}
+
+void write_f32(const std::string& path, const std::vector<float>& values) {
+  const size_t bytes = checked_mul(values.size(), sizeof(float), path + " bytes");
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  if (!stream) fail("cannot create " + path + ": " + std::strerror(errno));
+  stream.write(reinterpret_cast<const char*>(values.data()),
+               static_cast<std::streamsize>(bytes));
+  if (!stream) fail("failed writing " + path);
+}
+
+uint64_t touch_bytes(const uint8_t* data, size_t bytes) {
+  uint64_t checksum = 0;
+  for (size_t offset = 0; offset < bytes; offset += kPageBytes) checksum += data[offset];
+  if (bytes != 0) checksum += data[bytes - 1];
+  return checksum;
+}
+
+template <typename T>
+uint64_t touch_vector(const std::vector<T>& values) {
+  return touch_bytes(reinterpret_cast<const uint8_t*>(values.data()),
+                     checked_mul(values.size(), sizeof(T), "resident vector"));
+}
+
+struct ProcessMemory {
+  uint64_t vm_size_kb = 0;
+  uint64_t vm_rss_kb = 0;
+  uint64_t vm_hwm_kb = 0;
+};
+
+ProcessMemory process_memory() {
+  std::ifstream stream("/proc/self/status");
+  if (!stream) fail("cannot read /proc/self/status");
+  ProcessMemory result;
+  std::string line;
+  while (std::getline(stream, line)) {
+    std::istringstream fields(line);
+    std::string name;
+    uint64_t value = 0;
+    fields >> name >> value;
+    if (name == "VmSize:") result.vm_size_kb = value;
+    if (name == "VmRSS:") result.vm_rss_kb = value;
+    if (name == "VmHWM:") result.vm_hwm_kb = value;
+  }
+  return result;
+}
+
+void log_memory(const std::string& phase) {
+  const ProcessMemory memory = process_memory();
+  std::cout << "FULL_MODEL_RSS phase=" << phase << " vm_size_kb=" << memory.vm_size_kb
+            << " rss_kb=" << memory.vm_rss_kb << " hwm_kb=" << memory.vm_hwm_kb
+            << " pid=" << getpid() << '\n';
+}
+
+float bfloat16_to_float(uint16_t value) {
+  const uint32_t bits = static_cast<uint32_t>(value) << 16;
+  float result = 0.0f;
+  std::memcpy(&result, &bits, sizeof(result));
+  return result;
+}
+
+uint16_t float_to_half(float value) {
+  static_assert(sizeof(_Float16) == sizeof(uint16_t));
+  const _Float16 half = static_cast<_Float16>(value);
+  uint16_t result = 0;
+  std::memcpy(&result, &half, sizeof(result));
+  return result;
+}
+
+float half_to_float(uint16_t value) {
+  _Float16 half = 0;
+  std::memcpy(&half, &value, sizeof(value));
+  return static_cast<float>(half);
+}
+
+void rmsnorm(const std::vector<float>& input, const std::vector<float>& weight,
+             size_t rows, size_t dimension, float epsilon, std::vector<float>* output) {
+  const size_t count = checked_product({rows, dimension}, "RMSNorm tensor");
+  if (input.size() != count || weight.size() != dimension) fail("RMSNorm shape mismatch");
+  output->resize(count);
+  for (size_t row = 0; row < rows; ++row) {
+    const size_t base = row * dimension;
+    float sum = 0.0f;
+    for (size_t channel = 0; channel < dimension; ++channel) {
+      const float value = input[base + channel];
+      sum += value * value;
+    }
+    const float inverse = 1.0f / std::sqrt(sum / static_cast<float>(dimension) + epsilon);
+    for (size_t channel = 0; channel < dimension; ++channel) {
+      (*output)[base + channel] = input[base + channel] * inverse * weight[channel];
+    }
+  }
+}
+
+void add_in_place(std::vector<float>* target, const std::vector<float>& branch) {
+  if (target->size() != branch.size()) fail("residual add shape mismatch");
+  for (size_t index = 0; index < target->size(); ++index) (*target)[index] += branch[index];
+}
+
+std::vector<float> silu_multiply(const std::vector<float>& gate,
+                                 const std::vector<float>& up) {
+  if (gate.size() != up.size()) fail("SiLU multiply shape mismatch");
+  std::vector<float> output(gate.size());
+  for (size_t index = 0; index < gate.size(); ++index) {
+    const float value = gate[index];
+    output[index] = (value / (1.0f + std::exp(-value))) * up[index];
+  }
+  return output;
+}
+
+void fwht(std::vector<float>* values) {
+  const size_t dimension = values->size();
+  if (dimension == 0 || (dimension & (dimension - 1)) != 0) {
+    fail("FWHT dimension must be a positive power of two");
+  }
+  for (size_t half = 1; half < dimension; half *= 2) {
+    for (size_t block = 0; block < dimension; block += 2 * half) {
+      for (size_t offset = 0; offset < half; ++offset) {
+        const float left = (*values)[block + offset];
+        const float right = (*values)[block + half + offset];
+        (*values)[block + offset] = left + right;
+        (*values)[block + half + offset] = left - right;
+      }
+    }
+  }
+  const float scale = 1.0f / std::sqrt(static_cast<float>(dimension));
+  for (float& value : *values) value *= scale;
+}
+
+struct Rotation {
+  std::vector<float> signs_in;
+  std::vector<float> signs_out;
+};
+
+#pragma pack(push, 1)
+struct CacheHeader {
+  char magic[8];
+  uint32_t version;
+  uint32_t header_bytes;
+  uint32_t alignment;
+  uint32_t flags;
+  uint32_t batch_size;
+  uint32_t num_layers;
+  uint32_t num_kv_heads;
+  uint32_t head_dim;
+  uint32_t max_tokens;
+  uint32_t packed_width;
+  uint32_t projection_dtype;
+  uint32_t norm_dtype;
+  uint32_t index_bits;
+  uint32_t projection_layout;
+  uint32_t cache_layout;
+  uint32_t reserved0;
+  uint64_t layer_state_offset;
+  uint64_t key_indices_offset;
+  uint64_t key_norms_offset;
+  uint64_t value_indices_offset;
+  uint64_t value_norms_offset;
+  uint64_t index_head_stride;
+  uint64_t index_layer_stride;
+  uint64_t norm_head_stride;
+  uint64_t norm_layer_stride;
+  uint64_t total_bytes;
+  uint64_t generation;
+  uint8_t abi_id[32];
+  uint8_t reserved[64];
+};
+
+struct LayerState {
+  uint32_t committed_tokens;
+  uint32_t reserved0;
+  uint64_t generation;
+  uint8_t reserved[48];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(CacheHeader) == kCacheHeaderBytes);
+static_assert(sizeof(LayerState) == kLayerStateBytes);
+
+struct CacheGeometry {
+  uint64_t layer_state_offset = 0;
+  uint64_t key_indices_offset = 0;
+  uint64_t key_norms_offset = 0;
+  uint64_t value_indices_offset = 0;
+  uint64_t value_norms_offset = 0;
+  uint64_t index_head_stride = 0;
+  uint64_t index_layer_stride = 0;
+  uint64_t norm_head_stride = 0;
+  uint64_t norm_layer_stride = 0;
+  uint64_t total_bytes = 0;
+};
+
+CacheGeometry cache_geometry(uint32_t layers, uint32_t heads, uint32_t head_dim,
+                             uint32_t max_tokens) {
+  const uint64_t packed_width = head_dim / 2;
+  CacheGeometry result;
+  result.layer_state_offset = kCacheHeaderBytes;
+  result.index_head_stride = align_up_u64(
+      checked_mul_u64(max_tokens, packed_width, "index head stride"), kCacheAlignment,
+      "index head stride");
+  result.index_layer_stride = checked_mul_u64(heads, result.index_head_stride,
+                                               "index layer stride");
+  result.norm_head_stride = align_up_u64(
+      checked_mul_u64(max_tokens, sizeof(uint16_t), "norm head stride"), kCacheAlignment,
+      "norm head stride");
+  result.norm_layer_stride = checked_mul_u64(heads, result.norm_head_stride,
+                                              "norm layer stride");
+  result.key_indices_offset = align_up_u64(
+      checked_add_u64(result.layer_state_offset,
+                      checked_mul_u64(layers, kLayerStateBytes, "layer states"),
+                      "key indices offset"),
+      kCacheAlignment, "key indices offset");
+  result.key_norms_offset = align_up_u64(
+      checked_add_u64(result.key_indices_offset,
+                      checked_mul_u64(layers, result.index_layer_stride, "key indices"),
+                      "key norms offset"),
+      kCacheAlignment, "key norms offset");
+  result.value_indices_offset = align_up_u64(
+      checked_add_u64(result.key_norms_offset,
+                      checked_mul_u64(layers, result.norm_layer_stride, "key norms"),
+                      "value indices offset"),
+      kCacheAlignment, "value indices offset");
+  result.value_norms_offset = align_up_u64(
+      checked_add_u64(result.value_indices_offset,
+                      checked_mul_u64(layers, result.index_layer_stride, "value indices"),
+                      "value norms offset"),
+      kCacheAlignment, "value norms offset");
+  result.total_bytes = align_up_u64(
+      checked_add_u64(result.value_norms_offset,
+                      checked_mul_u64(layers, result.norm_layer_stride, "value norms"),
+                      "cache size"),
+      kCacheAlignment, "cache size");
+  return result;
+}
+
+uint8_t hex_nibble(char value) {
+  if (value >= '0' && value <= '9') return static_cast<uint8_t>(value - '0');
+  if (value >= 'a' && value <= 'f') return static_cast<uint8_t>(value - 'a' + 10);
+  if (value >= 'A' && value <= 'F') return static_cast<uint8_t>(value - 'A' + 10);
+  fail("cache.abi_id must contain 64 hexadecimal characters");
+}
+
+std::array<uint8_t, 32> parse_abi_id(const std::string& text) {
+  if (text.size() != 64) fail("cache.abi_id must contain 64 hexadecimal characters");
+  std::array<uint8_t, 32> result{};
+  for (size_t index = 0; index < result.size(); ++index) {
+    result[index] = static_cast<uint8_t>((hex_nibble(text[index * 2]) << 4) |
+                                         hex_nibble(text[index * 2 + 1]));
+  }
+  return result;
+}
+
+int sync_mapping(void* address, size_t bytes, int flags) {
+  int result = 0;
+  do {
+    result = msync(address, bytes, flags);
+  } while (result != 0 && errno == EINTR);
+  return result;
+}
+
+class MappedKvCache {
+ public:
+  MappedKvCache(const std::string& path, uint32_t layers, uint32_t heads, uint32_t head_dim,
+                uint32_t max_tokens, const std::array<uint8_t, 32>& abi_id)
+      : path_(path), geometry_(cache_geometry(layers, heads, head_dim, max_tokens)) {
+    const uint16_t endian_probe = 1;
+    if (*reinterpret_cast<const uint8_t*>(&endian_probe) != 1) {
+      fail("device KV ABI requires a little-endian CPU");
+    }
+    fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd_ < 0) fail("cannot open cache " + path + ": " + std::strerror(errno));
+    try {
+      if (flock(fd_, LOCK_EX) != 0) fail("cannot lock cache " + path + ": " + std::strerror(errno));
+      locked_ = true;
+      struct stat status {};
+      if (fstat(fd_, &status) != 0) fail("cannot stat cache " + path + ": " + std::strerror(errno));
+      const bool created = status.st_size == 0;
+      if (created) {
+        if (geometry_.total_bytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+          fail("cache is too large for off_t");
+        }
+        if (ftruncate(fd_, static_cast<off_t>(geometry_.total_bytes)) != 0) {
+          fail("cannot allocate cache " + path + ": " + std::strerror(errno));
+        }
+        status.st_size = static_cast<off_t>(geometry_.total_bytes);
+      }
+      if (status.st_size < 0 || static_cast<uint64_t>(status.st_size) != geometry_.total_bytes) {
+        fail("cache file size does not match the full-model KV ABI");
+      }
+      bytes_ = static_cast<size_t>(geometry_.total_bytes);
+      mapping_ = static_cast<uint8_t*>(mmap(nullptr, bytes_, PROT_READ | PROT_WRITE,
+                                            MAP_SHARED, fd_, 0));
+      if (mapping_ == MAP_FAILED) {
+        mapping_ = nullptr;
+        fail("cannot mmap cache " + path + ": " + std::strerror(errno));
+      }
+      inode_ = static_cast<uint64_t>(status.st_ino);
+      if (reinterpret_cast<uintptr_t>(mapping_) % kCacheAlignment != 0) {
+        fail("cache mmap base is not 64-byte aligned");
+      }
+      if (created) initialize(layers, heads, head_dim, max_tokens, abi_id);
+      validate(layers, heads, head_dim, max_tokens, abi_id);
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+
+  MappedKvCache(const MappedKvCache&) = delete;
+  MappedKvCache& operator=(const MappedKvCache&) = delete;
+  ~MappedKvCache() { release(); }
+
+  uint32_t sequence(size_t layer) const { return state(layer)->committed_tokens; }
+  uint64_t generation(size_t layer) const { return state(layer)->generation; }
+  size_t packed_width() const { return header()->packed_width; }
+  size_t head_dim() const { return header()->head_dim; }
+  size_t bytes() const { return bytes_; }
+  uint64_t inode() const { return inode_; }
+
+  const uint8_t* index(bool key, size_t layer, size_t head, size_t token) const {
+    const uint64_t plane = key ? header()->key_indices_offset : header()->value_indices_offset;
+    return mapping_ + plane + layer * header()->index_layer_stride +
+           head * header()->index_head_stride + token * header()->packed_width;
+  }
+
+  uint8_t* mutable_index(bool key, size_t layer, size_t head, size_t token) {
+    return const_cast<uint8_t*>(static_cast<const MappedKvCache*>(this)->index(
+        key, layer, head, token));
+  }
+
+  uint16_t norm(bool key, size_t layer, size_t head, size_t token) const {
+    const uint64_t plane = key ? header()->key_norms_offset : header()->value_norms_offset;
+    const uint64_t offset = plane + layer * header()->norm_layer_stride +
+                            head * header()->norm_head_stride + token * sizeof(uint16_t);
+    uint16_t result = 0;
+    std::memcpy(&result, mapping_ + offset, sizeof(result));
+    return result;
+  }
+
+  void set_norm(bool key, size_t layer, size_t head, size_t token, uint16_t value) {
+    const uint64_t plane = key ? header()->key_norms_offset : header()->value_norms_offset;
+    const uint64_t offset = plane + layer * header()->norm_layer_stride +
+                            head * header()->norm_head_stride + token * sizeof(uint16_t);
+    std::memcpy(mapping_ + offset, &value, sizeof(value));
+  }
+
+  void commit(size_t layer, uint32_t committed_tokens) {
+    LayerState* const layer_state = state(layer);
+    if (committed_tokens > header()->max_tokens) fail("KV commit exceeds cache capacity");
+
+    // Keep the old committed length authoritative until every packed K/V and
+    // norm page for this step is durable. This preserves tqkv-device-v2's
+    // payload-before-metadata crash-consistency contract.
+    if (sync_mapping(mapping_, bytes_, MS_SYNC) != 0) {
+      fail("failed to persist full-model KV payload: " +
+           std::string(std::strerror(errno)));
+    }
+
+    const uint64_t old_header_generation = header()->generation;
+    const uint64_t old_layer_generation = layer_state->generation;
+    const uint32_t old_committed_tokens = layer_state->committed_tokens;
+    const uint64_t next = checked_add_u64(old_header_generation, 1, "KV generation");
+    header()->generation = next;
+    layer_state->generation = next;
+    layer_state->committed_tokens = committed_tokens;
+
+    const size_t metadata_bytes = static_cast<size_t>(geometry_.key_indices_offset);
+    if (sync_mapping(mapping_, metadata_bytes, MS_SYNC) != 0) {
+      const int commit_error = errno;
+      header()->generation = old_header_generation;
+      layer_state->generation = old_layer_generation;
+      layer_state->committed_tokens = old_committed_tokens;
+      const int rollback_result = sync_mapping(mapping_, metadata_bytes, MS_SYNC);
+      const int rollback_error = errno;
+      std::string message = "failed to commit full-model KV metadata: " +
+                            std::string(std::strerror(commit_error));
+      if (rollback_result != 0) {
+        message += "; metadata rollback also failed: ";
+        message += std::strerror(rollback_error);
+      }
+      fail(message);
+    }
+  }
+
+  void flush() {
+    if (sync_mapping(mapping_, bytes_, MS_SYNC) != 0) {
+      fail("failed flushing full-model KV cache: " + std::string(std::strerror(errno)));
+    }
+  }
+
+ private:
+  CacheHeader* header() { return reinterpret_cast<CacheHeader*>(mapping_); }
+  const CacheHeader* header() const { return reinterpret_cast<const CacheHeader*>(mapping_); }
+
+  LayerState* state(size_t layer) {
+    if (layer >= header()->num_layers) fail("KV layer is out of range");
+    return reinterpret_cast<LayerState*>(mapping_ + header()->layer_state_offset) + layer;
+  }
+
+  const LayerState* state(size_t layer) const {
+    return const_cast<MappedKvCache*>(this)->state(layer);
+  }
+
+  void initialize(uint32_t layers, uint32_t heads, uint32_t head_dim, uint32_t max_tokens,
+                  const std::array<uint8_t, 32>& abi_id) {
+    std::memset(mapping_, 0, bytes_);
+    CacheHeader value{};
+    std::memcpy(value.magic, kCacheMagic.data(), kCacheMagic.size());
+    value.version = kCacheVersion;
+    value.header_bytes = kCacheHeaderBytes;
+    value.alignment = kCacheAlignment;
+    value.flags = kCacheFlags;
+    value.batch_size = 1;
+    value.num_layers = layers;
+    value.num_kv_heads = heads;
+    value.head_dim = head_dim;
+    value.max_tokens = max_tokens;
+    value.packed_width = head_dim / 2;
+    value.projection_dtype = kQnnUfixedPoint16;
+    value.norm_dtype = kQnnFloat16;
+    value.index_bits = 4;
+    value.projection_layout = kProjectionLayoutBshd;
+    value.cache_layout = kCacheLayoutLhtc;
+    value.layer_state_offset = geometry_.layer_state_offset;
+    value.key_indices_offset = geometry_.key_indices_offset;
+    value.key_norms_offset = geometry_.key_norms_offset;
+    value.value_indices_offset = geometry_.value_indices_offset;
+    value.value_norms_offset = geometry_.value_norms_offset;
+    value.index_head_stride = geometry_.index_head_stride;
+    value.index_layer_stride = geometry_.index_layer_stride;
+    value.norm_head_stride = geometry_.norm_head_stride;
+    value.norm_layer_stride = geometry_.norm_layer_stride;
+    value.total_bytes = geometry_.total_bytes;
+    std::memcpy(value.abi_id, abi_id.data(), abi_id.size());
+    std::memcpy(mapping_, &value, sizeof(value));
+    const size_t metadata_bytes = static_cast<size_t>(geometry_.key_indices_offset);
+    if (sync_mapping(mapping_, metadata_bytes, MS_SYNC) != 0) {
+      fail("failed to initialize full-model KV metadata: " +
+           std::string(std::strerror(errno)));
+    }
+  }
+
+  void validate(uint32_t layers, uint32_t heads, uint32_t head_dim, uint32_t max_tokens,
+                const std::array<uint8_t, 32>& abi_id) const {
+    const CacheHeader& value = *header();
+    if (!std::equal(kCacheMagic.begin(), kCacheMagic.end(), value.magic) ||
+        value.version != kCacheVersion || value.header_bytes != kCacheHeaderBytes ||
+        value.alignment != kCacheAlignment || value.flags != kCacheFlags ||
+        value.batch_size != 1 || value.num_layers != layers || value.num_kv_heads != heads ||
+        value.head_dim != head_dim || value.max_tokens != max_tokens ||
+        value.packed_width != head_dim / 2 || value.projection_dtype != kQnnUfixedPoint16 ||
+        value.norm_dtype != kQnnFloat16 || value.index_bits != 4 ||
+        value.projection_layout != kProjectionLayoutBshd ||
+        value.cache_layout != kCacheLayoutLhtc || value.total_bytes != bytes_ ||
+        value.reserved0 != 0 ||
+        std::any_of(std::begin(value.reserved), std::end(value.reserved),
+                    [](uint8_t byte) { return byte != 0; }) ||
+        std::memcmp(value.abi_id, abi_id.data(), abi_id.size()) != 0) {
+      fail("KV cache metadata does not match full_model.plan");
+    }
+    if (value.layer_state_offset != geometry_.layer_state_offset ||
+        value.key_indices_offset != geometry_.key_indices_offset ||
+        value.key_norms_offset != geometry_.key_norms_offset ||
+        value.value_indices_offset != geometry_.value_indices_offset ||
+        value.value_norms_offset != geometry_.value_norms_offset ||
+        value.index_head_stride != geometry_.index_head_stride ||
+        value.index_layer_stride != geometry_.index_layer_stride ||
+        value.norm_head_stride != geometry_.norm_head_stride ||
+        value.norm_layer_stride != geometry_.norm_layer_stride) {
+      fail("KV cache offset/stride table is invalid");
+    }
+    for (size_t layer = 0; layer < layers; ++layer) {
+      const LayerState& layer_state = *state(layer);
+      if (layer_state.committed_tokens > max_tokens ||
+          layer_state.generation > value.generation || layer_state.reserved0 != 0 ||
+          std::any_of(std::begin(layer_state.reserved), std::end(layer_state.reserved),
+                      [](uint8_t byte) { return byte != 0; })) {
+        fail("KV cache layer state is corrupt");
+      }
+    }
+  }
+
+  void release() noexcept {
+    if (mapping_ != nullptr) {
+      munmap(mapping_, bytes_);
+      mapping_ = nullptr;
+    }
+    if (fd_ >= 0) {
+      if (locked_) flock(fd_, LOCK_UN);
+      close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  std::string path_;
+  CacheGeometry geometry_;
+  int fd_ = -1;
+  uint8_t* mapping_ = nullptr;
+  size_t bytes_ = 0;
+  uint64_t inode_ = 0;
+  bool locked_ = false;
+};
+
+std::vector<float> rotate_forward(const float* values, size_t dimension,
+                                  const Rotation& rotation, float* norm_out) {
+  float norm_squared = 0.0f;
+  for (size_t index = 0; index < dimension; ++index) {
+    norm_squared += values[index] * values[index];
+  }
+  const float norm = std::sqrt(norm_squared);
+  *norm_out = norm;
+  std::vector<float> result(dimension, 0.0f);
+  if (norm <= 1.0e-12f) return result;
+  for (size_t index = 0; index < dimension; ++index) {
+    result[index] = values[index] / norm * rotation.signs_in[index];
+  }
+  fwht(&result);
+  for (size_t index = 0; index < dimension; ++index) {
+    result[index] *= rotation.signs_out[index];
+  }
+  return result;
+}
+
+void append_cache_vector(const float* values, size_t dimension, const Rotation& rotation,
+                         const std::vector<float>& codebook, MappedKvCache* cache, bool key,
+                         size_t layer, size_t head, size_t token) {
+  float norm = 0.0f;
+  const std::vector<float> rotated = rotate_forward(values, dimension, rotation, &norm);
+  cache->set_norm(key, layer, head, token, float_to_half(std::min(norm, 65504.0f)));
+  uint8_t* packed = cache->mutable_index(key, layer, head, token);
+  std::memset(packed, 0, cache->packed_width());
+  std::array<float, 15> boundaries{};
+  for (size_t index = 0; index < boundaries.size(); ++index) {
+    boundaries[index] = (codebook[index] + codebook[index + 1]) * 0.5f;
+  }
+  for (size_t channel = 0; channel < dimension; ++channel) {
+    const auto found = std::lower_bound(boundaries.begin(), boundaries.end(), rotated[channel]);
+    const uint8_t code = static_cast<uint8_t>(found - boundaries.begin());
+    if ((channel & 1) == 0) {
+      packed[channel / 2] = code;
+    } else {
+      packed[channel / 2] |= static_cast<uint8_t>(code << 4);
+    }
+  }
+}
+
+std::vector<float> decode_cache_vector(const MappedKvCache& cache, bool key, size_t layer,
+                                       size_t token, size_t head, const Rotation& rotation,
+                                       const std::vector<float>& codebook) {
+  const size_t dimension = cache.head_dim();
+  const uint8_t* packed = cache.index(key, layer, head, token);
+  std::vector<float> result(dimension);
+  for (size_t channel = 0; channel < dimension; ++channel) {
+    const uint8_t byte = packed[channel / 2];
+    const uint8_t index = (channel & 1) == 0 ? byte & 0x0f : byte >> 4;
+    result[channel] = codebook[index] * rotation.signs_out[channel];
+  }
+  fwht(&result);
+  const float norm = half_to_float(cache.norm(key, layer, head, token));
+  for (size_t channel = 0; channel < dimension; ++channel) {
+    result[channel] *= rotation.signs_in[channel] * norm;
+  }
+  return result;
+}
+
+void head_norm_rope(std::vector<float>* states, size_t rows, size_t heads,
+                    size_t head_dim, const std::vector<float>& norm_weight,
+                    size_t position_start, float epsilon, float theta) {
+  if (states->size() != checked_product({rows, heads, head_dim}, "head tensor") ||
+      norm_weight.size() != head_dim || head_dim < 2 || (head_dim & 1) != 0 ||
+      theta <= 0.0f) {
+    fail("Q/K head norm or RoPE shape/configuration mismatch");
+  }
+  const size_t half = head_dim / 2;
+  std::vector<float> inverse_frequency(half);
+  for (size_t channel = 0; channel < half; ++channel) {
+    inverse_frequency[channel] =
+        std::pow(theta, -2.0f * static_cast<float>(channel) / static_cast<float>(head_dim));
+  }
+  std::vector<float> normalized(head_dim);
+  for (size_t row = 0; row < rows; ++row) {
+    const float position = static_cast<float>(position_start + row);
+    for (size_t head = 0; head < heads; ++head) {
+      const size_t base = (row * heads + head) * head_dim;
+      float sum = 0.0f;
+      for (size_t channel = 0; channel < head_dim; ++channel) {
+        const float value = (*states)[base + channel];
+        sum += value * value;
+      }
+      const float inverse = 1.0f / std::sqrt(sum / static_cast<float>(head_dim) + epsilon);
+      for (size_t channel = 0; channel < head_dim; ++channel) {
+        normalized[channel] = (*states)[base + channel] * inverse * norm_weight[channel];
+      }
+      for (size_t channel = 0; channel < half; ++channel) {
+        const float angle = position * inverse_frequency[channel];
+        const float cosine = std::cos(angle);
+        const float sine = std::sin(angle);
+        const float first = normalized[channel];
+        const float second = normalized[channel + half];
+        (*states)[base + channel] = first * cosine - second * sine;
+        (*states)[base + channel + half] = second * cosine + first * sine;
+      }
+    }
+  }
+}
+
+struct LayerConstants {
+  std::vector<float> input_norm;
+  std::vector<float> post_norm;
+  std::vector<float> q_norm;
+  std::vector<float> k_norm;
+  Rotation key_rotation;
+  Rotation value_rotation;
+  std::vector<float> codebook;
+};
+
+std::vector<float> turboquant_attention(
+    std::vector<float> query, std::vector<float> key, const std::vector<float>& value,
+    const LayerConstants& constants, MappedKvCache* cache, const std::string& step,
+    size_t layer, size_t rows, size_t query_heads, size_t kv_heads, size_t head_dim,
+    size_t position_start, float epsilon, float rope_theta) {
+  const size_t query_elements = checked_product({rows, query_heads, head_dim}, "query tensor");
+  const size_t kv_elements = checked_product({rows, kv_heads, head_dim}, "KV tensor");
+  if (query.size() != query_elements || key.size() != kv_elements ||
+      value.size() != kv_elements || query_heads == 0 || kv_heads == 0 ||
+      query_heads % kv_heads != 0) {
+    fail("attention tensor shape mismatch");
+  }
+  const size_t before = cache->sequence(layer);
+  if (before != position_start) {
+    fail("KV position mismatch at layer " + std::to_string(layer));
+  }
+  head_norm_rope(&query, rows, query_heads, head_dim, constants.q_norm,
+                 position_start, epsilon, rope_theta);
+  head_norm_rope(&key, rows, kv_heads, head_dim, constants.k_norm,
+                 position_start, epsilon, rope_theta);
+
+  const size_t groups = query_heads / kv_heads;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  std::vector<float> output(query_elements, 0.0f);
+  std::vector<float> scores;
+  for (size_t row = 0; row < rows; ++row) {
+    const size_t allowed = before + row + 1;
+    for (size_t query_head = 0; query_head < query_heads; ++query_head) {
+      const size_t kv_head = query_head / groups;
+      const float* q = &query[(row * query_heads + query_head) * head_dim];
+      scores.assign(allowed, 0.0f);
+      float maximum = -std::numeric_limits<float>::infinity();
+      for (size_t position = 0; position < allowed; ++position) {
+        std::vector<float> decoded;
+        const float* k = nullptr;
+        if (position < before) {
+          decoded = decode_cache_vector(*cache, true, layer, position, kv_head,
+                                        constants.key_rotation, constants.codebook);
+          k = decoded.data();
+        } else {
+          k = &key[((position - before) * kv_heads + kv_head) * head_dim];
+        }
+        float dot = 0.0f;
+        for (size_t channel = 0; channel < head_dim; ++channel) dot += q[channel] * k[channel];
+        scores[position] = dot * scale;
+        maximum = std::max(maximum, scores[position]);
+      }
+      float denominator = 0.0f;
+      for (float& score : scores) {
+        score = std::exp(score - maximum);
+        denominator += score;
+      }
+      float* out = &output[(row * query_heads + query_head) * head_dim];
+      for (size_t position = 0; position < allowed; ++position) {
+        std::vector<float> decoded;
+        const float* v = nullptr;
+        if (position < before) {
+          decoded = decode_cache_vector(*cache, false, layer, position, kv_head,
+                                        constants.value_rotation, constants.codebook);
+          v = decoded.data();
+        } else {
+          v = &value[((position - before) * kv_heads + kv_head) * head_dim];
+        }
+        const float probability = scores[position] / denominator;
+        for (size_t channel = 0; channel < head_dim; ++channel) {
+          out[channel] += probability * v[channel];
+        }
+      }
+    }
+  }
+
+  for (size_t row = 0; row < rows; ++row) {
+    for (size_t head = 0; head < kv_heads; ++head) {
+      const size_t token = before + row;
+      append_cache_vector(&key[(row * kv_heads + head) * head_dim], head_dim,
+                          constants.key_rotation, constants.codebook, cache, true,
+                          layer, head, token);
+      append_cache_vector(&value[(row * kv_heads + head) * head_dim], head_dim,
+                          constants.value_rotation, constants.codebook, cache, false,
+                          layer, head, token);
+    }
+  }
+  const uint32_t after = static_cast<uint32_t>(before + rows);
+  cache->commit(layer, after);
+  std::cout << "KV_LAYER_COMMIT step=" << step << " layer=" << layer
+            << " before=" << before << " after=" << after << " pid=" << getpid() << '\n';
+  return output;
+}
+
+std::string three_digits(size_t value) {
+  std::ostringstream text;
+  text << std::setfill('0') << std::setw(3) << value;
+  return text.str();
+}
+
+struct GraphSpec {
+  std::string prefix;
+  size_t context = 0;
+  std::string name;
+  std::string input_name;
+  std::string output_name;
+  float input_scale = 0.0f;
+  int32_t input_offset = 0;
+  float output_scale = 0.0f;
+  int32_t output_offset = 0;
+  size_t input_rows = 0;
+  size_t input_features = 0;
+  size_t output_features = 0;
+};
+
+GraphSpec read_graph_spec(const Plan& plan, const std::string& prefix) {
+  GraphSpec result;
+  result.prefix = prefix;
+  result.context = plan.size_value(prefix + ".context");
+  result.name = plan.get(prefix + ".name");
+  result.input_scale = plan.float_value(prefix + ".input_scale");
+  result.input_offset = plan.int32_value(prefix + ".input_offset");
+  result.output_scale = plan.float_value(prefix + ".output_scale");
+  result.output_offset = plan.int32_value(prefix + ".output_offset");
+  result.input_rows = plan.size_value(prefix + ".input_rows");
+  result.input_features = plan.size_value(prefix + ".input_features");
+  result.output_features = plan.size_value(prefix + ".output_features");
+  if (plan.has(prefix + ".input_name")) result.input_name = plan.get(prefix + ".input_name");
+  if (plan.has(prefix + ".output_name")) result.output_name = plan.get(prefix + ".output_name");
+  if (result.input_scale <= 0.0f || result.output_scale <= 0.0f ||
+      result.input_rows == 0 || result.input_features == 0 || result.output_features == 0) {
+    fail(prefix + " has invalid quantization or shape metadata");
+  }
+  if (plan.has(prefix + ".input_dtype") &&
+      plan.size_value(prefix + ".input_dtype") != kQnnUfixedPoint16) {
+    fail(prefix + " input is not native QNN uFxp16");
+  }
+  if (plan.has(prefix + ".output_dtype") &&
+      plan.size_value(prefix + ".output_dtype") != kQnnUfixedPoint16) {
+    fail(prefix + " output is not native QNN uFxp16");
+  }
+  return result;
+}
+
+struct LayerGraphSpecs {
+  GraphSpec q;
+  GraphSpec k;
+  GraphSpec v;
+  GraphSpec o;
+  GraphSpec gate;
+  GraphSpec up;
+  GraphSpec down;
+};
+
+struct ResidentContext {
+  std::string path;
+  std::vector<uint8_t> bytes;
+};
+
+struct TensorMetadata {
+  Qnn_TensorVersion_t version = QNN_TENSOR_VERSION_UNDEFINED;
+  uint32_t id = 0;
+  std::string name;
+  Qnn_TensorType_t type = QNN_TENSOR_TYPE_UNDEFINED;
+  Qnn_TensorDataFormat_t data_format = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER;
+  Qnn_DataType_t data_type = QNN_DATATYPE_UNDEFINED;
+  Qnn_Definition_t encoding_definition = QNN_DEFINITION_UNDEFINED;
+  Qnn_QuantizationEncoding_t quantization_encoding = QNN_QUANTIZATION_ENCODING_UNDEFINED;
+  float scale = 0.0f;
+  int32_t offset = 0;
+  std::vector<uint32_t> dimensions;
+};
+
+TensorMetadata copy_tensor_metadata(const Qnn_Tensor_t& tensor) {
+  TensorMetadata result;
+  result.version = tensor.version;
+  const auto copy_static_fields = [&result](const auto& value) {
+    result.id = value.id;
+    if (value.name == nullptr) fail("QNN tensor metadata has no name");
+    result.name = value.name;
+    result.type = value.type;
+    result.data_format = value.dataFormat;
+    result.data_type = value.dataType;
+    result.encoding_definition = value.quantizeParams.encodingDefinition;
+    result.quantization_encoding = value.quantizeParams.quantizationEncoding;
+    if (result.quantization_encoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
+      fail("full-model graph I/O requires per-tensor scale/offset encoding");
+    }
+    result.scale = value.quantizeParams.scaleOffsetEncoding.scale;
+    result.offset = value.quantizeParams.scaleOffsetEncoding.offset;
+    if (!(result.scale > 0.0f) || !std::isfinite(result.scale)) {
+      fail("QNN tensor has an invalid scale");
+    }
+    if (value.rank == 0 || value.dimensions == nullptr) {
+      fail("QNN tensor has no dimensions");
+    }
+    result.dimensions.assign(value.dimensions, value.dimensions + value.rank);
+  };
+  if (tensor.version == QNN_TENSOR_VERSION_1) {
+    copy_static_fields(tensor.v1);
+  } else if (tensor.version == QNN_TENSOR_VERSION_2) {
+    if (tensor.v2.isDynamicDimensions != nullptr) {
+      for (uint32_t index = 0; index < tensor.v2.rank; ++index) {
+        if (tensor.v2.isDynamicDimensions[index] != 0) {
+          fail("dynamic QNN graph tensors are not supported by the fixed Phase-2 runner");
+        }
+      }
+    }
+    copy_static_fields(tensor.v2);
+  } else {
+    fail("unsupported QNN tensor metadata version");
+  }
+  return result;
+}
+
+Qnn_Tensor_t make_client_tensor(const TensorMetadata& metadata, void* data, uint64_t bytes) {
+  if (bytes > std::numeric_limits<uint32_t>::max()) {
+    fail("native QNN client buffer exceeds Qnn_ClientBuffer_t::dataSize");
+  }
+  const uint32_t client_bytes = static_cast<uint32_t>(bytes);
+  Qnn_Tensor_t tensor = QNN_TENSOR_INIT;
+  tensor.version = metadata.version;
+  Qnn_QuantizeParams_t quant = QNN_QUANTIZE_PARAMS_INIT;
+  quant.encodingDefinition = metadata.encoding_definition;
+  quant.quantizationEncoding = metadata.quantization_encoding;
+  quant.scaleOffsetEncoding.scale = metadata.scale;
+  quant.scaleOffsetEncoding.offset = metadata.offset;
+  if (metadata.version == QNN_TENSOR_VERSION_1) {
+    tensor.v1 = QNN_TENSOR_V1_INIT;
+    tensor.v1.id = metadata.id;
+    tensor.v1.name = metadata.name.c_str();
+    tensor.v1.type = metadata.type;
+    tensor.v1.dataFormat = metadata.data_format;
+    tensor.v1.dataType = metadata.data_type;
+    tensor.v1.quantizeParams = quant;
+    tensor.v1.rank = static_cast<uint32_t>(metadata.dimensions.size());
+    tensor.v1.dimensions = const_cast<uint32_t*>(metadata.dimensions.data());
+    tensor.v1.memType = QNN_TENSORMEMTYPE_RAW;
+    tensor.v1.clientBuf.data = data;
+    tensor.v1.clientBuf.dataSize = client_bytes;
+  } else if (metadata.version == QNN_TENSOR_VERSION_2) {
+    tensor.v2 = QNN_TENSOR_V2_INIT;
+    tensor.v2.id = metadata.id;
+    tensor.v2.name = metadata.name.c_str();
+    tensor.v2.type = metadata.type;
+    tensor.v2.dataFormat = metadata.data_format;
+    tensor.v2.dataType = metadata.data_type;
+    tensor.v2.quantizeParams = quant;
+    tensor.v2.rank = static_cast<uint32_t>(metadata.dimensions.size());
+    tensor.v2.dimensions = const_cast<uint32_t*>(metadata.dimensions.data());
+    tensor.v2.memType = QNN_TENSORMEMTYPE_RAW;
+    tensor.v2.clientBuf.data = data;
+    tensor.v2.clientBuf.dataSize = client_bytes;
+  } else {
+    fail("unsupported QNN tensor version while creating client tensor");
+  }
+  return tensor;
+}
+
+struct GraphMetadata {
+  std::string name;
+  TensorMetadata input;
+  TensorMetadata output;
+  Qnn_GraphHandle_t handle = nullptr;
+};
+
+struct LoadedContext {
+  ResidentContext resident;
+  Qnn_ContextHandle_t handle = nullptr;
+  std::vector<GraphMetadata> graphs;
+  std::unordered_map<std::string, size_t> graph_by_name;
+};
+
+class AlignedU16 {
+ public:
+  explicit AlignedU16(size_t count) : count_(count) {
+    const size_t bytes = checked_mul(count, sizeof(uint16_t), "native QNN buffer");
+    if (posix_memalign(reinterpret_cast<void**>(&data_), kCacheAlignment, bytes) != 0 ||
+        data_ == nullptr) {
+      fail("failed allocating aligned native QNN buffer");
+    }
+    std::memset(data_, 0, bytes);
+  }
+  AlignedU16(const AlignedU16&) = delete;
+  AlignedU16& operator=(const AlignedU16&) = delete;
+  ~AlignedU16() { free(data_); }
+  uint16_t* data() { return data_; }
+  const uint16_t* data() const { return data_; }
+  size_t size() const { return count_; }
+  uint64_t bytes() const { return checked_mul(count_, sizeof(uint16_t), "native QNN buffer"); }
+
+ private:
+  uint16_t* data_ = nullptr;
+  size_t count_ = 0;
+};
+
+using GetQnnProviders = Qnn_ErrorHandle_t (*)(const QnnInterface_t***, uint32_t*);
+using GetQnnSystemProviders = Qnn_ErrorHandle_t (*)(const QnnSystemInterface_t***, uint32_t*);
+
+std::string qnn_error(Qnn_ErrorHandle_t error) {
+  return std::to_string(static_cast<unsigned long long>(error));
+}
+
+const QnnSystemContext_GraphInfo_t* binary_graphs(
+    const QnnSystemContext_BinaryInfo_t& info, uint32_t* count) {
+  if (info.version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1) {
+    *count = info.contextBinaryInfoV1.numGraphs;
+    return info.contextBinaryInfoV1.graphs;
+  }
+  if (info.version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2) {
+    *count = info.contextBinaryInfoV2.numGraphs;
+    return info.contextBinaryInfoV2.graphs;
+  }
+  if (info.version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3) {
+    *count = info.contextBinaryInfoV3.numGraphs;
+    return info.contextBinaryInfoV3.graphs;
+  }
+  fail("unsupported QNN context binary metadata version");
+}
+
+const char* graph_info(const QnnSystemContext_GraphInfo_t& graph, uint32_t* inputs,
+                       Qnn_Tensor_t** input_tensors, uint32_t* outputs,
+                       Qnn_Tensor_t** output_tensors) {
+  if (graph.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1) {
+    *inputs = graph.graphInfoV1.numGraphInputs;
+    *input_tensors = graph.graphInfoV1.graphInputs;
+    *outputs = graph.graphInfoV1.numGraphOutputs;
+    *output_tensors = graph.graphInfoV1.graphOutputs;
+    return graph.graphInfoV1.graphName;
+  }
+  if (graph.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) {
+    *inputs = graph.graphInfoV2.numGraphInputs;
+    *input_tensors = graph.graphInfoV2.graphInputs;
+    *outputs = graph.graphInfoV2.numGraphOutputs;
+    *output_tensors = graph.graphInfoV2.graphOutputs;
+    return graph.graphInfoV2.graphName;
+  }
+  if (graph.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3) {
+    *inputs = graph.graphInfoV3.numGraphInputs;
+    *input_tensors = graph.graphInfoV3.graphInputs;
+    *outputs = graph.graphInfoV3.numGraphOutputs;
+    *output_tensors = graph.graphInfoV3.graphOutputs;
+    return graph.graphInfoV3.graphName;
+  }
+  fail("unsupported QNN graph metadata version");
+}
+
+class QnnRuntime {
+ public:
+  QnnRuntime(const std::string& backend_path, const std::string& system_path) {
+    try {
+      backend_library_ = dlopen(backend_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+      if (backend_library_ == nullptr) fail("cannot dlopen QNN backend: " + dl_error());
+      system_library_ = dlopen(system_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+      if (system_library_ == nullptr) fail("cannot dlopen QNN system library: " + dl_error());
+      load_interfaces();
+      require_context_switching_capabilities();
+      const Qnn_ErrorHandle_t backend_error =
+          qnn_->QNN_INTERFACE_VER_NAME.backendCreate(nullptr, nullptr, &backend_);
+      if (backend_error != QNN_SUCCESS) {
+        fail("QNN backendCreate failed: " + qnn_error(backend_error));
+      }
+      const Qnn_ErrorHandle_t device_error =
+          qnn_->QNN_INTERFACE_VER_NAME.deviceCreate(nullptr, nullptr, &device_);
+      if (device_error != QNN_SUCCESS) {
+        fail("QNN deviceCreate failed: " + qnn_error(device_error));
+      }
+      std::cout << "QNN_RUNTIME_READY backend_create=1 device_create=1 pid=" << getpid()
+                << '\n';
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  QnnRuntime(const QnnRuntime&) = delete;
+  QnnRuntime& operator=(const QnnRuntime&) = delete;
+  ~QnnRuntime() { cleanup(); }
+
+  void load_contexts(std::vector<ResidentContext>&& residents) {
+    contexts_.reserve(residents.size());
+    for (size_t index = 0; index < residents.size(); ++index) {
+      LoadedContext context;
+      try {
+        context.resident = std::move(residents[index]);
+        inspect_context(&context);
+        QnnContext_Config_t memory_limit = QNN_CONTEXT_CONFIG_INIT;
+        memory_limit.option = QNN_CONTEXT_CONFIG_MEMORY_LIMIT_HINT;
+        memory_limit.memoryLimitHint = kContextMemoryLimitMb;
+        QnnContext_Config_t persistent_binary = QNN_CONTEXT_CONFIG_INIT;
+        persistent_binary.option = QNN_CONTEXT_CONFIG_PERSISTENT_BINARY;
+        persistent_binary.isPersistentBinary = 1;
+        const QnnContext_Config_t* context_configs[] = {
+            &memory_limit, &persistent_binary, nullptr};
+        const Qnn_ErrorHandle_t create_error =
+            qnn_->QNN_INTERFACE_VER_NAME.contextCreateFromBinary(
+                backend_, device_, context_configs, context.resident.bytes.data(),
+                context.resident.bytes.size(), &context.handle, nullptr);
+        if (create_error != QNN_SUCCESS) {
+          fail("contextCreateFromBinary failed for shard " + std::to_string(index) + ": " +
+               qnn_error(create_error));
+        }
+        for (GraphMetadata& graph : context.graphs) {
+          const Qnn_ErrorHandle_t retrieve_error =
+              qnn_->QNN_INTERFACE_VER_NAME.graphRetrieve(context.handle, graph.name.c_str(),
+                                                         &graph.handle);
+          if (retrieve_error != QNN_SUCCESS || graph.handle == nullptr) {
+            fail("graphRetrieve failed for " + graph.name + ": " + qnn_error(retrieve_error));
+          }
+        }
+        contexts_.push_back(std::move(context));
+        context.handle = nullptr;
+        const LoadedContext& loaded = contexts_.back();
+        std::cout << "QNN_CONTEXT_CONFIG shard=" << index
+                  << " persistent_binary=1 memory_limit_hint_mb=" << kContextMemoryLimitMb
+                  << " pid=" << getpid() << '\n';
+        std::cout << "QNN_CONTEXT_READY shard=" << index
+                  << " graphs=" << loaded.graphs.size()
+                  << " pid=" << getpid() << '\n';
+      } catch (...) {
+        if (context.handle != nullptr) {
+          qnn_->QNN_INTERFACE_VER_NAME.contextFree(context.handle, nullptr);
+          context.handle = nullptr;
+        }
+        throw;
+      }
+    }
+  }
+
+  void validate_graph_inventory(const std::vector<const GraphSpec*>& specs) const {
+    std::unordered_set<std::string> referenced;
+    for (const GraphSpec* spec : specs) {
+      const GraphMetadata& graph = find_graph(*spec);
+      validate_graph(*spec, graph);
+      const std::string identity = std::to_string(spec->context) + ":" + spec->name;
+      if (!referenced.insert(identity).second) fail("graph is referenced more than once: " + identity);
+    }
+    size_t inventory = 0;
+    for (size_t context_index = 0; context_index < contexts_.size(); ++context_index) {
+      for (const GraphMetadata& graph : contexts_[context_index].graphs) {
+        ++inventory;
+        const std::string identity = std::to_string(context_index) + ":" + graph.name;
+        if (referenced.find(identity) == referenced.end()) {
+          fail("unreferenced graph in resident context: " + identity);
+        }
+      }
+    }
+    if (inventory != specs.size()) fail("QNN graph inventory size does not match plan");
+    graph_count_ = inventory;
+  }
+
+  std::vector<float> execute(const GraphSpec& spec, const std::vector<float>& input,
+                             const std::string& step, const std::string& layer,
+                             const std::string& operation) {
+    const GraphMetadata& graph = find_graph(spec);
+    validate_graph(spec, graph);
+    const size_t input_count = checked_product(
+        {spec.input_rows, spec.input_features}, spec.prefix + " input");
+    const size_t output_count = checked_product(
+        {spec.input_rows, spec.output_features}, spec.prefix + " output");
+    if (input.size() != input_count) fail(spec.prefix + " input element count mismatch");
+    AlignedU16 native_input(input_count);
+    AlignedU16 native_output(output_count);
+    for (size_t index = 0; index < input_count; ++index) {
+      if (!std::isfinite(input[index])) fail(spec.prefix + " received a non-finite input");
+      const double transformed = static_cast<double>(input[index]) / graph.input.scale -
+                                 static_cast<double>(graph.input.offset);
+      const double bounded = std::max(0.0, std::min(65535.0, transformed));
+      native_input.data()[index] = static_cast<uint16_t>(std::round(bounded));
+    }
+    Qnn_Tensor_t input_tensor = make_client_tensor(
+        graph.input, native_input.data(), native_input.bytes());
+    Qnn_Tensor_t output_tensor = make_client_tensor(
+        graph.output, native_output.data(), native_output.bytes());
+    const auto started = std::chrono::steady_clock::now();
+    const Qnn_ErrorHandle_t execute_error = qnn_->QNN_INTERFACE_VER_NAME.graphExecute(
+        graph.handle, &input_tensor, 1, &output_tensor, 1, nullptr, nullptr);
+    if (execute_error != QNN_SUCCESS) {
+      fail("graphExecute failed for " + spec.name + ": " + qnn_error(execute_error));
+    }
+    const double milliseconds = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - started)
+                                    .count();
+    std::vector<float> output(output_count);
+    for (size_t index = 0; index < output_count; ++index) {
+      output[index] =
+          (static_cast<float>(native_output.data()[index]) +
+           static_cast<float>(graph.output.offset)) *
+          graph.output.scale;
+      if (!std::isfinite(output[index])) fail(spec.prefix + " produced a non-finite output");
+    }
+    ++execute_count_;
+    std::cout << "HTP_GRAPH step=" << step << " layer=" << layer << " op=" << operation
+              << " graph=" << graph.name << " pid=" << getpid() << '\n';
+    std::cout << "HTP_TIMING step=" << step << " graph=" << graph.name
+              << " context=" << spec.context << " milliseconds=" << milliseconds
+              << " pid=" << getpid() << '\n';
+    return output;
+  }
+
+  size_t context_count() const { return contexts_.size(); }
+  size_t graph_count() const { return graph_count_; }
+  size_t execute_count() const { return execute_count_; }
+
+ private:
+  static std::string dl_error() {
+    const char* message = dlerror();
+    return message == nullptr ? "unknown dlopen error" : message;
+  }
+
+  void load_interfaces() {
+    dlerror();
+    auto get_providers = reinterpret_cast<GetQnnProviders>(
+        dlsym(backend_library_, "QnnInterface_getProviders"));
+    if (get_providers == nullptr) fail("QnnInterface_getProviders is unavailable: " + dl_error());
+    const QnnInterface_t** providers = nullptr;
+    uint32_t provider_count = 0;
+    if (get_providers(&providers, &provider_count) != QNN_SUCCESS || providers == nullptr) {
+      fail("failed to enumerate QNN interface providers");
+    }
+    for (uint32_t index = 0; index < provider_count; ++index) {
+      const QnnInterface_t* provider = providers[index];
+      if (provider != nullptr &&
+          provider->apiVersion.coreApiVersion.major == QNN_API_VERSION_MAJOR &&
+          provider->apiVersion.coreApiVersion.minor >= QNN_API_VERSION_MINOR) {
+        qnn_ = provider;
+        break;
+      }
+    }
+    if (qnn_ == nullptr) fail("no compatible QNN core interface provider");
+    const auto& qnn_api = qnn_->QNN_INTERFACE_VER_NAME;
+    if (qnn_api.backendCreate == nullptr || qnn_api.backendFree == nullptr ||
+        qnn_api.deviceCreate == nullptr || qnn_api.deviceFree == nullptr ||
+        qnn_api.contextCreateFromBinary == nullptr || qnn_api.contextFree == nullptr ||
+        qnn_api.graphRetrieve == nullptr || qnn_api.graphExecute == nullptr) {
+      fail("QNN core provider lacks a required backend/device/context/graph API");
+    }
+
+    dlerror();
+    auto get_system_providers = reinterpret_cast<GetQnnSystemProviders>(
+        dlsym(system_library_, "QnnSystemInterface_getProviders"));
+    if (get_system_providers == nullptr) {
+      fail("QnnSystemInterface_getProviders is unavailable: " + dl_error());
+    }
+    const QnnSystemInterface_t** system_providers = nullptr;
+    uint32_t system_provider_count = 0;
+    if (get_system_providers(&system_providers, &system_provider_count) != QNN_SUCCESS ||
+        system_providers == nullptr) {
+      fail("failed to enumerate QNN system interface providers");
+    }
+    for (uint32_t index = 0; index < system_provider_count; ++index) {
+      const QnnSystemInterface_t* provider = system_providers[index];
+      if (provider != nullptr && provider->systemApiVersion.major == QNN_SYSTEM_API_VERSION_MAJOR &&
+          provider->systemApiVersion.minor >= QNN_SYSTEM_API_VERSION_MINOR) {
+        system_ = provider;
+        break;
+      }
+    }
+    if (system_ == nullptr) fail("no compatible QNN system interface provider");
+    const auto& system_api = system_->QNN_SYSTEM_INTERFACE_VER_NAME;
+    if (system_api.systemContextCreate == nullptr || system_api.systemContextFree == nullptr) {
+      fail("QNN system provider lacks context create/free APIs");
+    }
+    if (system_api.systemContextGetMetaData == nullptr &&
+        system_api.systemContextGetBinaryInfo == nullptr) {
+      fail("QNN system provider lacks a context metadata API");
+    }
+  }
+
+  void require_context_switching_capabilities() const {
+    if (qnn_->QNN_INTERFACE_VER_NAME.propertyHasCapability == nullptr) {
+      fail("QNN backend does not expose propertyHasCapability");
+    }
+    const Qnn_ErrorHandle_t memory_limit =
+        qnn_->QNN_INTERFACE_VER_NAME.propertyHasCapability(
+            QNN_PROPERTY_CONTEXT_SUPPORT_CONFIG_MEMORY_LIMIT_HINT);
+    if (memory_limit != QNN_PROPERTY_SUPPORTED) {
+      fail("QNN backend does not support the required context memory-limit hint: " +
+           qnn_error(memory_limit));
+    }
+    const Qnn_ErrorHandle_t persistent =
+        qnn_->QNN_INTERFACE_VER_NAME.propertyHasCapability(
+            QNN_PROPERTY_CONTEXT_SUPPORT_CONFIG_PERSISTENT_BINARY);
+    if (persistent != QNN_PROPERTY_SUPPORTED) {
+      fail("QNN backend does not support the required persistent context binary: " +
+           qnn_error(persistent));
+    }
+    std::cout << "QNN_CONTEXT_SWITCHING_READY persistent_binary=1 memory_limit_hint_mb="
+              << kContextMemoryLimitMb << " pid=" << getpid() << '\n';
+  }
+
+  void inspect_context(LoadedContext* context) const {
+    QnnSystemContext_Handle_t system_context = nullptr;
+    const Qnn_ErrorHandle_t create_error =
+        system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextCreate(&system_context);
+    if (create_error != QNN_SUCCESS) {
+      fail("systemContextCreate failed: " + qnn_error(create_error));
+    }
+    try {
+      const QnnSystemContext_BinaryInfo_t* binary_info = nullptr;
+      Qnn_ContextBinarySize_t binary_info_size = 0;
+      Qnn_ErrorHandle_t info_error = QNN_SUCCESS;
+      if (system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextGetMetaData != nullptr) {
+        info_error = system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextGetMetaData(
+            system_context, context->resident.bytes.data(), context->resident.bytes.size(),
+            &binary_info);
+      } else {
+        info_error = system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextGetBinaryInfo(
+            system_context, context->resident.bytes.data(), context->resident.bytes.size(),
+            &binary_info, &binary_info_size);
+      }
+      // Some Android QNN System implementations leave the deprecated
+      // binaryInfoSize output at zero on success. The metadata pointer is the
+      // documented object required by the caller and is owned by the system
+      // context until systemContextFree().
+      if (info_error != QNN_SUCCESS || binary_info == nullptr) {
+        fail("QNN context metadata lookup failed: " + qnn_error(info_error));
+      }
+      uint32_t graph_count = 0;
+      const QnnSystemContext_GraphInfo_t* graphs = binary_graphs(*binary_info, &graph_count);
+      if (graphs == nullptr || graph_count == 0) fail("context binary contains no graphs");
+      context->graphs.reserve(graph_count);
+      for (uint32_t index = 0; index < graph_count; ++index) {
+        uint32_t input_count = 0;
+        uint32_t output_count = 0;
+        Qnn_Tensor_t* inputs = nullptr;
+        Qnn_Tensor_t* outputs = nullptr;
+        const char* name = graph_info(graphs[index], &input_count, &inputs, &output_count, &outputs);
+        if (name == nullptr || input_count != 1 || output_count != 1 ||
+            inputs == nullptr || outputs == nullptr) {
+          fail("every Phase-2 HTP graph must have exactly one input and one output");
+        }
+        GraphMetadata graph;
+        graph.name = name;
+        graph.input = copy_tensor_metadata(inputs[0]);
+        graph.output = copy_tensor_metadata(outputs[0]);
+        if (!context->graph_by_name.emplace(graph.name, context->graphs.size()).second) {
+          fail("duplicate graph name inside a context: " + graph.name);
+        }
+        context->graphs.push_back(std::move(graph));
+      }
+    } catch (...) {
+      system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextFree(system_context);
+      throw;
+    }
+    const Qnn_ErrorHandle_t free_error =
+        system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextFree(system_context);
+    if (free_error != QNN_SUCCESS) fail("systemContextFree failed: " + qnn_error(free_error));
+  }
+
+  const GraphMetadata& find_graph(const GraphSpec& spec) const {
+    if (spec.context >= contexts_.size()) fail(spec.prefix + " context index is out of range");
+    const LoadedContext& context = contexts_[spec.context];
+    const auto found = context.graph_by_name.find(spec.name);
+    if (found == context.graph_by_name.end()) {
+      fail(spec.prefix + " graph is absent from its context: " + spec.name);
+    }
+    return context.graphs[found->second];
+  }
+
+  static bool close_scale(float left, float right) {
+    return std::abs(left - right) <= std::max(1.0e-10f, std::abs(right) * 1.0e-5f);
+  }
+
+  static void validate_graph(const GraphSpec& spec, const GraphMetadata& graph) {
+    if (graph.input.data_format != QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER ||
+        graph.output.data_format != QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER ||
+        graph.input.data_type != static_cast<Qnn_DataType_t>(kQnnUfixedPoint16) ||
+        graph.output.data_type != static_cast<Qnn_DataType_t>(kQnnUfixedPoint16)) {
+      fail(spec.prefix + " is not a dense native uFxp16 graph");
+    }
+    const std::vector<uint32_t> expected_input = {
+        static_cast<uint32_t>(spec.input_rows), static_cast<uint32_t>(spec.input_features)};
+    const std::vector<uint32_t> expected_output = {
+        static_cast<uint32_t>(spec.input_rows), static_cast<uint32_t>(spec.output_features)};
+    if (graph.input.dimensions != expected_input || graph.output.dimensions != expected_output) {
+      fail(spec.prefix + " graph dimensions do not match full_model.plan");
+    }
+    if (!spec.input_name.empty() && graph.input.name != spec.input_name) {
+      fail(spec.prefix + " input tensor name mismatch");
+    }
+    if (!spec.output_name.empty() && graph.output.name != spec.output_name) {
+      fail(spec.prefix + " output tensor name mismatch");
+    }
+    if (!close_scale(graph.input.scale, spec.input_scale) ||
+        !close_scale(graph.output.scale, spec.output_scale) ||
+        graph.input.offset != spec.input_offset || graph.output.offset != spec.output_offset) {
+      fail(spec.prefix + " scale/offset metadata does not match its context binary");
+    }
+  }
+
+  void cleanup() noexcept {
+    if (qnn_ != nullptr) {
+      for (auto context = contexts_.rbegin(); context != contexts_.rend(); ++context) {
+        if (context->handle != nullptr) {
+          qnn_->QNN_INTERFACE_VER_NAME.contextFree(context->handle, nullptr);
+          context->handle = nullptr;
+        }
+      }
+      if (device_ != nullptr) {
+        qnn_->QNN_INTERFACE_VER_NAME.deviceFree(device_);
+        device_ = nullptr;
+      }
+      if (backend_ != nullptr) {
+        qnn_->QNN_INTERFACE_VER_NAME.backendFree(backend_);
+        backend_ = nullptr;
+      }
+    }
+    // Keep QAIRT DSOs mapped until Android tears down the process.  The HTP
+    // backend registers process-exit work on current S26 firmware; explicitly
+    // unloading it after backendFree leaves that callback pointing at an
+    // unmapped DSO and turns an otherwise successful run into SIGSEGV.
+  }
+
+  void* backend_library_ = nullptr;
+  void* system_library_ = nullptr;
+  const QnnInterface_t* qnn_ = nullptr;
+  const QnnSystemInterface_t* system_ = nullptr;
+  Qnn_BackendHandle_t backend_ = nullptr;
+  Qnn_DeviceHandle_t device_ = nullptr;
+  std::vector<LoadedContext> contexts_;
+  mutable size_t graph_count_ = 0;
+  size_t execute_count_ = 0;
+};
+
+struct ModelConfig {
+  size_t hidden_size = 0;
+  size_t intermediate_size = 0;
+  size_t layers = 0;
+  size_t query_heads = 0;
+  size_t kv_heads = 0;
+  size_t head_dim = 0;
+  size_t vocab_size = 0;
+  size_t prefill_tokens = 0;
+  size_t decode_steps = 0;
+  size_t max_cache_tokens = 0;
+  float rms_epsilon = 0.0f;
+  float rope_theta = 0.0f;
+  std::string cache_abi_id;
+};
+
+ModelConfig read_model_config(const Plan& plan) {
+  if (plan.get("schema") != "1") fail("full_model.plan schema must be 1");
+  ModelConfig result;
+  result.hidden_size = plan.size_value("model.hidden_size");
+  result.intermediate_size = plan.size_value("model.intermediate_size");
+  result.layers = plan.size_value("model.num_layers");
+  result.query_heads = plan.size_value("model.num_query_heads");
+  result.kv_heads = plan.size_value("model.num_kv_heads");
+  result.head_dim = plan.size_value("model.head_dim");
+  result.vocab_size = plan.size_value("model.vocab_size");
+  result.prefill_tokens = plan.size_value("model.prefill_tokens");
+  result.decode_steps = plan.size_value("model.decode_steps");
+  result.max_cache_tokens = plan.size_value("cache.max_tokens");
+  result.rms_epsilon = plan.float_value("model.rms_eps");
+  result.rope_theta = plan.float_value("model.rope_theta");
+  result.cache_abi_id = plan.get("cache.abi_id");
+  if (result.layers != kExpectedLayers || result.hidden_size != kExpectedHiddenSize ||
+      result.intermediate_size != kExpectedIntermediateSize ||
+      result.query_heads != kExpectedQueryHeads || result.kv_heads != kExpectedKvHeads ||
+      result.head_dim != kExpectedHeadDim || result.vocab_size != kExpectedVocabSize ||
+      result.prefill_tokens != kExpectedPrefillTokens ||
+      result.decode_steps != kExpectedDecodeSteps ||
+      result.query_heads * result.head_dim != result.hidden_size ||
+      result.max_cache_tokens < result.prefill_tokens + result.decode_steps ||
+      result.rms_epsilon <= 0.0f || result.rope_theta <= 0.0f) {
+    fail("full_model.plan does not describe the fixed Qwen3-1.7B Phase-2 schedule");
+  }
+  parse_abi_id(result.cache_abi_id);
+  return result;
+}
+
+LayerConstants read_layer_constants(const Plan& plan, size_t layer,
+                                    const ModelConfig& config) {
+  const std::string prefix = "layer." + three_digits(layer) + ".";
+  LayerConstants result;
+  result.input_norm = read_exact<float>(plan.file(prefix + "input_norm"), config.hidden_size);
+  result.post_norm = read_exact<float>(plan.file(prefix + "post_norm"), config.hidden_size);
+  result.q_norm = read_exact<float>(plan.file(prefix + "q_norm"), config.head_dim);
+  result.k_norm = read_exact<float>(plan.file(prefix + "k_norm"), config.head_dim);
+  result.key_rotation.signs_in =
+      read_exact<float>(plan.file(prefix + "key_signs_in"), config.head_dim);
+  result.key_rotation.signs_out =
+      read_exact<float>(plan.file(prefix + "key_signs_out"), config.head_dim);
+  result.value_rotation.signs_in =
+      read_exact<float>(plan.file(prefix + "value_signs_in"), config.head_dim);
+  result.value_rotation.signs_out =
+      read_exact<float>(plan.file(prefix + "value_signs_out"), config.head_dim);
+  result.codebook = read_exact<float>(plan.file(prefix + "codebook"), 16);
+  if (!std::is_sorted(result.codebook.begin(), result.codebook.end())) {
+    fail(prefix + "codebook must be sorted");
+  }
+  return result;
+}
+
+LayerGraphSpecs read_layer_graphs(const Plan& plan, const std::string& phase,
+                                  size_t layer, const ModelConfig& config) {
+  const std::string prefix = "graph." + phase + ".layer." + three_digits(layer) + ".";
+  LayerGraphSpecs result{
+      read_graph_spec(plan, prefix + "q_proj"),
+      read_graph_spec(plan, prefix + "k_proj"),
+      read_graph_spec(plan, prefix + "v_proj"),
+      read_graph_spec(plan, prefix + "o_proj"),
+      read_graph_spec(plan, prefix + "gate_proj"),
+      read_graph_spec(plan, prefix + "up_proj"),
+      read_graph_spec(plan, prefix + "down_proj")};
+  const size_t rows = phase == "prefill" ? config.prefill_tokens : 1;
+  const size_t q_width = config.query_heads * config.head_dim;
+  const size_t kv_width = config.kv_heads * config.head_dim;
+  const std::array<std::pair<const GraphSpec*, std::pair<size_t, size_t>>, 7> expected = {{
+      {&result.q, {config.hidden_size, q_width}},
+      {&result.k, {config.hidden_size, kv_width}},
+      {&result.v, {config.hidden_size, kv_width}},
+      {&result.o, {q_width, config.hidden_size}},
+      {&result.gate, {config.hidden_size, config.intermediate_size}},
+      {&result.up, {config.hidden_size, config.intermediate_size}},
+      {&result.down, {config.intermediate_size, config.hidden_size}},
+  }};
+  for (const auto& item : expected) {
+    const GraphSpec& graph = *item.first;
+    if (graph.input_rows != rows || graph.input_features != item.second.first ||
+        graph.output_features != item.second.second || graph.context >= kExpectedContexts) {
+      fail(graph.prefix + " has a model-inconsistent shape/context");
+    }
+  }
+  return result;
+}
+
+uint64_t touch_layer(const LayerConstants& layer) {
+  return touch_vector(layer.input_norm) + touch_vector(layer.post_norm) +
+         touch_vector(layer.q_norm) + touch_vector(layer.k_norm) +
+         touch_vector(layer.key_rotation.signs_in) + touch_vector(layer.key_rotation.signs_out) +
+         touch_vector(layer.value_rotation.signs_in) +
+         touch_vector(layer.value_rotation.signs_out) + touch_vector(layer.codebook);
+}
+
+size_t layer_bytes(const LayerConstants& layer) {
+  return sizeof(float) *
+         (layer.input_norm.size() + layer.post_norm.size() + layer.q_norm.size() +
+          layer.k_norm.size() + layer.key_rotation.signs_in.size() +
+          layer.key_rotation.signs_out.size() + layer.value_rotation.signs_in.size() +
+          layer.value_rotation.signs_out.size() + layer.codebook.size());
+}
+
+class FullModelRunner {
+ public:
+  FullModelRunner(const std::string& plan_path, const std::string& backend_path,
+                  const std::string& system_path)
+      : plan_(plan_path), config_(read_model_config(plan_)), backend_path_(backend_path),
+        system_path_(system_path) {
+    load_resident_assets();
+  }
+
+  void run() {
+    std::cout << "FULL_MODEL_PID pid=" << getpid() << '\n';
+    uint64_t checksum = touch_vector(embedding_) + touch_vector(final_norm_) +
+                        touch_vector(input_ids_);
+    size_t static_bytes = embedding_.size() * sizeof(uint16_t) +
+                          final_norm_.size() * sizeof(float) +
+                          input_ids_.size() * sizeof(int32_t);
+    for (const LayerConstants& layer : layer_constants_) {
+      checksum += touch_layer(layer);
+      static_bytes += layer_bytes(layer);
+    }
+    size_t context_bytes = 0;
+    for (const ResidentContext& context : resident_contexts_) {
+      checksum += touch_vector(context.bytes);
+      context_bytes += context.bytes.size();
+    }
+    log_memory("resident_vectors");
+    std::cout << "FULL_MODEL_RESIDENT_READY static_bytes=" << static_bytes
+              << " context_bytes=" << context_bytes << " checksum=" << checksum
+              << " pid=" << getpid() << '\n';
+
+    QnnRuntime runtime(backend_path_, system_path_);
+    runtime.load_contexts(std::move(resident_contexts_));
+    const std::vector<const GraphSpec*> graph_specs = all_graph_specs();
+    runtime.validate_graph_inventory(graph_specs);
+    if (runtime.context_count() != kExpectedContexts ||
+        runtime.graph_count() != graph_specs.size()) {
+      fail("resident QNN context/graph count mismatch");
+    }
+    std::cout << "FULL_MODEL_CONTEXTS_READY count=" << runtime.context_count()
+              << " graphs=" << runtime.graph_count() << " pid=" << getpid() << '\n';
+    log_memory("qnn_contexts");
+
+    MappedKvCache cache(plan_.file("cache.path"), static_cast<uint32_t>(config_.layers),
+                        static_cast<uint32_t>(config_.kv_heads),
+                        static_cast<uint32_t>(config_.head_dim),
+                        static_cast<uint32_t>(config_.max_cache_tokens),
+                        parse_abi_id(config_.cache_abi_id));
+    for (size_t layer = 0; layer < config_.layers; ++layer) {
+      if (cache.sequence(layer) != 0) {
+        fail("full-model run requires a fresh zero-length KV cache; remove cache.path");
+      }
+    }
+    std::cout << "KV_READY layers=" << config_.layers << " capacity="
+              << config_.max_cache_tokens << " bytes=" << cache.bytes()
+              << " inode=" << cache.inode() << " pid=" << getpid() << '\n';
+
+    run_step(&runtime, &cache, "prefill", 0, config_.prefill_tokens, 0,
+             prefill_graphs_, prefill_lm_);
+    for (size_t decode = 0; decode < config_.decode_steps; ++decode) {
+      const std::string step = "decode_" + three_digits(decode);
+      run_step(&runtime, &cache, step, config_.prefill_tokens + decode, 1,
+               config_.prefill_tokens + decode, decode_graphs_, decode_lm_);
+    }
+    cache.flush();
+    const size_t final_tokens = config_.prefill_tokens + config_.decode_steps;
+    for (size_t layer = 0; layer < config_.layers; ++layer) {
+      if (cache.sequence(layer) != final_tokens) fail("a decoder layer has an incomplete KV cache");
+    }
+    const size_t expected_executes =
+        config_.layers * kLinearsPerLayer * (1 + config_.decode_steps) +
+        1 + config_.decode_steps;
+    if (runtime.execute_count() != expected_executes) {
+      fail("HTP graph execution count mismatch");
+    }
+    log_memory("complete");
+    std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
+  }
+
+ private:
+  void load_resident_assets() {
+    const size_t embedding_elements =
+        checked_product({config_.vocab_size, config_.hidden_size}, "embedding matrix");
+    embedding_ = read_exact<uint16_t>(plan_.file("embedding.path"), embedding_elements);
+    final_norm_ = read_exact<float>(plan_.file("final_norm.path"), config_.hidden_size);
+    const size_t input_count = plan_.size_value("input_ids.count");
+    if (input_count != config_.prefill_tokens + config_.decode_steps) {
+      fail("input_ids.count does not match prefill+decode schedule");
+    }
+    input_ids_ = read_exact<int32_t>(plan_.file("input_ids.path"), input_count);
+    for (const int32_t token : input_ids_) {
+      if (token < 0 || static_cast<size_t>(token) >= config_.vocab_size) {
+        fail("input_ids contains an out-of-vocabulary token");
+      }
+    }
+    layer_constants_.reserve(config_.layers);
+    prefill_graphs_.reserve(config_.layers);
+    decode_graphs_.reserve(config_.layers);
+    for (size_t layer = 0; layer < config_.layers; ++layer) {
+      layer_constants_.push_back(read_layer_constants(plan_, layer, config_));
+      prefill_graphs_.push_back(read_layer_graphs(plan_, "prefill", layer, config_));
+      decode_graphs_.push_back(read_layer_graphs(plan_, "decode", layer, config_));
+    }
+    prefill_lm_ = read_graph_spec(plan_, "graph.prefill.lm_head");
+    decode_lm_ = read_graph_spec(plan_, "graph.decode.lm_head");
+    if (prefill_lm_.context >= kExpectedContexts || decode_lm_.context >= kExpectedContexts ||
+        prefill_lm_.input_rows != config_.prefill_tokens || decode_lm_.input_rows != 1 ||
+        prefill_lm_.input_features != config_.hidden_size ||
+        decode_lm_.input_features != config_.hidden_size ||
+        prefill_lm_.output_features != config_.vocab_size ||
+        decode_lm_.output_features != config_.vocab_size) {
+      fail("LM-head graph shape/context is inconsistent with the model");
+    }
+    const size_t context_count = plan_.size_value("context.count");
+    if (context_count != kExpectedContexts) fail("context.count must be 8");
+    resident_contexts_.reserve(context_count);
+    for (size_t index = 0; index < context_count; ++index) {
+      const std::string key = "context." + std::to_string(index) + ".path";
+      ResidentContext context;
+      context.path = plan_.file(key);
+      context.bytes = read_all_bytes(context.path);
+      resident_contexts_.push_back(std::move(context));
+    }
+  }
+
+  std::vector<const GraphSpec*> all_graph_specs() const {
+    std::vector<const GraphSpec*> result;
+    result.reserve(config_.layers * kLinearsPerLayer * 2 + 2);
+    const auto append_layers = [&result](const std::vector<LayerGraphSpecs>& layers) {
+      for (const LayerGraphSpecs& layer : layers) {
+        result.insert(result.end(), {&layer.q, &layer.k, &layer.v, &layer.o,
+                                     &layer.gate, &layer.up, &layer.down});
+      }
+    };
+    append_layers(prefill_graphs_);
+    append_layers(decode_graphs_);
+    result.push_back(&prefill_lm_);
+    result.push_back(&decode_lm_);
+    return result;
+  }
+
+  std::vector<float> embedding_rows(size_t token_start, size_t rows) const {
+    if (token_start > input_ids_.size() || rows > input_ids_.size() - token_start) {
+      fail("embedding schedule exceeds input_ids");
+    }
+    std::vector<float> result(checked_product({rows, config_.hidden_size}, "embedding output"));
+    for (size_t row = 0; row < rows; ++row) {
+      const size_t token = static_cast<size_t>(input_ids_[token_start + row]);
+      const size_t source = token * config_.hidden_size;
+      const size_t destination = row * config_.hidden_size;
+      for (size_t channel = 0; channel < config_.hidden_size; ++channel) {
+        result[destination + channel] = bfloat16_to_float(embedding_[source + channel]);
+      }
+    }
+    return result;
+  }
+
+  void ensure_outputs_directory() const {
+    const std::string path = plan_.root() + "/outputs";
+    if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
+      fail("cannot create outputs directory: " + std::string(std::strerror(errno)));
+    }
+    struct stat status {};
+    if (stat(path.c_str(), &status) != 0 || !S_ISDIR(status.st_mode)) {
+      fail("outputs path is not a directory");
+    }
+  }
+
+  void run_step(QnnRuntime* runtime, MappedKvCache* cache, const std::string& step,
+                size_t token_start, size_t rows, size_t position_start,
+                const std::vector<LayerGraphSpecs>& graphs, const GraphSpec& lm_graph) {
+    std::vector<float> hidden = embedding_rows(token_start, rows);
+    for (size_t layer = 0; layer < config_.layers; ++layer) {
+      const LayerConstants& constants = layer_constants_[layer];
+      const LayerGraphSpecs& layer_graphs = graphs[layer];
+      std::vector<float> normalized;
+      rmsnorm(hidden, constants.input_norm, rows, config_.hidden_size,
+              config_.rms_epsilon, &normalized);
+      std::vector<float> query = runtime->execute(layer_graphs.q, normalized, step,
+                                                  std::to_string(layer), "q_proj");
+      std::vector<float> key = runtime->execute(layer_graphs.k, normalized, step,
+                                                std::to_string(layer), "k_proj");
+      std::vector<float> value = runtime->execute(layer_graphs.v, normalized, step,
+                                                  std::to_string(layer), "v_proj");
+      std::vector<float> context = turboquant_attention(
+          std::move(query), std::move(key), value, constants, cache, step, layer, rows,
+          config_.query_heads, config_.kv_heads, config_.head_dim, position_start,
+          config_.rms_epsilon, config_.rope_theta);
+      std::vector<float> attention_output = runtime->execute(
+          layer_graphs.o, context, step, std::to_string(layer), "o_proj");
+      add_in_place(&hidden, attention_output);
+      std::vector<float> mlp_input;
+      rmsnorm(hidden, constants.post_norm, rows, config_.hidden_size,
+              config_.rms_epsilon, &mlp_input);
+      std::vector<float> gate = runtime->execute(layer_graphs.gate, mlp_input, step,
+                                                 std::to_string(layer), "gate_proj");
+      std::vector<float> up = runtime->execute(layer_graphs.up, mlp_input, step,
+                                               std::to_string(layer), "up_proj");
+      const std::vector<float> gated = silu_multiply(gate, up);
+      const std::vector<float> down = runtime->execute(
+          layer_graphs.down, gated, step, std::to_string(layer), "down_proj");
+      add_in_place(&hidden, down);
+    }
+    std::vector<float> normalized;
+    rmsnorm(hidden, final_norm_, rows, config_.hidden_size, config_.rms_epsilon, &normalized);
+    const std::vector<float> logits = runtime->execute(
+        lm_graph, normalized, step, "lm_head", "lm_head");
+    bool finite = true;
+    for (const float value : logits) finite = finite && std::isfinite(value);
+    if (!finite) fail("LM head produced non-finite logits");
+    ensure_outputs_directory();
+    const std::string relative = "outputs/" + step + "_logits.f32";
+    write_f32(plan_.root() + "/" + relative, logits);
+    std::cout << "FULL_MODEL_LOGITS step=" << step << " rows=" << rows
+              << " vocab=" << config_.vocab_size << " finite=1 path=" << relative
+              << " pid=" << getpid() << '\n';
+  }
+
+  Plan plan_;
+  ModelConfig config_;
+  std::string backend_path_;
+  std::string system_path_;
+  std::vector<uint16_t> embedding_;
+  std::vector<float> final_norm_;
+  std::vector<int32_t> input_ids_;
+  std::vector<LayerConstants> layer_constants_;
+  std::vector<LayerGraphSpecs> prefill_graphs_;
+  std::vector<LayerGraphSpecs> decode_graphs_;
+  GraphSpec prefill_lm_;
+  GraphSpec decode_lm_;
+  std::vector<ResidentContext> resident_contexts_;
+};
+
+void usage() {
+  std::cerr << "usage: phase2_full_model --plan full_model.plan "
+               "[--backend libQnnHtp.so] [--system libQnnSystem.so]\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    const CliArgs args = parse_cli(argc, argv);
+    const std::string plan_path = require_cli(args, "plan");
+    const std::string root = parent_directory(plan_path);
+    const std::string backend = args.count("backend") != 0
+                                    ? args.at("backend")
+                                    : root + "/libQnnHtp.so";
+    const std::string system = args.count("system") != 0
+                                   ? args.at("system")
+                                   : root + "/libQnnSystem.so";
+    for (const auto& argument : args) {
+      if (argument.first != "plan" && argument.first != "backend" &&
+          argument.first != "system") {
+        fail("unknown CLI argument --" + argument.first);
+      }
+    }
+    FullModelRunner runner(plan_path, backend, system);
+    runner.run();
+    return 0;
+  } catch (const std::exception& error) {
+    usage();
+    std::cerr << "phase2_full_model: " << error.what() << '\n';
+    return 1;
+  }
+}

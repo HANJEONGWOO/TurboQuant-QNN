@@ -15,7 +15,8 @@ from .qnn_env import QnnEnv
 
 _BUILDER = Path(__file__).with_name("_dlc_builder.py")
 
-#: ``(op, rows, in_features) -> [rows, in_features]`` float32 calibration activations.
+#: ``(op, rows, in_features) -> [rows,K]`` or ``[samples,rows,K]`` held-out
+#: float32 calibration activations.
 CalibrationProvider = Callable[[str, int, int], np.ndarray]
 
 
@@ -50,13 +51,10 @@ class QnnLinearExecutor:
 
     Calibration (quantized runs only)
     ---------------------------------
-    Activation encodings are frozen into the DLC at build time.  With no
-    ``calibration_provider`` the **first activation seen for a given (op, M)**
-    becomes the calibration set, and the cached DLC -- including its activation
-    range -- is reused for every later input of that shape.  That is
-    self-calibration: it flatters accuracy on the calibrating input and can clip
-    later out-of-range inputs.  Pass ``calibration_provider`` to calibrate on
-    held-out data instead; its digest participates in the cache key.
+    Activation encodings are frozen into the DLC at build time. Quantized
+    executors therefore require an explicit ``calibration_provider`` backed by
+    held-out data. Evaluation activations are never accepted as an implicit
+    calibration fallback. The calibration digest participates in the cache key.
     """
 
     def __init__(
@@ -92,9 +90,10 @@ class QnnLinearExecutor:
         self.backend_path = env.backend(backend)
         self.net_run = env.tool("qnn-net-run")
         self.verbose = verbose
-        # Keyed by (op, rows, weight-content digest) so swapping weights on the
-        # same op name cannot silently reuse the previous graph.
-        self._graphs: dict[tuple[str, int, str], _Graph] = {}
+        # Calibration is part of the in-memory identity as well as the filename.
+        # This matters for providers whose held-out dataset can be refreshed
+        # during a long-lived process.
+        self._graphs: dict[tuple[str, int, str, str], _Graph] = {}
         # id(weight) -> (weight, bias, digest). The tensors are kept alive on
         # purpose: without a strong reference a freed tensor's id/address can be
         # recycled by a different tensor and the digest would go stale.
@@ -169,38 +168,41 @@ class QnnLinearExecutor:
         rows: int,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
-        live_activation: np.ndarray,
+        _live_activation: np.ndarray,
     ) -> _Graph:
         content = self._weight_digest(weight, bias)
-        key = (op, rows, content)
+        in_features = int(weight.shape[1])
+        calib_np: np.ndarray | None = None
+        calib_id = "none"
+        if self.weight_bits:
+            if self.calibration_provider is None:
+                raise ValueError(
+                    "quantized QNN execution requires a held-out calibration_provider; "
+                    "evaluation-input self-calibration is disabled"
+                )
+            calib_np = np.asarray(
+                self.calibration_provider(op, rows, in_features),
+                dtype=np.float32,
+            )
+            expected = (rows, in_features)
+            if calib_np.shape != expected and (
+                calib_np.ndim != 3 or tuple(calib_np.shape[1:]) != expected
+            ):
+                raise ValueError(
+                    f"calibration_provider returned {calib_np.shape}, expected "
+                    f"{expected} or [samples,{rows},{in_features}] for {op}"
+                )
+            if calib_np.ndim == 3 and calib_np.shape[0] == 0:
+                raise ValueError(f"calibration_provider returned no samples for {op}")
+            calib_np = np.ascontiguousarray(calib_np)
+            calib_id = "held-out:" + hashlib.sha1(calib_np.tobytes()).hexdigest()
+
+        key = (op, rows, content, calib_id)
         cached = self._graphs.get(key)
         if cached is not None:
             return cached
 
         weight_np, bias_np = self._tensor_arrays(weight, bias)
-
-        calib_np: np.ndarray | None = None
-        calib_id = "none"
-        if self.weight_bits:
-            if self.calibration_provider is not None:
-                calib_np = np.asarray(
-                    self.calibration_provider(op, rows, int(weight_np.shape[1])),
-                    dtype=np.float32,
-                )
-                if calib_np.shape != (rows, weight_np.shape[1]):
-                    raise ValueError(
-                        f"calibration_provider returned {calib_np.shape}, "
-                        f"expected {(rows, weight_np.shape[1])} for {op}"
-                    )
-                calib_id = "held-out:" + hashlib.sha1(calib_np.tobytes()).hexdigest()[:8]
-            else:
-                calib_np = live_activation.astype(np.float32)
-                # Self-calibration: the encodings are frozen from THIS activation,
-                # so the activation itself is part of the artifact's identity. A
-                # different input must not silently reuse the previous ranges --
-                # it rebuilds instead. Supply calibration_provider for a stable
-                # (held-out) key that does not rebuild per input.
-                calib_id = "live:" + hashlib.sha1(calib_np.tobytes()).hexdigest()[:8]
 
         digest = hashlib.sha1(content.encode("utf-8"))
         digest.update(self.recipe.encode("utf-8"))

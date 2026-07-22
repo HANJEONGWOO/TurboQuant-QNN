@@ -957,6 +957,42 @@ export → 14개 DLC 빌드 → x86 ABI 사전검증 → Android stage → S26 �
 device KV ABI는 구현됐지만, 아직 전체 28개 layer/LM head 생성이나 QNN에 등록된
 상주형 rpcmem/DMA-BUF zero-copy runtime 완료를 의미하지 않습니다.
 
+### Phase 5 — Qwen3-1.7B 전체 28-layer persistent runtime
+
+단일 layer가 통과한 다음 경로는 Qwen3-1.7B 전체 모델을 대상으로 합니다. 28개
+decoder layer의 `q/k/v/o/gate/up/down`과 LM head를 prefill/decode shape별 W8A16으로
+변환하여 총 394개 graph를 만들고, decoder 4개 layer씩 7개 context와 LM-head context
+하나로 구성합니다. embedding, norm, RoPE, TurboQuant attention/KV와 elementwise 연산은
+S26 CPU, linear graph는 S26 HTP에서 실행됩니다.
+
+```bash
+source venv/bin/activate
+export PYTHONPATH="$PWD/src"
+
+python scripts/phase2_full_model.py export
+python scripts/phase2_full_model.py build
+python scripts/phase2_full_model.py context
+python scripts/phase2_full_model.py stage --stage-dir /mnt/c/tq-full-model-stage
+python scripts/phase2_full_model.py run \
+  --stage-dir /mnt/c/tq-full-model-stage \
+  --adb /mnt/c/adb/adb.exe
+```
+
+대용량 push가 중간에 끊겼다면 같은 `run` 명령에 `--resume-remote`를 추가합니다.
+기기에 남은 파일 중 stage SHA-256과 일치하는 것만 재사용하고, 누락되거나 달라진
+부모 디렉터리 그룹만 다시 전송한 뒤 전체 원격 hash를 검증합니다.
+
+native runner 한 PID가 8개 persistent context binary의 모든 bytes와 CPU static tensor,
+28-layer KV cache를 S26 프로세스에 먼저 상주시킵니다. HTP는 512 MiB memory-limit hint를
+사용해 필요한 graph로 lazy switching하며, 실행 검증기는 context config marker 8개,
+정확히 591개 HTP 호출, 84개 KV commit과 CPU/HTP event interleaving을 확인합니다.
+calibration은 pinned WikiText `train`, 평가는 `test`로 분리되고 raw weight/calibration,
+context, stage와 push된 기기 파일까지 SHA-256으로 fail-closed 검증합니다.
+
+자세한 준비 조건, artifact 구성과 성공 조건은
+[Phase 5 전체 모델 배포 런북](docs/phase2_full_model.md)을 참고하세요. 이 구현의 존재는
+실기기 end-to-end 정확도나 성능 수치가 이미 측정되었다는 뜻은 아닙니다.
+
 아래 블록을 **위에서 아래로 복사·실행**하면 예제 생성 → ONNX → QNN DLC 빌드 →
 양자화 → x86 검증 → 실기기(HTP) 실행까지 됩니다. 배경은
 [docs/phase2_device_bridge.md](docs/phase2_device_bridge.md).

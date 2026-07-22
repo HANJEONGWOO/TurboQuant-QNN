@@ -10,12 +10,20 @@ from __future__ import annotations
 import os
 import types
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
 from turboquant_qnn.phase2.qnn_env import QnnEnv, version_key
 from turboquant_qnn.phase2.qnn_executor import QnnLinearExecutor, _safe
+from scripts.phase2_qnn_check import (
+    CALIBRATION_DOCUMENTS,
+    EVALUATION_DOCUMENTS,
+    HeldOutCalibrationExecutor,
+    _token_window,
+    _validate_held_out_windows,
+)
 
 
 @pytest.fixture
@@ -107,9 +115,14 @@ def test_recipe_tracks_every_quantization_setting(fake_sdk, tmp_path):
 def test_dlc_filename_changes_when_quantization_recipe_changes(fake_sdk, tmp_path):
     weight = torch.randn(8, 16)
     calib = torch.randn(4, 16).numpy()
+    provider = lambda op, rows, features: calib
 
-    per_row = _executor(fake_sdk, tmp_path, weight_bits=8, per_row=True)
-    per_tensor = _executor(fake_sdk, tmp_path, weight_bits=8, per_row=False)
+    per_row = _executor(
+        fake_sdk, tmp_path, weight_bits=8, per_row=True, calibration_provider=provider
+    )
+    per_tensor = _executor(
+        fake_sdk, tmp_path, weight_bits=8, per_row=False, calibration_provider=provider
+    )
     first = per_row._ensure_graph("m.q_proj", 4, weight, None, calib).dlc
     second = per_tensor._ensure_graph("m.q_proj", 4, weight, None, calib).dlc
     # Same op/shape/weights but a different quantizer recipe must not collide.
@@ -154,15 +167,20 @@ def test_repeated_call_with_same_weight_hits_the_cache(fake_sdk, tmp_path):
 def test_held_out_calibration_changes_identity_and_is_shape_checked(fake_sdk, tmp_path):
     weight = torch.randn(8, 16)
     calib = torch.randn(4, 16).numpy()
-    live = _executor(fake_sdk, tmp_path, weight_bits=8)
-    held = _executor(
+    held_a = _executor(
         fake_sdk,
         tmp_path,
         weight_bits=8,
         calibration_provider=lambda op, rows, features: torch.zeros(rows, features).numpy(),
     )
-    a = live._ensure_graph("m.q_proj", 4, weight, None, calib).dlc
-    b = held._ensure_graph("m.q_proj", 4, weight, None, calib).dlc
+    held_b = _executor(
+        fake_sdk,
+        tmp_path,
+        weight_bits=8,
+        calibration_provider=lambda op, rows, features: torch.ones(2, rows, features).numpy(),
+    )
+    a = held_a._ensure_graph("m.q_proj", 4, weight, None, calib).dlc
+    b = held_b._ensure_graph("m.q_proj", 4, weight, None, calib).dlc
     assert a.name != b.name
 
     bad = _executor(
@@ -173,6 +191,85 @@ def test_held_out_calibration_changes_identity_and_is_shape_checked(fake_sdk, tm
     )
     with pytest.raises(ValueError):
         bad._ensure_graph("m.q_proj", 4, weight, None, calib)
+
+
+def test_quantized_executor_rejects_evaluation_self_calibration(fake_sdk, tmp_path):
+    executor = _executor(fake_sdk, tmp_path, weight_bits=8)
+    with pytest.raises(ValueError, match="self-calibration is disabled"):
+        executor._ensure_graph(
+            "m.q_proj",
+            4,
+            torch.randn(8, 16),
+            None,
+            torch.randn(4, 16).numpy(),
+        )
+
+
+def test_in_memory_cache_identity_includes_current_calibration(fake_sdk, tmp_path):
+    value = {"calibration": 0.0}
+
+    def provider(op, rows, features):
+        del op
+        return np.full((2, rows, features), value["calibration"], dtype=np.float32)
+
+    executor = _executor(
+        fake_sdk,
+        tmp_path,
+        weight_bits=8,
+        calibration_provider=provider,
+    )
+    weight = torch.randn(8, 16)
+    live = torch.randn(4, 16).numpy()
+    first = executor._ensure_graph("m.q_proj", 4, weight, None, live).dlc
+    value["calibration"] = 1.0
+    second = executor._ensure_graph("m.q_proj", 4, weight, None, live).dlc
+    repeated = executor._ensure_graph("m.q_proj", 4, weight, None, live).dlc
+
+    assert first != second
+    assert repeated == second
+    assert executor.builds == 2
+
+
+# --- held-out calibration capture ------------------------------------------
+
+
+class _CharacterTokenizer:
+    def __call__(self, text, **kwargs):
+        del kwargs
+        values = [ord(character) for character in text]
+        return types.SimpleNamespace(input_ids=torch.tensor([values], dtype=torch.long))
+
+
+def test_token_window_supports_long_shapes_without_a_retry_limit():
+    tokens = _token_window(_CharacterTokenizer(), EVALUATION_DOCUMENTS, 4096)
+    assert tokens.shape == (1, 4096)
+    assert tokens.is_contiguous()
+    with pytest.raises(ValueError, match="positive"):
+        _token_window(_CharacterTokenizer(), EVALUATION_DOCUMENTS, 0)
+
+
+def test_fixed_calibration_documents_make_distinct_held_out_windows():
+    tokenizer = _CharacterTokenizer()
+    evaluation = _token_window(tokenizer, EVALUATION_DOCUMENTS, 64)
+    calibration = tuple(
+        _token_window(tokenizer, document, 64) for document in CALIBRATION_DOCUMENTS
+    )
+    _validate_held_out_windows(evaluation, calibration)
+    assert len(calibration) >= 4
+
+
+def test_calibration_executor_stacks_repeated_shape_samples():
+    recorder = HeldOutCalibrationExecutor()
+    weight = torch.eye(3)
+    first = torch.arange(6, dtype=torch.float32).reshape(1, 2, 3)
+    second = first + 10
+    torch.testing.assert_close(recorder.run("op", first, weight, None), first)
+    torch.testing.assert_close(recorder.run("op", second, weight, None), second)
+
+    samples = recorder.provider("op", rows=2, features=3)
+    assert samples.shape == (2, 2, 3)
+    np.testing.assert_array_equal(samples[0], first.reshape(2, 3).numpy())
+    np.testing.assert_array_equal(samples[1], second.reshape(2, 3).numpy())
 
 
 # --- process isolation -------------------------------------------------------

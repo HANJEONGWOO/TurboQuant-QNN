@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,40 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
+
+
+_DEFAULT_GRAPH_NAME = "linear"
+_MAX_GRAPH_NAME_LENGTH = 127
+_GRAPH_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z", re.ASCII)
+
+
+def validate_graph_name(name: str) -> str:
+    """Validate a graph name that is safe to compose into a QNN context.
+
+    QAIRT requires graph names to be unique within a context.  Restricting the
+    externally supplied name to a short ASCII identifier also keeps it safe for
+    converter-generated C symbols and downstream command/config formats.
+    """
+
+    if not name:
+        raise ValueError("graph name must not be empty")
+    if len(name) > _MAX_GRAPH_NAME_LENGTH:
+        raise ValueError(
+            f"graph name is too long ({len(name)} > {_MAX_GRAPH_NAME_LENGTH})"
+        )
+    if _GRAPH_NAME_PATTERN.fullmatch(name) is None:
+        raise ValueError(
+            "graph name must be an ASCII identifier beginning with a letter or '_' "
+            "and containing only letters, digits, and '_'"
+        )
+    return name
+
+
+def _graph_name_argument(value: str) -> str:
+    try:
+        return validate_graph_name(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _tool(sdk_root: Path, name: str) -> Path:
@@ -37,7 +72,14 @@ def _sdk_env(sdk_root: Path) -> dict[str, str]:
     return env
 
 
-def build_onnx(weight: np.ndarray, bias: np.ndarray | None, m: int, path: Path) -> None:
+def build_onnx(
+    weight: np.ndarray,
+    bias: np.ndarray | None,
+    m: int,
+    path: Path,
+    graph_name: str = _DEFAULT_GRAPH_NAME,
+) -> None:
+    graph_name = validate_graph_name(graph_name)
     out_features, in_features = weight.shape
     x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [m, in_features])
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [m, out_features])
@@ -48,7 +90,7 @@ def build_onnx(weight: np.ndarray, bias: np.ndarray | None, m: int, path: Path) 
         gemm_inputs.append("b")
     # transB=1: x[M,K] @ W[N,K].T -> [M,N], matching nn.Linear weight layout.
     node = helper.make_node("Gemm", gemm_inputs, ["y"], transB=1)
-    graph = helper.make_graph([node], "linear", [x], [y], initializer=initializers)
+    graph = helper.make_graph([node], graph_name, [x], [y], initializer=initializers)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     model.ir_version = 10
     onnx.checker.check_model(model)
@@ -128,6 +170,15 @@ def main() -> None:
     parser.add_argument("--npz", required=True)
     parser.add_argument("--out", required=True, help="output .dlc path")
     parser.add_argument("--sdk-root", required=True)
+    parser.add_argument(
+        "--graph-name",
+        type=_graph_name_argument,
+        default=None,
+        help=(
+            "unique graph name stored in the ONNX/DLC; must be an ASCII identifier. "
+            "Omitting it preserves the legacy single-graph naming behavior"
+        ),
+    )
     parser.add_argument("--weight-bits", type=int, default=0, help="0 keeps float weights")
     parser.add_argument("--act-bits", type=int, default=16)
     parser.add_argument("--no-per-row", action="store_true")
@@ -146,13 +197,19 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         onnx_path = tmp_path / "linear.onnx"
-        build_onnx(weight, bias, m, onnx_path)
+        onnx_graph_name = args.graph_name or _DEFAULT_GRAPH_NAME
+        build_onnx(weight, bias, m, onnx_path, graph_name=onnx_graph_name)
         if args.weight_bits and args.weight_bits > 0:
-            float_dlc = tmp_path / "linear_float.dlc"
-            convert_to_dlc(onnx_path, float_dlc, sdk_root)
+            # QAIRT derives the DLC graph name from the converter output
+            # filename, not from ModelProto.graph.name.  An explicit name must
+            # therefore also be the intermediate float DLC's stem.  Keep the
+            # old ``linear_float`` stem when the option is omitted.
+            source_stem = args.graph_name or "linear_float"
+            source_dlc = tmp_path / f"{source_stem}.dlc"
+            convert_to_dlc(onnx_path, source_dlc, sdk_root)
             calib = payload["calib"].astype(np.float32)
             quantize_dlc(
-                float_dlc,
+                source_dlc,
                 out,
                 calib,
                 tmp_path,
@@ -163,7 +220,14 @@ def main() -> None:
                 args.param_calibration,
                 args.param_schema,
             )
+        elif args.graph_name is not None:
+            # For an explicitly named float graph, convert through a matching
+            # stem and then publish under the caller's arbitrary output name.
+            source_dlc = tmp_path / f"{args.graph_name}.dlc"
+            convert_to_dlc(onnx_path, source_dlc, sdk_root)
+            os.replace(source_dlc, out)
         else:
+            # Exact legacy behavior: float DLC graph name follows output stem.
             convert_to_dlc(onnx_path, out, sdk_root)
     print(f"OK {out}")
 

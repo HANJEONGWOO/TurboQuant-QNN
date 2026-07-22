@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +69,15 @@ def test_device_kv_layout_rejects_cross_abi_alignment_and_invalid_wht_dimension(
         DeviceKVLayout(num_layers=1, num_kv_heads=2, head_dim=6, max_tokens=16)
     with pytest.raises(ValueError, match="uint32"):
         DeviceKVLayout(num_layers=1 << 32, num_kv_heads=2, head_dim=8, max_tokens=16)
+
+
+def test_multi_layer_kv_manifest_keeps_invocation_layer_out_of_geometry():
+    layout = DeviceKVLayout(num_layers=28, num_kv_heads=8, head_dim=128, max_tokens=4096)
+    shared = layout.to_manifest()
+    assert "active_layer" not in shared
+    assert shared["num_layers"] == 28
+    assert shared["packed_cache"]["total_bytes"] == 121112576
+    assert layout.to_manifest(layer_index=27)["active_layer"] == 27
 
 
 def test_projection_to_cache_mapping_is_a_zero_copy_strided_view():
@@ -213,6 +223,144 @@ def test_dlc_builder_writes_every_held_out_calibration_sample(tmp_path, monkeypa
     assert len(captured["lines"]) == 3
     for actual, expected in zip(captured["samples"], calibration, strict=True):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_dlc_builder_stores_explicit_graph_name_in_onnx(tmp_path):
+    output = tmp_path / "linear.onnx"
+    _dlc_builder.build_onnx(
+        np.eye(2, dtype=np.float32),
+        None,
+        1,
+        output,
+        graph_name="layer_03_decode_q_proj",
+    )
+    model = _dlc_builder.onnx.load(output)
+    assert model.graph.name == "layer_03_decode_q_proj"
+
+    legacy_output = tmp_path / "legacy.onnx"
+    _dlc_builder.build_onnx(np.eye(2, dtype=np.float32), None, 1, legacy_output)
+    assert _dlc_builder.onnx.load(legacy_output).graph.name == "linear"
+
+
+def test_dlc_builder_uses_graph_name_as_converter_output_stem(
+    tmp_path, monkeypatch
+):
+    payload = tmp_path / "linear.npz"
+    output = tmp_path / "arbitrary_output_name.dlc"
+    np.savez(
+        payload,
+        weight=np.eye(2, dtype=np.float32),
+        bias=np.zeros(0, dtype=np.float32),
+        m=np.int64(1),
+    )
+    captured: dict[str, str] = {}
+
+    def fake_convert(onnx_path, dlc_path, sdk_root):
+        del sdk_root
+        captured["onnx_graph"] = _dlc_builder.onnx.load(onnx_path).graph.name
+        captured["dlc_stem"] = dlc_path.stem
+        dlc_path.write_bytes(b"dlc")
+
+    monkeypatch.setattr(_dlc_builder, "convert_to_dlc", fake_convert)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "_dlc_builder.py",
+            "--npz",
+            str(payload),
+            "--out",
+            str(output),
+            "--sdk-root",
+            str(tmp_path / "sdk"),
+            "--graph-name",
+            "layer_12_prefill_down_proj",
+        ],
+    )
+
+    _dlc_builder.main()
+
+    assert captured == {
+        "onnx_graph": "layer_12_prefill_down_proj",
+        "dlc_stem": "layer_12_prefill_down_proj",
+    }
+    assert output.read_bytes() == b"dlc"
+
+
+def test_dlc_builder_preserves_explicit_graph_name_through_quantization(
+    tmp_path, monkeypatch
+):
+    payload = tmp_path / "linear.npz"
+    output = tmp_path / "quantized.dlc"
+    np.savez(
+        payload,
+        weight=np.eye(2, dtype=np.float32),
+        bias=np.zeros(0, dtype=np.float32),
+        m=np.int64(1),
+        calib=np.ones((2, 1, 2), dtype=np.float32),
+    )
+    captured: dict[str, str] = {}
+
+    def fake_convert(onnx_path, dlc_path, sdk_root):
+        del onnx_path, sdk_root
+        captured["converter_stem"] = dlc_path.stem
+        dlc_path.write_bytes(b"float-dlc")
+
+    def fake_quantize(float_dlc, out_dlc, *args):
+        del args
+        captured["quantizer_input_stem"] = float_dlc.stem
+        out_dlc.write_bytes(b"quantized-dlc")
+
+    monkeypatch.setattr(_dlc_builder, "convert_to_dlc", fake_convert)
+    monkeypatch.setattr(_dlc_builder, "quantize_dlc", fake_quantize)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "_dlc_builder.py",
+            "--npz",
+            str(payload),
+            "--out",
+            str(output),
+            "--sdk-root",
+            str(tmp_path / "sdk"),
+            "--graph-name",
+            "layer_12_decode_down_proj",
+            "--weight-bits",
+            "8",
+        ],
+    )
+
+    _dlc_builder.main()
+
+    assert captured == {
+        "converter_stem": "layer_12_decode_down_proj",
+        "quantizer_input_stem": "layer_12_decode_down_proj",
+    }
+    assert output.read_bytes() == b"quantized-dlc"
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "",
+        "3_layer",
+        "layer-3",
+        "layer.3",
+        "layer/q_proj",
+        "한글_graph",
+        "a" * 128,
+    ),
+)
+def test_dlc_builder_rejects_unsafe_graph_names(name, tmp_path):
+    with pytest.raises(ValueError, match="graph name"):
+        _dlc_builder.build_onnx(
+            np.eye(2, dtype=np.float32),
+            None,
+            1,
+            tmp_path / "invalid.onnx",
+            graph_name=name,
+        )
 
 
 @pytest.fixture(scope="module")

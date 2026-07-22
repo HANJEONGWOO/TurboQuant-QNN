@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -20,6 +21,17 @@ pytestmark = pytest.mark.skipif(
 def _executor(tmp_path):
     env = QnnEnv.discover(sdk_root=os.environ.get("QNN_SDK_ROOT"))
     return QnnLinearExecutor(env, cache_dir=tmp_path / "cache")
+
+
+def _held_out_provider(seed: int, samples: int = 16):
+    """Deterministic, independent calibration with enough range coverage."""
+
+    def provider(op, rows, features):
+        del op
+        generator = np.random.default_rng(seed)
+        return generator.standard_normal((samples, rows, features), dtype=np.float32)
+
+    return provider
 
 
 def test_safe_name_is_filesystem_friendly():
@@ -64,7 +76,12 @@ def test_w8a16_per_row_is_near_lossless(tmp_path):
     # INT8 per-row weights run on HTP and stay close to the float result.
     env = QnnEnv.discover(sdk_root=os.environ.get("QNN_SDK_ROOT"))
     executor = QnnLinearExecutor(
-        env, cache_dir=tmp_path / "cache", weight_bits=8, act_bits=16, per_row=True
+        env,
+        cache_dir=tmp_path / "cache",
+        weight_bits=8,
+        act_bits=16,
+        per_row=True,
+        calibration_provider=_held_out_provider(103),
     )
     assert "Htp" in executor.backend_path.name  # quantized -> HTP backend
     torch.manual_seed(3)
@@ -81,7 +98,12 @@ def test_w4a16_runs_and_returns_right_shape(tmp_path):
     # W4 is lossy by design; only assert the quantize->HTP->reshape path is intact.
     env = QnnEnv.discover(sdk_root=os.environ.get("QNN_SDK_ROOT"))
     executor = QnnLinearExecutor(
-        env, cache_dir=tmp_path / "cache", weight_bits=4, act_bits=16, per_row=True
+        env,
+        cache_dir=tmp_path / "cache",
+        weight_bits=4,
+        act_bits=16,
+        per_row=True,
+        calibration_provider=_held_out_provider(104),
     )
     torch.manual_seed(4)
     x = torch.randn(1, 5, 96)

@@ -17,9 +17,12 @@ Examples::
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import time
 
+import numpy as np
 import torch
+import torch.nn.functional as functional
 
 from turboquant_qnn.phase2 import (
     QnnEnv,
@@ -34,6 +37,47 @@ DEFAULT_TEXT = (
     "TurboQuant runs projection and MLP on the accelerator while attention keeps "
     "the compressed KV cache on the CPU."
 )
+EVALUATION_DOCUMENTS = (DEFAULT_TEXT,)
+CALIBRATION_DOCUMENTS = (
+    "Mobile inference runtimes schedule dense matrix operations across specialized "
+    "accelerators while preserving numerical stability at tensor boundaries.",
+    "Autoregressive decoding appends one token at a time and reuses prior attention "
+    "state without recomputing the complete prompt.",
+    "Numerical validation compares independent reference outputs using cosine "
+    "similarity, relative error, finite-value checks, and token agreement.",
+    "Weather stations along the coast recorded cooler mornings, steady afternoon "
+    "winds, and a gradual rise in humidity before sunset.",
+    "Record 2048 reported 12.7 milliseconds of latency, 83 percent utilization, "
+    "and three retry events before the checksum was accepted.",
+    "연구팀은 여러 실험 결과를 비교한 뒤 짧은 입력과 긴 문맥에서 모두 안정적인 "
+    "설정값을 선택하고 재현 절차를 문서화했습니다.",
+    "Edge devices balance memory bandwidth, compute throughput, and battery use when "
+    "applications share limited resources under sustained load.",
+    "Travelers crossed the old bridge at dawn, followed a narrow forest path, and "
+    "reached the village market shortly after it opened.",
+)
+# Kept as a compatibility alias for callers that imported the old single string.
+CALIBRATION_TEXT = CALIBRATION_DOCUMENTS[0]
+
+
+class HeldOutCalibrationExecutor:
+    """Run native linears while recording calibration inputs by op and shape."""
+
+    def __init__(self) -> None:
+        self.samples: dict[tuple[str, int, int], list[np.ndarray]] = defaultdict(list)
+
+    def run(self, op, x, weight, bias):
+        features = int(x.shape[-1])
+        rows = x.numel() // features
+        sample = x.detach().to(torch.float32).reshape(rows, features).cpu().contiguous().numpy()
+        self.samples[(op, rows, features)].append(sample)
+        return functional.linear(x, weight, bias)
+
+    def provider(self, op: str, rows: int, features: int) -> np.ndarray:
+        samples = self.samples.get((op, rows, features), [])
+        if not samples:
+            raise KeyError(f"no held-out calibration for {op} M={rows} K={features}")
+        return np.stack(samples).astype(np.float32, copy=False)
 
 
 def parse_args() -> argparse.Namespace:
@@ -121,9 +165,58 @@ def resolve_min_argmax_agree(args) -> float:
     return 0.95 if (args.weight_bits or 0) >= 8 else 0.0
 
 
+def _token_window(tokenizer, documents: str | tuple[str, ...], count: int) -> torch.Tensor:
+    """Return exactly ``count`` tokens from a deterministic document corpus.
+
+    Token IDs are repeated instead of repeatedly re-tokenizing a growing string,
+    so long prefill shapes are not limited by a fixed retry count or tokenizer
+    truncation threshold.
+    """
+
+    if count <= 0:
+        raise ValueError(f"token count must be positive, got {count}")
+    if isinstance(documents, str):
+        documents = (documents,)
+    if not documents or any(not document.strip() for document in documents):
+        raise ValueError("token window requires at least one non-empty document")
+    corpus = "\n\n".join(documents)
+    base = tokenizer(
+        corpus,
+        return_tensors="pt",
+        add_special_tokens=True,
+        truncation=False,
+    ).input_ids
+    if base.ndim != 2 or base.shape[0] != 1 or base.shape[1] == 0:
+        raise ValueError(f"tokenizer produced invalid token shape {tuple(base.shape)}")
+    repeats = (count + int(base.shape[1]) - 1) // int(base.shape[1])
+    return base.repeat(1, repeats)[:, :count].contiguous()
+
+
+def _validate_held_out_windows(
+    evaluation: torch.Tensor, calibration: tuple[torch.Tensor, ...]
+) -> None:
+    if not calibration:
+        raise ValueError("at least one held-out calibration window is required")
+    seen = {evaluation.numpy().tobytes()}
+    for index, window in enumerate(calibration):
+        if window.shape != evaluation.shape:
+            raise ValueError(
+                f"calibration window {index} has shape {tuple(window.shape)}, "
+                f"expected {tuple(evaluation.shape)}"
+            )
+        identity = window.numpy().tobytes()
+        if identity in seen:
+            raise RuntimeError(
+                f"calibration window {index} overlaps evaluation or another held-out window"
+            )
+        seen.add(identity)
+
+
 def load_model(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    if args.max_tokens <= 0:
+        raise ValueError(f"max_tokens must be positive, got {args.max_tokens}")
     if args.tiny:
         from transformers import Qwen3Config
 
@@ -136,12 +229,23 @@ def load_model(args):
             num_attention_heads=4,
             num_key_value_heads=2,
             head_dim=32,
-            max_position_embeddings=128,
+            max_position_embeddings=max(128, args.max_tokens),
             tie_word_embeddings=True,
         )
         model = AutoModelForCausalLM.from_config(config).eval().to(torch.float32)
-        tokens = torch.randint(0, 256, (1, min(args.max_tokens, 16)))
-        return model, tokens
+        count = args.max_tokens
+        tokens = torch.randint(0, 256, (1, count), generator=torch.Generator().manual_seed(1))
+        calibration = tuple(
+            torch.randint(
+                0,
+                256,
+                (1, count),
+                generator=torch.Generator().manual_seed(100 + index),
+            )
+            for index in range(len(CALIBRATION_DOCUMENTS))
+        )
+        _validate_held_out_windows(tokens, calibration)
+        return model, tokens, calibration
 
     tokenizer = AutoTokenizer.from_pretrained(
         args.model, revision=args.revision, local_files_only=args.local_files_only
@@ -153,14 +257,13 @@ def load_model(args):
         dtype=torch.float32,
     ).eval()
     model.to("cpu")
-    tokens = tokenizer(
-        DEFAULT_TEXT,
-        return_tensors="pt",
-        add_special_tokens=True,
-        truncation=True,
-        max_length=args.max_tokens,
-    ).input_ids
-    return model, tokens
+    tokens = _token_window(tokenizer, EVALUATION_DOCUMENTS, args.max_tokens)
+    calibration = tuple(
+        _token_window(tokenizer, document, args.max_tokens)
+        for document in CALIBRATION_DOCUMENTS
+    )
+    _validate_held_out_windows(tokens, calibration)
+    return model, tokens, calibration
 
 
 def main() -> None:
@@ -169,16 +272,36 @@ def main() -> None:
         torch.set_num_threads(args.threads)
 
     env = QnnEnv.discover(sdk_root=args.sdk_root)
+    model, tokens, calibration_windows = load_model(args)
+    predicate = first_n_layers(args.max_layers) if args.max_layers is not None else None
+
+    calibration_provider = None
+    if args.weight_bits:
+        recorder = HeldOutCalibrationExecutor()
+        for calibration_tokens in calibration_windows:
+            hybrid_forward(
+                model,
+                calibration_tokens,
+                recorder,
+                policy=args.policy,
+                op_predicate=predicate,
+                decode_steps=args.decode_steps,
+                custom_attention=args.custom_attention,
+            )
+        calibration_provider = recorder.provider
+        print(
+            f"calibration: {len(calibration_windows)} held-out documents, "
+            f"{len(recorder.samples)} op/shape entries"
+        )
+
     executor = QnnLinearExecutor(
         env,
         cache_dir=args.cache_dir,
         weight_bits=args.weight_bits,
         act_bits=args.act_bits,
+        calibration_provider=calibration_provider,
         verbose=True,
     )
-
-    model, tokens = load_model(args)
-    predicate = first_n_layers(args.max_layers) if args.max_layers is not None else None
 
     weights = "FP32/CPU" if not args.weight_bits else f"W{args.weight_bits}A{args.act_bits}/HTP"
     print(f"sdk_root   : {env.sdk_root}")
