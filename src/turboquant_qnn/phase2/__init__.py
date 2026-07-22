@@ -17,6 +17,7 @@ verifies end-to-end output correctness against the unrouted reference.
 from .attention import CustomAttentionRouter, turboquant_attention
 from .executor import Executor, TorchExecutor
 from .layout import SharedKVLayout
+from .device_kv import DeviceKVLayout, inspect_device_kv_cache
 from .qnn_env import QnnEnv
 from .qnn_executor import QnnLinearExecutor
 from .routing import DEFAULT_TARGETS, HybridRouter, RoutedOp
@@ -28,6 +29,8 @@ __all__ = [
     "Executor",
     "TorchExecutor",
     "SharedKVLayout",
+    "DeviceKVLayout",
+    "inspect_device_kv_cache",
     "QnnEnv",
     "QnnLinearExecutor",
     "DEFAULT_TARGETS",

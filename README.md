@@ -947,12 +947,15 @@ Qwen3-1.7B layer 0입니다. 0.6B는 공식 타깃에서 제외합니다.
 - Q/K/V/O 및 gate/up/down linear: **S26 HTP**, W8A16
 - RMSNorm, RoPE, `tq4-lm-wht` KV cache/attention, residual, SiLU/multiply: **S26 CPU**
 - prefill 16 token + decode 2 step: 압축된 과거 cache를 실제로 읽음
+- packed KV: **S26 CPU 소유 `tqkv-device-v2` 고정 mmap**, 64-byte aligned LHTC planes
+- QNN native uFxp16과 float32 file bridge를 구분하고 논리적 boundary 제출 호출/byte를 산정
 
 export → 14개 DLC 빌드 → x86 ABI 사전검증 → Android stage → S26 실행 절차는
 [Phase 2B 단일 layer 런북](docs/phase2_device_layer.md)을 따릅니다.
 
-이 경로는 모든 수치 계산이 S26에서 일어나는 correctness harness입니다. 아직 전체
-28개 layer/LM head 생성이나 상주형·zero-copy QNN runtime 완료를 의미하지 않습니다.
+이 경로는 모든 수치 계산이 S26에서 일어나는 correctness harness입니다. CPU-owned
+device KV ABI는 구현됐지만, 아직 전체 28개 layer/LM head 생성이나 QNN에 등록된
+상주형 rpcmem/DMA-BUF zero-copy runtime 완료를 의미하지 않습니다.
 
 아래 블록을 **위에서 아래로 복사·실행**하면 예제 생성 → ONNX → QNN DLC 빌드 →
 양자화 → x86 검증 → 실기기(HTP) 실행까지 됩니다. 배경은

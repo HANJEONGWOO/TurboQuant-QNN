@@ -20,7 +20,9 @@ class SharedKVLayout:
       standard reshape/transpose, shaped ``[batch, num_kv_heads, seq, head_dim]``.
 
     ``reshape_projection_to_cache`` is the single mapping between the two; both
-    the HTP graph and the CPU path must agree on it for a shared KV buffer.
+    the HTP graph and the CPU path must agree on it for a shared KV buffer.  The
+    cache boundary is a strided view of the projection allocation, not a dense
+    transpose allocation.
     """
 
     num_kv_heads: int
@@ -74,15 +76,15 @@ class SharedKVLayout:
         self.validate_projection_output(tensor)
         batch, seq, _ = tensor.shape
         reshaped = tensor.view(batch, seq, self.num_kv_heads, self.head_dim)
-        return reshaped.transpose(1, 2).contiguous()
+        return reshaped.transpose(1, 2)
 
     def reshape_cache_to_projection(self, tensor: torch.Tensor) -> torch.Tensor:
         """Inverse of :meth:`reshape_projection_to_cache`."""
 
         self.validate_cache_boundary(tensor)
         batch, heads, seq, dim = tensor.shape
-        restored = tensor.transpose(1, 2).contiguous()
-        return restored.view(batch, seq, heads * dim)
+        restored = tensor.transpose(1, 2)
+        return restored.reshape(batch, seq, heads * dim)
 
     @classmethod
     def from_text_config(cls, text_config) -> "SharedKVLayout":
