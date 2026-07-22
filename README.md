@@ -937,6 +937,23 @@ materialize하지 않고 packed cache를 직접 사용해야 합니다.
 
 ## QNN 빌드 · 디바이스 배포 런북 (Phase 2)
 
+### Phase 2B — S26 CPU + HTP 단일 decoder layer
+
+공식 대상 모델은 **Qwen3-1.7B, 4B, 8B**이며 첫 온디바이스 vertical slice는
+Qwen3-1.7B layer 0입니다. 0.6B는 공식 타깃에서 제외합니다.
+
+새 하네스는 한 decoder layer 안에서 다음 경로를 실제 S26에서 연결합니다.
+
+- Q/K/V/O 및 gate/up/down linear: **S26 HTP**, W8A16
+- RMSNorm, RoPE, `tq4-lm-wht` KV cache/attention, residual, SiLU/multiply: **S26 CPU**
+- prefill 16 token + decode 2 step: 압축된 과거 cache를 실제로 읽음
+
+export → 14개 DLC 빌드 → x86 ABI 사전검증 → Android stage → S26 실행 절차는
+[Phase 2B 단일 layer 런북](docs/phase2_device_layer.md)을 따릅니다.
+
+이 경로는 모든 수치 계산이 S26에서 일어나는 correctness harness입니다. 아직 전체
+28개 layer/LM head 생성이나 상주형·zero-copy QNN runtime 완료를 의미하지 않습니다.
+
 아래 블록을 **위에서 아래로 복사·실행**하면 예제 생성 → ONNX → QNN DLC 빌드 →
 양자화 → x86 검증 → 실기기(HTP) 실행까지 됩니다. 배경은
 [docs/phase2_device_bridge.md](docs/phase2_device_bridge.md).
@@ -946,8 +963,10 @@ materialize하지 않고 packed cache를 직접 사용해야 합니다.
 > - **단계 1~5의 수동 명령은 전용 작업 폴더(`~/qnn-work`) 안에서** 실행합니다.
 >   `model.onnx`/`*.dlc`/`*.raw`/`out/`을 그 폴더에 읽고 씁니다. **repo 루트
 >   (`~/git/TurboQuant-QNN`)에서 하면 `model.onnx`가 없어 실패합니다.**
-> - **전체 모델을 한 번에** 돌리려면 수동 빌드 대신 repo 루트에서 아래 자동
->   스크립트를 쓰세요(모든 DLC를 내부 생성·캐시하므로 `model.onnx` 불필요):
+> - **호스트에서 전체 모델의 routing 정확도를** 한 번에 확인하려면 수동 빌드 대신
+>   repo 루트에서 아래 자동 스크립트를 쓰세요. PyTorch 부분은 **호스트 CPU**,
+>   W8A16 linear는 **x86 HTP 에뮬레이션**에서 실행되며 S26 전체 모델 실행이
+>   아닙니다(모든 DLC를 내부 생성·캐시하므로 `model.onnx` 불필요):
 >   ```bash
 >   source ~/git/TurboQuant-QNN/scripts/qnn_env.sh project
 >   cd ~/git/TurboQuant-QNN

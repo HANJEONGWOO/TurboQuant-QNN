@@ -9,4 +9,4 @@ build/
 dist/
 results/
 .qnn_cache/
-
+.phase2_device_layer/

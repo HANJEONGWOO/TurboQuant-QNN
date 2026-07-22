@@ -76,7 +76,8 @@ def convert_to_dlc(onnx_path: Path, dlc_path: Path, sdk_root: Path) -> None:
 def quantize_dlc(
     float_dlc: Path,
     out_dlc: Path,
-    calib_raw: Path,
+    calibration: np.ndarray,
+    work_dir: Path,
     sdk_root: Path,
     weight_bits: int,
     act_bits: int,
@@ -84,8 +85,19 @@ def quantize_dlc(
     param_calibration: str,
     param_schema: str,
 ) -> None:
-    input_list = float_dlc.with_name("calib_list.txt")
-    input_list.write_text(f"x:={calib_raw}\n")
+    if calibration.ndim == 2:
+        calibration = calibration[None, ...]
+    if calibration.ndim != 3:
+        raise ValueError(
+            f"calibration must be [M,K] or [samples,M,K], got {calibration.shape}"
+        )
+    input_list = work_dir / "calib_list.txt"
+    lines: list[str] = []
+    for index, sample in enumerate(calibration):
+        calib_raw = work_dir / f"calib_{index:04d}.raw"
+        sample.astype(np.float32).tofile(calib_raw)
+        lines.append(f"x:={calib_raw}")
+    input_list.write_text("\n".join(lines) + "\n")
     cmd = [
         sys.executable,
         str(_tool(sdk_root, "qairt-quantizer")),
@@ -139,12 +151,11 @@ def main() -> None:
             float_dlc = tmp_path / "linear_float.dlc"
             convert_to_dlc(onnx_path, float_dlc, sdk_root)
             calib = payload["calib"].astype(np.float32)
-            calib_raw = tmp_path / "calib.raw"
-            calib.tofile(calib_raw)
             quantize_dlc(
                 float_dlc,
                 out,
-                calib_raw,
+                calib,
+                tmp_path,
                 sdk_root,
                 args.weight_bits,
                 args.act_bits,
