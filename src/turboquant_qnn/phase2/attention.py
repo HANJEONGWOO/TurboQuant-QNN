@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import importlib
+from typing import Callable, Iterable, Iterator
+
+import torch
+import torch.nn.functional as functional
+
+ChunkSource = Callable[[], Iterable[torch.Tensor]]
+
+
+def _repeat_kv(states: torch.Tensor, repeats: int) -> torch.Tensor:
+    """Expand ``[B, H_kv, S, D]`` to ``[B, H_kv * repeats, S, D]`` for GQA."""
+
+    if repeats == 1:
+        return states
+    batch, heads, seq, dim = states.shape
+    expanded = states[:, :, None, :, :].expand(batch, heads, repeats, seq, dim)
+    return expanded.reshape(batch, heads * repeats, seq, dim)
+
+
+def _iter_limited(source: ChunkSource, limit: int) -> Iterator[torch.Tensor]:
+    """Yield chunks until ``limit`` sequence positions have been produced."""
+
+    remaining = limit
+    if remaining <= 0:
+        return
+    for chunk in source():
+        if remaining <= 0:
+            return
+        length = chunk.shape[-2]
+        if length <= remaining:
+            remaining -= length
+            yield chunk
+        else:
+            yield chunk[..., :remaining, :]
+            return
+
+
+def turboquant_attention(
+    query: torch.Tensor,
+    key_chunks: ChunkSource,
+    value_chunks: ChunkSource,
+    current_key: torch.Tensor,
+    current_value: torch.Tensor,
+    *,
+    scaling: float,
+    num_key_value_groups: int,
+    past_length: int,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CPU TurboQuant attention over the *compressed* cache.
+
+    The stock path reconstructs the whole cache (``TurboQuantCache.materialize``)
+    and hands a dense ``[B, H, S, D]`` tensor to the framework's attention. This
+    operator instead streams the packed cache one chunk at a time: each chunk is
+    dequantized, consumed, and dropped, so the full dequantized K/V never exists.
+    That is the CPU counterpart of the fused HTP attention op a later phase needs.
+
+    Arguments mirror the model's attention state: ``query`` is
+    ``[B, H_q, S_q, D]``; ``current_key``/``current_value`` are the exact
+    ``[B, H_kv, S_q, D]`` tensors for the tokens being processed now (the cache
+    contract keeps the current step exact); ``past_length`` bounds how much of
+    the cache counts as past.
+
+    Two passes over the chunks are used -- scores, then the weighted value sum --
+    which keeps a plain global softmax. Streaming/online softmax is deliberately
+    left to a later phase.
+
+    Returns ``[B, H_q, S_q, D]``.
+    """
+
+    if query.ndim != 4:
+        raise ValueError(f"query must be [B, H_q, S_q, D]; got {tuple(query.shape)}")
+    dtype, device = query.dtype, query.device
+    query_length = query.shape[-2]
+
+    def _aligned(chunk: torch.Tensor) -> torch.Tensor:
+        return chunk.to(device=device, dtype=dtype)
+
+    # -- pass 1: scores, streamed over the packed past then the exact current --
+    score_blocks: list[torch.Tensor] = []
+    past_seen = 0
+    for chunk in _iter_limited(key_chunks, past_length):
+        keys = _repeat_kv(_aligned(chunk), num_key_value_groups)
+        score_blocks.append(torch.matmul(query, keys.transpose(-1, -2)) * scaling)
+        past_seen += chunk.shape[-2]
+    if past_seen != past_length:
+        raise ValueError(
+            f"cache yielded {past_seen} past positions, expected {past_length}"
+        )
+
+    current_keys = _repeat_kv(_aligned(current_key), num_key_value_groups)
+    score_blocks.append(torch.matmul(query, current_keys.transpose(-1, -2)) * scaling)
+    scores = torch.cat(score_blocks, dim=-1)
+
+    if attention_mask is not None:
+        scores = scores + attention_mask[..., : scores.shape[-1]].to(scores.dtype)
+    else:
+        # Past positions all precede the current block, so only the current
+        # block needs a causal mask.
+        causal = torch.ones(
+            query_length, query_length, dtype=torch.bool, device=device
+        ).triu(1)
+        scores[..., past_length:] = scores[..., past_length:].masked_fill(
+            causal, torch.finfo(scores.dtype).min
+        )
+
+    probabilities = functional.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
+
+    # -- pass 2: weighted values, streamed the same way --
+    output = torch.zeros_like(query)
+    offset = 0
+    for chunk in _iter_limited(value_chunks, past_length):
+        length = chunk.shape[-2]
+        values = _repeat_kv(_aligned(chunk), num_key_value_groups)
+        output = output + torch.matmul(probabilities[..., offset : offset + length], values)
+        offset += length
+    current_values = _repeat_kv(_aligned(current_value), num_key_value_groups)
+    output = output + torch.matmul(probabilities[..., offset:], current_values)
+    return output
+
+
+class CustomAttentionRouter:
+    """Swap each decoder layer's attention for :func:`turboquant_attention`.
+
+    Only the attention body is replaced: the module's own projections, per-head
+    norms and rotary embedding are reused, so routing projection/MLP through a
+    QNN executor keeps working underneath.
+    """
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self.model = model
+        self._saved: dict[torch.nn.Module, object] = {}
+        self._installed = False
+
+    def _attentions(self):
+        decoder = getattr(self.model, "model", self.model)
+        layers = getattr(decoder, "layers", None)
+        if layers is None:
+            raise TypeError("could not locate decoder layers on the supplied model")
+        return [layer.self_attn for layer in layers]
+
+    def install(self) -> "CustomAttentionRouter":
+        if self._installed:
+            raise RuntimeError("custom attention router is already installed")
+        for attention in self._attentions():
+            module = importlib.import_module(type(attention).__module__)
+            rotary = getattr(module, "apply_rotary_pos_emb", None)
+            if rotary is None:
+                raise TypeError(
+                    f"{module.__name__} does not expose apply_rotary_pos_emb; "
+                    "custom attention supports rotary decoder models"
+                )
+            self._saved[attention] = attention.__dict__.get("forward", _MISSING)
+            attention.forward = _make_forward(attention, rotary)
+        self._installed = True
+        return self
+
+    def remove(self) -> None:
+        if not self._installed:
+            return
+        for attention, saved in self._saved.items():
+            if saved is _MISSING:
+                attention.__dict__.pop("forward", None)
+            else:
+                attention.forward = saved
+        self._saved.clear()
+        self._installed = False
+
+    def __enter__(self) -> "CustomAttentionRouter":
+        return self.install()
+
+    def __exit__(self, *exc_info) -> bool:
+        self.remove()
+        return False
+
+
+_MISSING = object()
+
+
+def _make_forward(attention, rotary):
+    def forward(
+        hidden_states,
+        position_embeddings,
+        attention_mask=None,
+        past_key_values=None,
+        **kwargs,
+    ):
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, attention.head_dim)
+
+        query = attention.q_norm(attention.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        key = attention.k_norm(attention.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        value = attention.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+        cos, sin = position_embeddings
+        query, key = rotary(query, key, cos, sin)
+
+        if past_key_values is None:
+            raise ValueError("custom TurboQuant attention requires a TurboQuant cache")
+        layer = past_key_values.layers[attention.layer_idx]
+        past_length = layer.append(key, value)
+
+        attn_output = turboquant_attention(
+            query,
+            layer.iter_key_chunks,
+            layer.iter_value_chunks,
+            key,
+            value,
+            scaling=attention.scaling,
+            num_key_value_groups=attention.num_key_value_groups,
+            past_length=past_length,
+            attention_mask=attention_mask,
+        )
+        attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+        return attention.o_proj(attn_output), None
+
+    return forward

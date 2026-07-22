@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[dev]'
+
+      # The QAIRT SDK and the device are not available on CI, so the SDK-backed
+      # tests stay opt-in (TQ_RUN_QNN=1). Everything else -- including the QNN
+      # bookkeeping in test_phase2_qnn_logic.py -- runs here.
+      # test_benchmark_report.py is excluded: it asserts against generated
+      # benchmark artifacts that are not committed to the repository.
+      - name: Run test suite
+        run: PYTHONPATH=src pytest -q --ignore=tests/test_benchmark_report.py

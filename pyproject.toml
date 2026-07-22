@@ -10,12 +10,17 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.4",
+    # phase2.qnn_executor imports numpy directly rather than relying on torch's copy.
+    "numpy>=1.24",
 ]
 
 [project.optional-dependencies]
 hf = ["transformers>=5.0"]
 eval = ["transformers>=5.0", "datasets>=3.0", "accelerate>=1.0"]
 dev = ["pytest>=8.0", "transformers>=5.0"]
+# The QNN/QAIRT toolchain itself is not pip-installable; onnx is only needed by
+# the DLC builder, which runs under the separate SDK virtualenv.
+qnn = ["onnx>=1.16"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

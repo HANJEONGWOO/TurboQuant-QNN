@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import torch
 
@@ -151,6 +151,24 @@ class _CacheStream:
         if not parts:
             raise RuntimeError("cannot materialize an empty cache stream")
         return torch.cat(parts, dim=-2)
+
+    @torch.no_grad()
+    def iter_dequantized(self) -> Iterator[torch.Tensor]:
+        """Yield each stored chunk dequantized, in sequence order.
+
+        Same content as :meth:`materialize`, but one chunk at a time so a
+        consumer (the CPU TurboQuant attention operator) can stream the cache
+        without ever holding the fully reconstructed tensor.
+        """
+
+        for chunk in self.sink_chunks:
+            yield self.exact_quantizer.dequantize(chunk)
+        for chunk in self.calibration_chunks:
+            yield self.exact_quantizer.dequantize(chunk)
+        for chunk in self.compressed_chunks:
+            yield self.quantizer.dequantize(chunk)
+        for chunk in self.recent_chunks:
+            yield self.exact_quantizer.dequantize(chunk)
 
     def get_seq_length(self) -> int:
         return sum(
@@ -327,6 +345,34 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             torch.cat((stored_keys[..., :past_length, :], key_states), dim=-2),
             torch.cat((stored_values[..., :past_length, :], value_states), dim=-2),
         )
+
+    @torch.no_grad()
+    def append(self, key_states: torch.Tensor, value_states: torch.Tensor) -> int:
+        """Store K/V without reconstructing anything; returns the pre-append length.
+
+        ``update`` both stores and rebuilds the past, which forces a full
+        materialization. A streaming attention operator only needs the storage
+        half plus the chunk iterators, so this exposes it separately.
+        """
+
+        if not self.is_initialized:
+            self.lazy_initialization(key_states, value_states)
+        else:
+            self._validate_update(key_states, value_states)
+        past_length = self.get_seq_length()
+        self._key_stream.append(key_states.detach().to(device="cpu"))
+        self._value_stream.append(value_states.detach().to(device="cpu"))
+        return past_length
+
+    def iter_key_chunks(self) -> Iterator[torch.Tensor]:
+        """Dequantized key chunks in sequence order, one chunk at a time."""
+
+        return self._key_stream.iter_dequantized()
+
+    def iter_value_chunks(self) -> Iterator[torch.Tensor]:
+        """Dequantized value chunks in sequence order, one chunk at a time."""
+
+        return self._value_stream.iter_dequantized()
 
     @torch.no_grad()
     def materialize(self) -> tuple[torch.Tensor, torch.Tensor]:

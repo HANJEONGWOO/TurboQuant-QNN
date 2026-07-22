@@ -1,4 +1,5 @@
 .venv/
+venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -7,4 +8,5 @@ __pycache__/
 build/
 dist/
 results/
+.qnn_cache/
 

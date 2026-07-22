@@ -598,7 +598,7 @@ static KiB = quantizer.static_nbytes / 1024
 ## 기존 개발 환경 사용
 
 ```bash
-cd ~/git/turboquant-qnn
+cd ~/git/TurboQuant-QNN
 source ~/turboquant-dev-venv/bin/activate
 ```
 
@@ -934,6 +934,154 @@ materialize하지 않고 packed cache를 직접 사용해야 합니다.
   양자화된 token의 원본 FP16 값을 복구할 수 없습니다. 순서와 cache 길이는
   정확하지만, rollback 뒤 recent exact 구간은 다시 채워질 때까지 설정값보다 짧을
   수 있으므로 speculative decoding 품질은 별도 검증 대상입니다.
+
+## QNN 빌드 · 디바이스 배포 런북 (Phase 2)
+
+아래 블록을 **위에서 아래로 복사·실행**하면 예제 생성 → ONNX → QNN DLC 빌드 →
+양자화 → x86 검증 → 실기기(HTP) 실행까지 됩니다. 배경은
+[docs/phase2_device_bridge.md](docs/phase2_device_bridge.md).
+검증 환경: QAIRT `2.48.0.260626`, 디바이스 S26 Ultra(SM8850 = Hexagon **V81**).
+
+> **실행 위치 규칙 (중요)**
+> - **단계 1~5의 수동 명령은 전용 작업 폴더(`~/qnn-work`) 안에서** 실행합니다.
+>   `model.onnx`/`*.dlc`/`*.raw`/`out/`을 그 폴더에 읽고 씁니다. **repo 루트
+>   (`~/git/TurboQuant-QNN`)에서 하면 `model.onnx`가 없어 실패합니다.**
+> - **전체 모델을 한 번에** 돌리려면 수동 빌드 대신 repo 루트에서 아래 자동
+>   스크립트를 쓰세요(모든 DLC를 내부 생성·캐시하므로 `model.onnx` 불필요):
+>   ```bash
+>   source ~/git/TurboQuant-QNN/scripts/qnn_env.sh project
+>   cd ~/git/TurboQuant-QNN
+>   python scripts/phase2_qnn_check.py --model Qwen/Qwen3-1.7B --local-files-only \
+>     --weight-bits 8 --max-tokens 16 --decode-steps 2 --custom-attention
+>   ```
+>   `qnn_env.sh project`가 필요한 이유: 모델 스크립트는 transformers가 있는
+>   프로젝트 venv에서 돌아야 합니다(수동 런북은 `qnn_env.sh qnn`). `--decode-steps`는
+>   압축 KV를 실제로 읽는 decode 경로를, `--custom-attention`은 packed cache를
+>   materialize 없이 소비하는 CPU TurboQuant attention을 켭니다.
+
+### 0. 환경 준비 — **새 터미널마다 실행** (export는 셸 세션에서만 유효)
+
+한 줄로 (권장):
+
+```bash
+source ~/git/TurboQuant-QNN/scripts/qnn_env.sh
+```
+
+또는 수동으로:
+
+```bash
+source ~/qnn-venv/bin/activate
+export QNN_SDK_ROOT=~/qairt/2.48.0.260626
+export PATH="$QNN_SDK_ROOT/bin/x86_64-linux-clang:$PATH"
+export LD_LIBRARY_PATH="$QNN_SDK_ROOT/lib/x86_64-linux-clang:$LD_LIBRARY_PATH"
+export PYTHONPATH="$QNN_SDK_ROOT/lib/python:$PYTHONPATH"
+chmod -R u+x "$QNN_SDK_ROOT/bin/x86_64-linux-clang"
+```
+
+> `qairt-converter: command not found`가 나오면 이 단계를 **이 터미널에서** 안
+> 한 것입니다. 새 창을 열 때마다 위 한 줄을 다시 실행하세요.
+
+### 0b. 한 번만: 실기기용 WSL↔Windows adb 브릿지 (실기기 배포 시에만)
+
+systemd가 지운 WSLInterop 핸들러를 복구합니다(지금 적용 + 재부팅 지속). 마지막
+줄에서 S26 시리얼이 보이면 성공입니다.
+
+```bash
+sudo sh -c 'echo ":WSLInterop:M::MZ::/init:PF" > /etc/binfmt.d/WSLInterop.conf'
+sudo sh -c 'echo ":WSLInterop:M::MZ::/init:PF" > /proc/sys/fs/binfmt_misc/register'
+adb.exe devices
+```
+
+### 1. 작업 폴더 만들기 + 예제 입력 생성 ← **여기서부터 이 폴더 안에서 실행**
+
+```bash
+mkdir -p ~/qnn-work && cd ~/qnn-work
+python ~/git/TurboQuant-QNN/scripts/phase2_export_demo_linear.py --out-dir .
+```
+
+생성물: `model.onnx`, `x.raw`(테스트 입력), `calib.raw`(보정 입력),
+`y_ref.raw`(FP32 정답). 단계 1~5는 모두 이 작업 폴더에서 실행합니다.
+
+> 기본값은 **랜덤 가우시안 weight**라 파이프라인 점검용입니다. 랜덤 weight에는
+> outlier 채널이 없어 저비트 양자화가 실제보다 쉬워 보이므로, **양자화 정확도를
+> 측정할 때는 실제 모델**을 쓰세요(평가 입력과 다른 프롬프트로 calibration을
+> 분리합니다):
+>
+> ```bash
+> python ~/git/TurboQuant-QNN/scripts/phase2_export_demo_linear.py --out-dir . \
+>   --from-model Qwen/Qwen3-1.7B --local-files-only --layer 0 --proj q_proj
+> ```
+
+### 2. 빌드: ONNX → float DLC
+
+```bash
+qairt-converter -i model.onnx -o model.dlc
+```
+
+### 3. 양자화: W8A16 per-row (배포용 weight 포맷, 무손실 수준)
+
+```bash
+printf 'x:=%s\n' "$PWD/calib.raw" > calib_list.txt
+qairt-quantizer -i model.dlc -l calib_list.txt \
+  --weights_bitwidth 8 --act_bitwidth 16 \
+  --use_per_row_quantization \
+  --param_quantizer_calibration min-max --param_quantizer_schema symmetric \
+  -o model_w8a16.dlc
+```
+
+> 주의: Linear/MatMul은 `--use_per_row_quantization`이 맞습니다
+> (`--use_per_channel_quantization`은 conv 전용). 4-bit RTN은 full-model에서
+> 손실이 크므로 W4는 blockwise/GPTQ가 필요합니다(별도 워크스트림).
+
+### 4. x86에서 정확도 확인 (디바이스 불필요)
+
+float DLC는 CPU backend, 양자화 DLC는 HTP backend에서 실행합니다(CPU backend는
+INT op을 거부). 마지막 파이썬 블록은 정답(`y_ref.raw`) 대비 relative RMS를
+출력합니다.
+
+실측(실제 Qwen3-1.7B layer 0 `q_proj`, held-out calibration): **W8A16 0.66%**
+(실기기에서는 0.55%), **W4A16 9.83%**. W8은 사실상 무손실이고, naive W4는
+op 단위에서 이미 손실이 크며 full-model에서는 붕괴합니다.
+
+```bash
+printf 'x:=%s\n' "$PWD/x.raw" > input_list.txt
+LIB="$QNN_SDK_ROOT/lib/x86_64-linux-clang"
+qnn-net-run --dlc_path model.dlc        --backend "$LIB/libQnnCpu.so" --input_list input_list.txt --output_dir out_cpu
+qnn-net-run --dlc_path model_w8a16.dlc  --backend "$LIB/libQnnHtp.so" --input_list input_list.txt --output_dir out_htp
+python - <<'PY'
+import numpy as np, glob
+ref = np.fromfile("y_ref.raw", np.float32)
+got = np.fromfile(glob.glob("out_htp/Result_0/*.raw")[0], np.float32)
+print(f"relative RMS = {np.linalg.norm(ref-got)/np.linalg.norm(ref):.2%}")
+PY
+```
+
+### 5. 다운로드(실기기 배포) → HTP 실행 (작업 폴더에서)
+
+`adb.exe`는 Windows 경로가 필요하므로 `/mnt/c/qnn-stage`(=`C:\qnn-stage`)에
+스테이징합니다. DSP 스켈은 SoC별로 다릅니다(S26 = V81). 결과는
+`C:\qnn-stage\out\Result_0\*.raw`에 나옵니다.
+
+```bash
+SDK=$QNN_SDK_ROOT
+STAGE=/mnt/c/qnn-stage
+mkdir -p "$STAGE"
+cp "$SDK/bin/aarch64-android/qnn-net-run" "$STAGE/"
+cp "$SDK/lib/aarch64-android/"{libQnnHtp.so,libQnnHtpPrepare.so,libQnnHtpV81Stub.so,libQnnSystem.so,libQnnModelDlc.so} "$STAGE/"
+cp "$SDK/lib/hexagon-v81/unsigned/libQnnHtpV81Skel.so" "$STAGE/"
+cp model_w8a16.dlc x.raw "$STAGE/"
+printf 'x:=/data/local/tmp/qnn-stage/x.raw\n' > "$STAGE/input_list.txt"
+
+adb.exe push C:/qnn-stage /data/local/tmp/
+adb.exe shell "chmod +x /data/local/tmp/qnn-stage/qnn-net-run"
+adb.exe shell "cd /data/local/tmp/qnn-stage && LD_LIBRARY_PATH=. ADSP_LIBRARY_PATH=. \
+  ./qnn-net-run --backend libQnnHtp.so --dlc_path model_w8a16.dlc \
+  --input_list input_list.txt --output_dir out"
+adb.exe pull /data/local/tmp/qnn-stage/out C:/qnn-stage/out
+```
+
+> `Failed in cacheSelection` / `LIBNATIVE` 로그는 정상입니다. 다른 SoC는
+> `hexagon-v<NN>` 스켈과 `libQnnHtpV<NN>Stub.so`를 맞춰 교체하세요.
 
 ## 참고 자료
 

@@ -1,0 +1,32 @@
+{
+  "model": "tiny-random",
+  "tokens": 12,
+  "decode_steps": 2,
+  "policy": "tq4-lm-wht",
+  "routed_layers": "all",
+  "torch_threads": 8,
+  "configurations": {
+    "reference": {
+      "seconds": 0.01923775195609778
+    },
+    "torch_routed": {
+      "seconds": 0.021929254988208413,
+      "routed_ops": 14,
+      "overhead_vs_reference": 0.1399073570681686
+    },
+    "qnn_routed": {
+      "seconds_cold": 84.00499878602568,
+      "seconds_warm": 3.2246963779907674,
+      "dlc_builds": 28,
+      "builds_during_warm": 0,
+      "qnn_runs_warm": 42,
+      "seconds_per_op_warm": 0.07677848519025636,
+      "cache_nbytes": 1019904,
+      "slowdown_vs_reference_warm": 167.6233473302808,
+      "weight_bits": 8
+    }
+  },
+  "kv_payload_bytes": 1728,
+  "kv_static_bytes": 1520,
+  "peak_rss_bytes": 712151040
+}
