@@ -15,8 +15,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import TypeVar
 
 
-PHASE7_LOG_SCHEMA = 1
-PHASE7_METRICS_SCHEMA = 1
+PHASE7_LOG_SCHEMA = 2
+PHASE7_METRICS_SCHEMA = 2
 PHASE7_SCOPE = "qwen3_1_7b_s26_cold_process_performance"
 PHASE7_RUN_SCOPE = PHASE7_SCOPE + "_run"
 PHASE7_POLICIES = ("fp16", "tq4-lm-wht")
@@ -520,8 +520,16 @@ def _parse_step(
     if attention["total_ns"] < component_total:
         raise RuntimeError("CPU attention total is smaller than its five components")
     vector_bytes = head_dim * 2 if policy == "fp16" else head_dim // 2 + 2
-    prior = 0 if index == 0 else prefill_tokens + index - 1
-    expected_read = prior * query_heads * 2 * vector_bytes * PHASE7_LAYERS
+    # CURRENT_PACKED means the append kernel stores this step before the
+    # cache-only attention kernel runs.  Prefill row r reads positions
+    # [0, r], while an M=1 decode reads the full sequence including the token
+    # appended for that call.
+    cache_positions = (
+        rows * (rows + 1) // 2 if index == 0 else prefill_tokens + index
+    )
+    expected_read = (
+        cache_positions * query_heads * 2 * vector_bytes * PHASE7_LAYERS
+    )
     expected_append = rows * kv_heads * 2 * vector_bytes * PHASE7_LAYERS
     if attention["logical_read_bytes"] != expected_read:
         raise RuntimeError("CPU attention logical read bytes differ from KV geometry")
@@ -735,6 +743,12 @@ def parse_performance_log(
         for index in range(decode_steps)
     )
     expected_prior_bytes = expected_prior_vectors * vector_bytes
+    expected_current_vectors = (
+        prefill_tokens * (prefill_tokens + 1) // 2 + decode_steps
+    ) * query_heads * PHASE7_LAYERS
+    expected_cache_read_bytes = 2 * (
+        expected_prior_bytes + expected_current_vectors * vector_bytes
+    )
     if (
         summary.group(1) != policy
         or summary.group(2) != token_mode
@@ -745,7 +759,7 @@ def parse_performance_log(
         or int(summary.group(7)) != expected_prior_vectors
         or int(summary.group(8)) != expected_prior_bytes
         or int(summary.group(9)) != expected_prior_bytes
-        or 2 * expected_prior_bytes != kv["logical_read_bytes"]
+        or expected_cache_read_bytes != kv["logical_read_bytes"]
         or (cache_path is not None and summary.group(10) != cache_path)
         or int(summary.group(11)) != pid
     ):

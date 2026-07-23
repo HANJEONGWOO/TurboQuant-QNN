@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import importlib
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, Literal
 
 import torch
 import torch.nn.functional as functional
 
 ChunkSource = Callable[[], Iterable[torch.Tensor]]
+KvReadContract = Literal["exact_current", "current_packed"]
+
+EXACT_CURRENT = "exact_current"
+CURRENT_PACKED = "current_packed"
 
 
 def _repeat_kv(states: torch.Tensor, repeats: int) -> torch.Tensor:
@@ -121,6 +125,86 @@ def turboquant_attention(
     return output
 
 
+def turboquant_cache_only_attention(
+    query: torch.Tensor,
+    key_chunks: ChunkSource,
+    value_chunks: ChunkSource,
+    *,
+    scaling: float,
+    num_key_value_groups: int,
+    sequence_length: int,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CPU attention that reads every K/V position from the stored cache.
+
+    This is the host reference for the final custom-op dataflow:
+
+    ``TQ_KV_APPEND(K_new, V_new)`` -> ``TQ_DECODE_ATTENTION(packed_K, packed_V)``.
+
+    Unlike :func:`turboquant_attention`, the current K/V tensors are not passed
+    separately.  ``sequence_length`` therefore includes the positions appended
+    for this call, and both the past and current block are reconstructed from
+    the selected cache policy.  This intentionally makes the current block
+    FP16 or TurboQuant-packed before it participates in attention.
+
+    Returns ``[B, H_q, S_q, D]``.
+    """
+
+    if query.ndim != 4:
+        raise ValueError(f"query must be [B, H_q, S_q, D]; got {tuple(query.shape)}")
+    if sequence_length <= 0:
+        raise ValueError("sequence_length must be positive")
+    dtype, device = query.dtype, query.device
+    query_length = query.shape[-2]
+    if sequence_length < query_length:
+        raise ValueError(
+            f"sequence_length={sequence_length} is shorter than query_length={query_length}"
+        )
+
+    def _aligned(chunk: torch.Tensor) -> torch.Tensor:
+        return chunk.to(device=device, dtype=dtype)
+
+    score_blocks: list[torch.Tensor] = []
+    key_positions = 0
+    for chunk in _iter_limited(key_chunks, sequence_length):
+        keys = _repeat_kv(_aligned(chunk), num_key_value_groups)
+        score_blocks.append(torch.matmul(query, keys.transpose(-1, -2)) * scaling)
+        key_positions += chunk.shape[-2]
+    if key_positions != sequence_length:
+        raise ValueError(
+            f"cache yielded {key_positions} key positions, expected {sequence_length}"
+        )
+    scores = torch.cat(score_blocks, dim=-1)
+
+    if attention_mask is not None:
+        scores = scores + attention_mask[..., :sequence_length].to(scores.dtype)
+    else:
+        past_length = sequence_length - query_length
+        causal = torch.ones(
+            query_length, query_length, dtype=torch.bool, device=device
+        ).triu(1)
+        scores[..., past_length:] = scores[..., past_length:].masked_fill(
+            causal, torch.finfo(scores.dtype).min
+        )
+
+    probabilities = functional.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
+
+    output = torch.zeros_like(query)
+    value_positions = 0
+    for chunk in _iter_limited(value_chunks, sequence_length):
+        length = chunk.shape[-2]
+        values = _repeat_kv(_aligned(chunk), num_key_value_groups)
+        output = output + torch.matmul(
+            probabilities[..., value_positions : value_positions + length], values
+        )
+        value_positions += length
+    if value_positions != sequence_length:
+        raise ValueError(
+            f"cache yielded {value_positions} value positions, expected {sequence_length}"
+        )
+    return output
+
+
 class CustomAttentionRouter:
     """Swap each decoder layer's attention for :func:`turboquant_attention`.
 
@@ -129,8 +213,16 @@ class CustomAttentionRouter:
     QNN executor keeps working underneath.
     """
 
-    def __init__(self, model: torch.nn.Module) -> None:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        *,
+        kv_read_contract: KvReadContract = EXACT_CURRENT,
+    ) -> None:
+        if kv_read_contract not in (EXACT_CURRENT, CURRENT_PACKED):
+            raise ValueError(f"unsupported KV read contract: {kv_read_contract}")
         self.model = model
+        self.kv_read_contract = kv_read_contract
         self._saved: dict[torch.nn.Module, object] = {}
         self._installed = False
 
@@ -153,7 +245,9 @@ class CustomAttentionRouter:
                     "custom attention supports rotary decoder models"
                 )
             self._saved[attention] = attention.__dict__.get("forward", _MISSING)
-            attention.forward = _make_forward(attention, rotary)
+            attention.forward = _make_forward(
+                attention, rotary, kv_read_contract=self.kv_read_contract
+            )
         self._installed = True
         return self
 
@@ -179,7 +273,7 @@ class CustomAttentionRouter:
 _MISSING = object()
 
 
-def _make_forward(attention, rotary):
+def _make_forward(attention, rotary, *, kv_read_contract: KvReadContract):
     def forward(
         hidden_states,
         position_embeddings,
@@ -202,17 +296,28 @@ def _make_forward(attention, rotary):
         layer = past_key_values.layers[attention.layer_idx]
         past_length = layer.append(key, value)
 
-        attn_output = turboquant_attention(
-            query,
-            layer.iter_key_chunks,
-            layer.iter_value_chunks,
-            key,
-            value,
-            scaling=attention.scaling,
-            num_key_value_groups=attention.num_key_value_groups,
-            past_length=past_length,
-            attention_mask=attention_mask,
-        )
+        if kv_read_contract == CURRENT_PACKED:
+            attn_output = turboquant_cache_only_attention(
+                query,
+                layer.iter_key_chunks,
+                layer.iter_value_chunks,
+                scaling=attention.scaling,
+                num_key_value_groups=attention.num_key_value_groups,
+                sequence_length=past_length + key.shape[-2],
+                attention_mask=attention_mask,
+            )
+        else:
+            attn_output = turboquant_attention(
+                query,
+                layer.iter_key_chunks,
+                layer.iter_value_chunks,
+                key,
+                value,
+                scaling=attention.scaling,
+                num_key_value_groups=attention.num_key_value_groups,
+                past_length=past_length,
+                attention_mask=attention_mask,
+            )
         attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
         return attention.o_proj(attn_output), None
 

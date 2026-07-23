@@ -22,8 +22,10 @@ from .full_model import (
     DEFAULT_DATASET_REVISION,
     DEFAULT_PREFILL_TOKENS,
     EXPECTED_NUM_LAYERS,
+    FULL_MODEL_KV_ATTENTION_ABI,
     canonical_json,
     checked_sha256,
+    full_model_kv_attention_contract,
     inspect_device_kv_cache,
     sha256_bytes,
     sha256_file,
@@ -32,13 +34,14 @@ from .full_model import (
 )
 
 
-PHASE6_SCHEMA = 1
+PHASE6_SCHEMA = 2
 PHASE6_DEVICE_INDEX_SCHEMA = 1
-PHASE6_METRICS_SCHEMA = 1
+PHASE6_METRICS_SCHEMA = 2
 PHASE6_SCOPE = "qwen3_1_7b_s26_end_to_end_correctness"
 PHASE6_DECODE_STEPS = 8
 PHASE6_POLICIES = ("fp16", "tq4-lm-wht")
 PHASE6_MODES = ("teacher", "greedy")
+PHASE6_KV_ATTENTION_ABI = FULL_MODEL_KV_ATTENTION_ABI
 
 MIN_COSINE = 0.99
 MAX_RELATIVE_RMS = 0.15
@@ -160,6 +163,12 @@ class CorrectnessThresholds:
 
 
 DEFAULT_THRESHOLDS = CorrectnessThresholds()
+
+
+def phase6_kv_attention_contract() -> dict[str, object]:
+    """Return the Phase-5 semantic contract reused by Phase 6."""
+
+    return full_model_kv_attention_contract()
 
 
 def phase6_steps(decode_steps: int = PHASE6_DECODE_STEPS) -> tuple[str, ...]:
@@ -445,6 +454,10 @@ def validate_correctness_manifest(
         raise ValueError("Phase-6 token-mode order/coverage differs")
     if manifest.get("thresholds") != DEFAULT_THRESHOLDS.to_dict():
         raise ValueError("Phase-6 thresholds were changed from the fixed correctness gate")
+    if manifest.get("kv_attention_contract") != phase6_kv_attention_contract():
+        raise ValueError("Phase-6 KV attention contract differs")
+    if manifest["kv_attention_contract"] != phase5_manifest["kv_attention_contract"]:
+        raise ValueError("Phase-6 KV attention contract differs from Phase 5")
     _validate_dataset_binding(manifest)
     evaluation = manifest["dataset_provenance"]["evaluation"]
     input_descriptor = evaluation.get("teacher_input_ids")
@@ -519,18 +532,9 @@ def validate_correctness_manifest(
             seen.add(path)
         fp16_teacher = references[case_key("fp16", "teacher")]
         tq_teacher = references[case_key("tq4-lm-wht", "teacher")]
-        prefill_pairs = [
-            (fp16_teacher["logits"]["prefill"], tq_teacher["logits"]["prefill"])
-        ]
-        prefill_pairs.extend(
-            (
-                fp16_teacher["layer_hidden"][f"prefill/layer_{layer:03d}"],
-                tq_teacher["layer_hidden"][f"prefill/layer_{layer:03d}"],
-            )
-            for layer in range(EXPECTED_NUM_LAYERS)
-        )
-        if any(left["sha256"] != right["sha256"] for left, right in prefill_pairs):
-            raise ValueError("FP16/TurboQuant teacher prefill must be byte-identical")
+        # CURRENT_PACKED routes the newly appended block through each cache
+        # policy before attention, including during prefill.  FP16 and TQ4
+        # prefill outputs therefore are not required to be byte-identical.
         decode_descriptors = [
             (
                 fp16_teacher["logits"][step],
@@ -1444,9 +1448,10 @@ def build_correctness_metrics(
             "decode_changed": decode_changed,
             # Cross-policy values are diagnostics: TurboQuant KV is intentionally
             # lossy, so the same-policy host/device thresholds do not apply here.
-            # This gate only proves that prefill is policy-independent and that
-            # subsequent decode actually consumes the selected cache policy.
-            "passed": prefill_identical and decode_changed,
+            # CURRENT_PACKED intentionally lets the cache policy affect the
+            # current prefill block.  The prefill equality flag is diagnostic;
+            # decode must still prove that the selected cache is consumed.
+            "passed": decode_changed,
         }
 
     passed = all(bool(value["passed"]) for value in cases.values()) and all(
@@ -1455,6 +1460,7 @@ def build_correctness_metrics(
     result = {
         "schema_version": PHASE6_METRICS_SCHEMA,
         "scope": PHASE6_SCOPE,
+        "kv_attention_contract": phase6_kv_attention_contract(),
         "thresholds": DEFAULT_THRESHOLDS.to_dict(),
         "cases": cases,
         "cache_policy_effect": policy_effect,
@@ -1472,6 +1478,8 @@ def validate_correctness_metrics(metrics: Mapping[str, object]) -> None:
         "thresholds"
     ) != DEFAULT_THRESHOLDS.to_dict():
         raise ValueError("Phase-6 metric contract/thresholds differ")
+    if metrics.get("kv_attention_contract") != phase6_kv_attention_contract():
+        raise ValueError("Phase-6 metric KV attention contract differs")
     expected_cases = {
         case_key(policy, mode) for policy in PHASE6_POLICIES for mode in PHASE6_MODES
     }
@@ -1523,12 +1531,14 @@ __all__ = [
     "PHASE6_DECODE_STEPS",
     "PHASE6_POLICIES",
     "PHASE6_MODES",
+    "PHASE6_KV_ATTENTION_ABI",
     "MIN_COSINE",
     "MAX_RELATIVE_RMS",
     "MIN_TEACHER_ARGMAX_AGREEMENT",
     "MIN_GREEDY_TOKEN_AGREEMENT",
     "CorrectnessThresholds",
     "DEFAULT_THRESHOLDS",
+    "phase6_kv_attention_contract",
     "phase6_steps",
     "expected_checkpoint_keys",
     "case_key",

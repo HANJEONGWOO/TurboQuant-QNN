@@ -7,9 +7,16 @@ pytest.importorskip("transformers")
 
 from transformers import AutoModelForCausalLM, Qwen3Config
 
-from turboquant_qnn.hf_cache import TurboQuantCacheLayer
+import turboquant_qnn.phase2.attention as attention_module
+from turboquant_qnn.hf_cache import TurboQuantCache, TurboQuantCacheLayer, cache_policy
 from turboquant_qnn.phase2 import TorchExecutor, hybrid_forward, reference_logits
-from turboquant_qnn.phase2.attention import _repeat_kv, turboquant_attention
+from turboquant_qnn.phase2.attention import (
+    CURRENT_PACKED,
+    CustomAttentionRouter,
+    _repeat_kv,
+    turboquant_attention,
+    turboquant_cache_only_attention,
+)
 
 
 def _tiny_model(seed: int = 0):
@@ -93,6 +100,60 @@ def test_streamed_attention_rejects_short_cache():
         )
 
 
+@pytest.mark.parametrize("groups", [1, 2])
+def test_cache_only_attention_matches_dense_attention_with_current_in_cache(groups):
+    torch.manual_seed(9)
+    batch, kv_heads, dim, query_length = 1, 2, 8, 3
+    query = torch.randn(batch, kv_heads * groups, query_length, dim)
+    keys = [torch.randn(batch, kv_heads, length, dim) for length in (4, 3)]
+    values = [torch.randn(batch, kv_heads, length, dim) for length in (4, 3)]
+    scaling = dim**-0.5
+
+    got = turboquant_cache_only_attention(
+        query,
+        lambda: iter(keys),
+        lambda: iter(values),
+        scaling=scaling,
+        num_key_value_groups=groups,
+        sequence_length=7,
+    )
+    expected = _dense_reference(
+        query,
+        keys[:1],
+        values[:1],
+        keys[1],
+        values[1],
+        scaling=scaling,
+        groups=groups,
+    )
+    assert torch.allclose(got, expected, atol=1e-5)
+
+
+def test_cache_only_attention_rejects_short_key_or_value_cache():
+    query = torch.randn(1, 2, 1, 4)
+    full = torch.randn(1, 2, 3, 4)
+    short = torch.randn(1, 2, 2, 4)
+
+    with pytest.raises(ValueError, match="key positions"):
+        turboquant_cache_only_attention(
+            query,
+            lambda: iter([short]),
+            lambda: iter([full]),
+            scaling=0.5,
+            num_key_value_groups=1,
+            sequence_length=3,
+        )
+    with pytest.raises(ValueError, match="value positions"):
+        turboquant_cache_only_attention(
+            query,
+            lambda: iter([full]),
+            lambda: iter([short]),
+            scaling=0.5,
+            num_key_value_groups=1,
+            sequence_length=3,
+        )
+
+
 # --- end to end -------------------------------------------------------------
 
 
@@ -142,11 +203,48 @@ def test_custom_attention_never_materializes_the_cache(monkeypatch):
 
 
 def test_custom_attention_router_restores_forward():
-    from turboquant_qnn.phase2.attention import CustomAttentionRouter
-
     model = _tiny_model()
     attention = model.model.layers[0].self_attn
     router = CustomAttentionRouter(model).install()
     assert "forward" in attention.__dict__
     router.remove()
     assert "forward" not in attention.__dict__
+
+
+def test_custom_attention_router_validates_current_packed_contract():
+    model = _tiny_model()
+    assert (
+        CustomAttentionRouter(model, kv_read_contract=CURRENT_PACKED).kv_read_contract
+        == CURRENT_PACKED
+    )
+    with pytest.raises(ValueError, match="unsupported KV read contract"):
+        CustomAttentionRouter(model, kv_read_contract="unknown")  # type: ignore[arg-type]
+
+
+def test_current_packed_router_never_calls_exact_current_operator(monkeypatch):
+    model = _tiny_model()
+    cache = TurboQuantCache(model.config, cache_policy("tq4-lm"))
+    calls: list[int] = []
+    cache_only = attention_module.turboquant_cache_only_attention
+
+    def counting_cache_only(*args, **kwargs):
+        calls.append(1)
+        return cache_only(*args, **kwargs)
+
+    def forbidden_exact_current(*_args, **_kwargs):
+        raise AssertionError("CURRENT_PACKED routed through exact-current attention")
+
+    monkeypatch.setattr(
+        attention_module, "turboquant_cache_only_attention", counting_cache_only
+    )
+    monkeypatch.setattr(attention_module, "turboquant_attention", forbidden_exact_current)
+
+    with torch.inference_mode(), CustomAttentionRouter(
+        model, kv_read_contract=CURRENT_PACKED
+    ):
+        model(
+            input_ids=_tokens(length=3),
+            past_key_values=cache,
+            use_cache=True,
+        )
+    assert calls == [1, 1]

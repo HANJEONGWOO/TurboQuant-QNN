@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from turboquant_qnn.phase2.correctness import (
     MIN_TEACHER_ARGMAX_AGREEMENT,
     PHASE6_DECODE_STEPS,
     PHASE6_DEVICE_INDEX_SCHEMA,
+    PHASE6_KV_ATTENTION_ABI,
     PHASE6_METRICS_SCHEMA,
     PHASE6_MODES,
     PHASE6_POLICIES,
@@ -31,6 +33,7 @@ from turboquant_qnn.phase2.correctness import (
     expected_checkpoint_keys,
     file_descriptor,
     per_row_metrics,
+    phase6_kv_attention_contract,
     phase6_steps,
     token_agreement_metrics,
     validate_correctness_manifest,
@@ -42,6 +45,8 @@ from turboquant_qnn.phase2.full_model import (
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
+    FULL_MODEL_KV_READ_CONTRACT,
+    FULL_MODEL_SCHEMA,
     LINEAR_NAMES,
     QNN_DATATYPE_SFIXED_POINT_8,
     QNN_DATATYPE_UFIXED_POINT_16,
@@ -49,6 +54,7 @@ from turboquant_qnn.phase2.full_model import (
     canonical_json,
     context_shards,
     expected_graphs,
+    full_model_kv_attention_contract,
     geometry_kv_interface,
     sha256_bytes,
 )
@@ -198,13 +204,16 @@ def _phase5_manifest() -> dict[str, object]:
         for name in static_names:
             layer[name] = {"path": f"static/layers/{index:03d}/{name}.f32"}
         layers.append(layer)
+    calibration = _dataset("train", "calibration", tokens=18)
+    calibration["kv_attention_contract"] = full_model_kv_attention_contract()
     return {
-        "schema_version": 1,
+        "schema_version": FULL_MODEL_SCHEMA,
         "scope": "qwen3_1_7b_full_model_s26_phase5",
         "model": model,
         "policy": "tq4-lm-wht",
+        "kv_attention_contract": full_model_kv_attention_contract(),
         "schedule": {"batch_size": 1, "prefill_tokens": 16, "decode_steps": 2},
-        "calibration": _dataset("train", "calibration", tokens=18),
+        "calibration": calibration,
         "evaluation": {
             **_dataset("test", "phase5-evaluation", tokens=18),
             "input_ids": "input_ids.i32",
@@ -285,6 +294,7 @@ def _correctness_manifest(phase5: dict[str, object]) -> dict[str, object]:
         },
         "policies": list(PHASE6_POLICIES),
         "token_modes": list(PHASE6_MODES),
+        "kv_attention_contract": phase6_kv_attention_contract(),
         "thresholds": DEFAULT_THRESHOLDS.to_dict(),
         "dataset_provenance": {
             "calibration": copy.deepcopy(phase5["calibration"]),
@@ -428,6 +438,15 @@ def test_phase6_contract_is_immutable_and_requires_eight_decode_calls():
         f"decode_{index:03d}" for index in range(8)
     )
     assert len(expected_checkpoint_keys()) == 9 * 28
+    assert phase6_kv_attention_contract() == {
+        "abi": PHASE6_KV_ATTENTION_ABI,
+        "kv_read_contract": FULL_MODEL_KV_READ_CONTRACT,
+        "operation_order": ["TQ_KV_APPEND", "TQ_DECODE_ATTENTION"],
+        "current_kv_representation": "PACKED_CACHE",
+        "attention_kv_sources": ["APPLICATION_MANAGED_KV_CACHE"],
+        "separate_exact_current_operand": False,
+    }
+    assert phase6_kv_attention_contract() == full_model_kv_attention_contract()
     for invalid in (0, 1, 7, 9):
         with pytest.raises(ValueError, match="exactly 8"):
             phase6_steps(invalid)
@@ -479,6 +498,11 @@ def test_manifest_requires_fixed_threshold_schedule_and_all_four_cases():
     )
     with pytest.raises(ValueError, match="checkpoint coverage"):
         validate_correctness_manifest(missing_layer, phase5)
+
+    exact_current = copy.deepcopy(manifest)
+    exact_current["kv_attention_contract"]["separate_exact_current_operand"] = True
+    with pytest.raises(ValueError, match="KV attention contract"):
+        validate_correctness_manifest(exact_current, phase5)
 
 
 def test_manifest_rejects_tampered_phase5_binding_and_calibration_overlap():
@@ -670,6 +694,7 @@ def _passing_metrics() -> dict[str, object]:
     return {
         "schema_version": PHASE6_METRICS_SCHEMA,
         "scope": PHASE6_SCOPE,
+        "kv_attention_contract": phase6_kv_attention_contract(),
         "thresholds": DEFAULT_THRESHOLDS.to_dict(),
         "cases": cases,
         "cache_policy_effect": {
@@ -715,16 +740,16 @@ def test_fp16_and_turboquant_case_contracts_cannot_reuse_one_cache_identity():
         validate_correctness_metrics(reused)
 
 
-def test_metric_builder_requires_equal_prefill_and_a_real_decode_policy_effect(
+def test_metric_builder_allows_packed_current_prefill_difference_and_requires_decode_effect(
     monkeypatch: pytest.MonkeyPatch,
 ):
     steps = ("prefill", "decode_000")
     checkpoint = "prefill/layer_000"
     arrays: dict[str, np.ndarray] = {
         "ref_fp16_prefill": np.array([[1.0, 2.0]], dtype=np.float32),
-        "ref_tq_prefill": np.array([[1.0, 2.0]], dtype=np.float32),
+        "ref_tq_prefill": np.array([[1.0, 1.99]], dtype=np.float32),
         "got_fp16_prefill": np.array([[1.0, 2.0]], dtype=np.float32),
-        "got_tq_prefill": np.array([[1.0, 2.0]], dtype=np.float32),
+        "got_tq_prefill": np.array([[1.0, 1.99]], dtype=np.float32),
         "ref_fp16_decode": np.array([[1.0, 2.0]], dtype=np.float32),
         "ref_tq_decode": np.array([[1.0, 1.98]], dtype=np.float32),
         "got_fp16_decode": np.array([[1.0, 2.0]], dtype=np.float32),
@@ -800,7 +825,7 @@ def test_metric_builder_requires_equal_prefill_and_a_real_decode_policy_effect(
     }
     metrics = build_correctness_metrics(manifest, {}, index, reference_root="/tmp/reference")
     assert metrics["passed"] is True
-    assert metrics["cache_policy_effect"]["reference"]["prefill_byte_identical"] is True
+    assert metrics["cache_policy_effect"]["reference"]["prefill_byte_identical"] is False
     assert metrics["cache_policy_effect"]["device"]["decode_changed"] is True
 
     arrays["got_tq_decode"] = arrays["got_fp16_decode"].copy()
@@ -819,6 +844,51 @@ def test_reference_and_generated_build_payloads_are_forbidden_from_device_stage(
     ):
         with pytest.raises(ValueError, match="forbidden"):
             assert_minimal_stage((forbidden,))
+
+
+def test_phase6_stage_validator_rejects_changed_native_source_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    phase5_path = tmp_path / "manifest.json"
+    plan_path = stage_dir / "full_model.plan"
+    phase5_path.write_text("{}\n")
+    plan_path.write_text("plan\n")
+    native_digest = _hash("cpp-and-public-header")
+    monkeypatch.setattr(
+        correctness_script,
+        "full_model_native_source_sha256",
+        lambda _root: native_digest,
+    )
+    monkeypatch.setattr(
+        correctness_script, "assert_minimal_stage", lambda *_args, **_kwargs: None
+    )
+    provenance = {
+        "schema_version": 1,
+        "source_manifest_sha256": hashlib.sha256(phase5_path.read_bytes()).hexdigest(),
+        "runner_source_sha256": native_digest,
+        "plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+        "remote_dir": "/data/local/tmp/turboquant-phase2",
+        "files": correctness_script.stage_file_hashes(stage_dir),
+    }
+    (stage_dir / "stage_provenance.json").write_text(json.dumps(provenance))
+
+    assert (
+        correctness_script._verify_stage(
+            stage_dir, phase5_path, "/data/local/tmp/turboquant-phase2"
+        )
+        == provenance
+    )
+    monkeypatch.setattr(
+        correctness_script,
+        "full_model_native_source_sha256",
+        lambda _root: _hash("changed-public-header"),
+    )
+    with pytest.raises(RuntimeError, match="stage provenance is stale"):
+        correctness_script._verify_stage(
+            stage_dir, phase5_path, "/data/local/tmp/turboquant-phase2"
+        )
 
 
 def test_windows_adb_uses_mnt_bridge_for_ext4_input_and_pull(

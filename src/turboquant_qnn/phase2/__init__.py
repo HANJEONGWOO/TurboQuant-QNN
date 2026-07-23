@@ -14,7 +14,13 @@ projection output and the CPU cache input interchangeable, and the runner
 verifies end-to-end output correctness against the unrouted reference.
 """
 
-from .attention import CustomAttentionRouter, turboquant_attention
+from .attention import (
+    CURRENT_PACKED,
+    EXACT_CURRENT,
+    CustomAttentionRouter,
+    turboquant_attention,
+    turboquant_cache_only_attention,
+)
 from .executor import Executor, TorchExecutor
 from .layout import SharedKVLayout
 from .device_kv import DeviceKVLayout, inspect_device_kv_cache
@@ -25,7 +31,10 @@ from .runner import HybridResult, hybrid_forward, reference_logits
 
 __all__ = [
     "CustomAttentionRouter",
+    "CURRENT_PACKED",
+    "EXACT_CURRENT",
     "turboquant_attention",
+    "turboquant_cache_only_attention",
     "Executor",
     "TorchExecutor",
     "SharedKVLayout",

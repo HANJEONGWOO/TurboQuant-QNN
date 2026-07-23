@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from turboquant_qnn.hf_cache import TurboQuantCache, cache_policy
-from turboquant_qnn.phase2.attention import CustomAttentionRouter
+from turboquant_qnn.phase2.attention import CURRENT_PACKED, CustomAttentionRouter
 from turboquant_qnn.phase2.correctness import (
     DEFAULT_THRESHOLDS,
     PHASE6_DECODE_STEPS,
@@ -38,6 +38,7 @@ from turboquant_qnn.phase2.correctness import (
     expected_checkpoint_keys,
     file_descriptor,
     opaque_file_descriptor,
+    phase6_kv_attention_contract,
     phase6_steps,
     validate_correctness_manifest,
     verify_descriptor,
@@ -54,6 +55,7 @@ from turboquant_qnn.phase2.full_model import (
     EXPECTED_NUM_LAYERS,
     assert_minimal_stage,
     canonical_json,
+    full_model_native_source_sha256,
     parse_remote_file_hashes,
     parse_remote_file_inventory,
     sha256_bytes,
@@ -72,7 +74,6 @@ DEFAULT_PHASE5_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-1.7b"
 DEFAULT_STAGE_DIR = Path("/mnt/c/tq-full-model-stage")
 DEFAULT_ADB = Path("/mnt/c/adb/adb.exe")
 DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-full-model"
-RUNNER_SOURCE = ROOT / "device" / "phase2_full_model.cpp"
 REFERENCE_SOURCES = (
     Path(__file__).resolve(),
     ROOT / "src" / "turboquant_qnn" / "phase2" / "correctness.py",
@@ -253,7 +254,9 @@ def _run_reference_case(
         return prediction
 
     try:
-        with torch.inference_mode(), CustomAttentionRouter(model):
+        with torch.inference_mode(), CustomAttentionRouter(
+            model, kv_read_contract=CURRENT_PACKED
+        ):
             prediction = forward("prefill", input_ids[:, :DEFAULT_PREFILL_TOKENS])
             for decode in range(PHASE6_DECODE_STEPS):
                 if token_mode == "teacher":
@@ -398,6 +401,7 @@ def generate_reference(args: argparse.Namespace) -> None:
         },
         "policies": list(PHASE6_POLICIES),
         "token_modes": list(PHASE6_MODES),
+        "kv_attention_contract": phase6_kv_attention_contract(),
         "thresholds": DEFAULT_THRESHOLDS.to_dict(),
         "dataset_provenance": dataset_binding,
         "reference_provenance": {
@@ -460,7 +464,7 @@ def _verify_stage(stage_dir: Path, phase5_path: Path, remote_dir: str) -> dict[s
     expected = {
         "schema_version": 1,
         "source_manifest_sha256": sha256_file(phase5_path),
-        "runner_source_sha256": sha256_file(RUNNER_SOURCE),
+        "runner_source_sha256": full_model_native_source_sha256(ROOT),
         "plan_sha256": sha256_file(stage_dir / "full_model.plan"),
         "remote_dir": remote_dir,
         "files": stage_file_hashes(stage_dir),
@@ -789,7 +793,7 @@ def _verify_device_index(
     expected_stage = {
         "remote_dir": remote_dir,
         "stage_provenance_sha256": sha256_file(stage_dir / "stage_provenance.json"),
-        "runner_source_sha256": sha256_file(RUNNER_SOURCE),
+        "runner_source_sha256": full_model_native_source_sha256(ROOT),
         "source_manifest_file_sha256": sha256_file(phase5_path),
         "files_sha256": sha256_bytes(canonical_json(provenance["files"])),
     }
@@ -932,7 +936,7 @@ def run_device(args: argparse.Namespace) -> None:
         "stage": {
             "remote_dir": remote_dir,
             "stage_provenance_sha256": sha256_file(stage_dir / "stage_provenance.json"),
-            "runner_source_sha256": sha256_file(RUNNER_SOURCE),
+            "runner_source_sha256": full_model_native_source_sha256(ROOT),
             "source_manifest_file_sha256": sha256_file(phase5_path),
             "files_sha256": sha256_bytes(canonical_json(provenance["files"])),
         },

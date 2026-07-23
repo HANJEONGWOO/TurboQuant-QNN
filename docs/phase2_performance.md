@@ -57,7 +57,7 @@ python scripts/phase2_performance.py verify \
 | TTFT | prefill embedding 시작부터 첫 logits argmax 준비까지; logits 파일 저장 제외 |
 | TPOT | 각 M=1 decode embedding 시작부터 argmax 준비까지 |
 | token/s | 모든 측정 decode token 수 / decode step 시간 합계 |
-| CPU attention | Q/K norm·RoPE, prior KV decode와 score/value 계산, KV append, commit의 native wall time |
+| CPU attention | Q/K norm·RoPE, KV append, 현재 token을 포함한 cache-only score/value 계산, application commit의 native wall time |
 | HTP projection/MLP | synchronous QNN `graphExecute()` 호출 wall time |
 | CPU boundary | float32→QNN uFxp16 client-buffer 준비와 uFxp16→float32 복원 시간 및 논리 payload byte |
 | KV memory | mmap/file reserved byte와 현재 token에 해당하는 active packed payload byte를 분리 |
@@ -69,10 +69,22 @@ hardware bus traffic을 따로 관측할 수 없으므로 이를 0으로 기록�
 표시합니다. CPU boundary byte 역시 RAW client-buffer의 논리 payload이지 실제 bus traffic이
 아닙니다.
 
+`cpu_attention_total_ns`는 Q/K 전처리 직전부터 append/attention dispatch와 application
+commit이 반환할 때까지의 바깥 wall time입니다. 다섯 component는 그 구간의 핵심 계산만
+분리해 잰 값이므로 합계가 total보다 작을 수 있습니다. 차이는 ABI descriptor/argument 검증,
+dispatch, context 준비와 결과 검증 같은 실제 runtime overhead이며 total에서 제외하지
+않습니다.
+
 TurboQuant cache의 현재 durability 계약은 layer commit에서 동기식 `MS_SYNC`를 수행합니다.
 Phase 7은 이 시간을 attention 계산과 분리해 기록하지만, TTFT/TPOT에는 실제 현재 runtime
 비용으로 포함합니다. 향후 volatile/deferred persistence 최적화와 비교할 때 이 기준을 유지해야
 합니다.
+
+`cpu_attention_logical_read_bytes`는 `CURRENT_PACKED` attention이 실제로 읽은 모든 logical
+K/V vector를 포함합니다. 따라서 prefill도 0이 아니며 16-token prefill에서는 query row별
+causal 길이 `1+...+16`을, M=1 decode에서는 현재 token을 포함한 전체 sequence length를
+계수합니다. `KV_CACHE_SUMMARY prior_*`는 이전 step에서 commit된 과거 위치만 세는 별도의
+correctness 증거이므로 두 값은 같지 않습니다.
 
 ## 열과 전력
 

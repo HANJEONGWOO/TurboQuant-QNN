@@ -139,8 +139,10 @@ def _performance_log(
         name = "prefill" if index == 0 else f"decode_{index - 1:03d}"
         shape = "prefill" if index == 0 else "decode"
         rows = prefill if index == 0 else 1
-        prior = 0 if index == 0 else prefill + index - 1
-        logical_read = prior * 16 * 2 * vector_bytes * 28
+        cache_positions = (
+            rows * (rows + 1) // 2 if index == 0 else prefill + index
+        )
+        logical_read = cache_positions * 16 * 2 * vector_bytes * 28
         logical_append = rows * 8 * 2 * vector_bytes * 28
         total_logical_read += logical_read
         total_logical_append += logical_append
@@ -212,6 +214,7 @@ def _performance_log(
     )
     decode_total = sum(step_durations[1:])
     prior_vectors = sum((prefill + index) * 16 * 28 for index in range(decode_steps))
+    prior_bytes = prior_vectors * vector_bytes
     lines.append(
         _line(
             "PHASE7_RUN",
@@ -232,8 +235,8 @@ def _performance_log(
             f"KV_CACHE_SUMMARY mode={policy} token_mode=greedy layers=28 tokens={tokens} "
             f"bytes={reserved} prior_key_vectors={prior_vectors} "
             f"prior_value_vectors={prior_vectors} "
-            f"prior_key_bytes={total_logical_read // 2} "
-            f"prior_value_bytes={total_logical_read // 2} path={cache_path} pid={pid}",
+            f"prior_key_bytes={prior_bytes} "
+            f"prior_value_bytes={prior_bytes} path={cache_path} pid={pid}",
             f"FULL_MODEL_RSS phase=complete vm_size_kb=1300 rss_kb=750 hwm_kb=900 pid={pid}",
             # Unknown legacy output must be harmless to the Phase-7 namespace parser.
             "QNN backend diagnostic: legacy line allowed",
@@ -388,10 +391,25 @@ def test_valid_single_process_run_parses_all_required_metrics():
             + step["lm_head"]["calls"]
         ) == PHASE7_HTP_CALLS_PER_STEP
         assert step["cpu_attention"]["calls"] == PHASE7_ATTENTION_CALLS_PER_STEP
+        attention = step["cpu_attention"]
+        component_total = sum(
+            attention[name]
+            for name in (
+                "qk_norm_rope_ns",
+                "score_key_ns",
+                "value_ns",
+                "append_ns",
+                "commit_ns",
+            )
+        )
+        # The outer wall time retains ABI validation/dispatch/bookkeeping that
+        # intentionally is not attributed to one of the five kernel components.
+        assert attention["total_ns"] > component_total
     assert run["latency"]["ttft_ns"] == run["steps"][0]["duration_ns"]
     assert run["latency"]["token_per_second"] > 0
     assert run["transfer"]["qnn_internal"] == "unobserved"
     assert run["kv"]["reserved_bytes"] > run["kv"]["active_payload_bytes"] > 0
+    assert run["steps"][0]["cpu_attention"]["logical_read_bytes"] > 0
     assert run["memory"]["peak_vm_hwm_kb"] == 900
     validate_performance_run(run)
 
@@ -505,9 +523,43 @@ def test_bool_as_int_extra_schema_and_qualification_disagreement_are_rejected():
 
 
 def test_schema_contract_explicitly_contains_provenance_and_qualification():
-    assert PHASE7_SCHEMA_CONTRACT["schema_version"] == 1
+    assert PHASE7_SCHEMA_CONTRACT["schema_version"] == 2
     assert "runner_binary_sha256" in PHASE7_SCHEMA_CONTRACT["provenance_fields"]
     assert "accuracy_qualified" in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
+
+
+def test_orchestrator_provenance_uses_canonical_native_source_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    module = _orchestrator()
+    manifest = {"schema_version": 1}
+    manifest_path = tmp_path / "manifest.json"
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    manifest_path.write_text(json.dumps(manifest))
+    (stage_dir / "stage_provenance.json").write_text("{}\n")
+    (stage_dir / "phase2_full_model").write_bytes(b"runner")
+    native_digest = _hash("cpp-and-public-header")
+    monkeypatch.setattr(
+        module,
+        "full_model_native_source_sha256",
+        lambda _root: native_digest,
+    )
+
+    provenance = module._provenance(
+        manifest,
+        manifest_path,
+        stage_dir,
+        {"files": {"phase2_full_model": _hash("runner")}},
+        {
+            "product_model": "SM-S948N",
+            "soc_model": "SM8850",
+            "build_fingerprint": "fingerprint",
+        },
+        measured_runs=2,
+        telemetry_period_seconds=1.0,
+    )
+    assert provenance["runner_source_sha256"] == native_digest
 
 
 def test_orchestrator_runner_command_is_one_fresh_native_performance_process():

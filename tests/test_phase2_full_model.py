@@ -2,14 +2,24 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 
+import scripts.phase2_full_model as full_model_script
 from turboquant_qnn.phase2.full_model import (
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
+    BUILD_RECEIPT_SCHEMA,
+    CONTEXT_RECEIPT_SCHEMA,
+    FULL_MODEL_KV_ATTENTION_ABI,
+    FULL_MODEL_KV_READ_CONTRACT,
+    FULL_MODEL_SCHEMA,
+    FULL_MODEL_NATIVE_SOURCE_FILES,
     LINEAR_NAMES,
     QNN_DATATYPE_FLOAT_32,
     QNN_DATATYPE_SFIXED_POINT_8,
@@ -22,6 +32,9 @@ from turboquant_qnn.phase2.full_model import (
     expected_execution,
     expected_graphs,
     expected_stage_files,
+    full_model_native_source_hashes,
+    full_model_native_source_sha256,
+    full_model_kv_attention_contract,
     geometry_kv_interface,
     make_build_receipt_inputs,
     parse_remote_file_inventory,
@@ -41,6 +54,84 @@ from turboquant_qnn.phase2.full_model import (
 
 def _hash(character: str) -> str:
     return hashlib.sha256(character.encode()).hexdigest()
+
+
+def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path: Path):
+    expected_files = (
+        "device/phase2_full_model.cpp",
+        "device/turboquant_custom_op_api.h",
+    )
+    assert FULL_MODEL_NATIVE_SOURCE_FILES == expected_files
+    for relative in expected_files:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"original:{relative}")
+
+    hashes = full_model_native_source_hashes(tmp_path)
+    baseline = full_model_native_source_sha256(tmp_path)
+    assert tuple(hashes) == expected_files
+    assert hashes == {
+        relative: hashlib.sha256(f"original:{relative}".encode()).hexdigest()
+        for relative in expected_files
+    }
+
+    for changed in expected_files:
+        path = tmp_path / changed
+        original = path.read_bytes()
+        path.write_bytes(original + b"\nchanged")
+        assert full_model_native_source_sha256(tmp_path) != baseline
+        path.write_bytes(original)
+
+    (tmp_path / expected_files[-1]).unlink()
+    with pytest.raises(FileNotFoundError):
+        full_model_native_source_sha256(tmp_path)
+
+
+def test_full_model_stage_validator_rejects_changed_native_source_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    artifact_dir = tmp_path / "artifacts"
+    stage_dir = tmp_path / "stage"
+    artifact_dir.mkdir()
+    stage_dir.mkdir()
+    manifest_path = artifact_dir / "manifest.json"
+    plan_path = stage_dir / "full_model.plan"
+    manifest_path.write_text("{}\n")
+    plan_path.write_text("plan\n")
+    native_digest = _hash("cpp-and-public-header")
+    monkeypatch.setattr(
+        full_model_script,
+        "full_model_native_source_sha256",
+        lambda _root: native_digest,
+    )
+    monkeypatch.setattr(
+        full_model_script, "assert_minimal_stage", lambda *_args, **_kwargs: None
+    )
+    provenance = {
+        "schema_version": full_model_script.STAGE_PROVENANCE_SCHEMA,
+        "source_manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "runner_source_sha256": native_digest,
+        "plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+        "remote_dir": "/data/local/tmp/turboquant-phase2",
+        "files": full_model_script.stage_file_hashes(stage_dir),
+    }
+    (stage_dir / "stage_provenance.json").write_text(json.dumps(provenance))
+
+    assert (
+        full_model_script._verify_stage(
+            stage_dir, artifact_dir, "/data/local/tmp/turboquant-phase2"
+        )
+        == provenance
+    )
+    monkeypatch.setattr(
+        full_model_script,
+        "full_model_native_source_sha256",
+        lambda _root: _hash("changed-public-header"),
+    )
+    with pytest.raises(RuntimeError, match="stage provenance is stale"):
+        full_model_script._verify_stage(
+            stage_dir, artifact_dir, "/data/local/tmp/turboquant-phase2"
+        )
 
 
 def _model():
@@ -178,12 +269,16 @@ def _manifest():
             layer[name] = {"path": f"static/layers/{index:03d}/{name}.f32"}
         layers.append(layer)
     manifest = {
-        "schema_version": 1,
+        "schema_version": FULL_MODEL_SCHEMA,
         "scope": "qwen3_1_7b_full_model_s26_phase5",
         "model": model,
         "policy": "tq4-lm-wht",
+        "kv_attention_contract": full_model_kv_attention_contract(),
         "schedule": {"batch_size": 1, "prefill_tokens": 16, "decode_steps": 2},
-        "calibration": _dataset("train", "a", "b"),
+        "calibration": {
+            **_dataset("train", "a", "b"),
+            "kv_attention_contract": full_model_kv_attention_contract(),
+        },
         "evaluation": {
             **_dataset("test", "c", "d"),
             "input_ids": "input_ids.i32",
@@ -217,6 +312,96 @@ def test_exact_28_layer_graph_matrix_and_context_shards():
     broken["graphs"].pop(next(iter(broken["graphs"])))
     with pytest.raises(ValueError, match="coverage"):
         validate_graph_coverage(broken)
+
+
+def test_phase5_current_packed_contract_is_bound_to_manifest_receipts_and_plan():
+    contract = full_model_kv_attention_contract()
+    assert FULL_MODEL_SCHEMA == 2
+    assert BUILD_RECEIPT_SCHEMA == 2
+    assert CONTEXT_RECEIPT_SCHEMA == 2
+    assert contract == {
+        "abi": FULL_MODEL_KV_ATTENTION_ABI,
+        "kv_read_contract": FULL_MODEL_KV_READ_CONTRACT,
+        "operation_order": ["TQ_KV_APPEND", "TQ_DECODE_ATTENTION"],
+        "current_kv_representation": "PACKED_CACHE",
+        "attention_kv_sources": ["APPLICATION_MANAGED_KV_CACHE"],
+        "separate_exact_current_operand": False,
+    }
+    manifest = _manifest()
+    assert manifest["kv_attention_contract"] == contract
+    assert manifest["calibration"]["kv_attention_contract"] == contract
+    assert parse_plan(build_device_plan(manifest))["kv_attention.abi"] == (
+        FULL_MODEL_KV_ATTENTION_ABI
+    )
+
+    broken = copy.deepcopy(manifest)
+    broken["kv_attention_contract"]["separate_exact_current_operand"] = True
+    with pytest.raises(ValueError, match="semantic contract"):
+        validate_full_model_manifest(broken)
+
+    broken = copy.deepcopy(manifest)
+    broken["calibration"]["kv_attention_contract"]["kv_read_contract"] = "exact_current"
+    with pytest.raises(ValueError, match="calibration KV attention"):
+        validate_full_model_manifest(broken)
+
+    legacy = copy.deepcopy(manifest)
+    legacy["schema_version"] = 1
+    with pytest.raises(ValueError, match="schema"):
+        validate_full_model_manifest(legacy)
+
+
+def test_phase5_calibration_router_uses_current_packed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    seen: dict[str, object] = {}
+
+    class Hook:
+        def remove(self) -> None:
+            return None
+
+    class Module:
+        def register_forward_pre_hook(self, _hook):
+            return Hook()
+
+    class Cache:
+        def __init__(self) -> None:
+            self.length = 0
+
+        def get_seq_length(self) -> int:
+            return self.length
+
+    class Model:
+        config = object()
+        model = SimpleNamespace(layers=[])
+        lm_head = Module()
+
+        def __call__(self, *, input_ids, past_key_values, use_cache):
+            assert use_cache is True
+            past_key_values.length += int(input_ids.shape[1])
+
+    class Router:
+        def __init__(self, _model, *, kv_read_contract):
+            seen["kv_read_contract"] = kv_read_contract
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc_info):
+            return False
+
+    monkeypatch.setattr(full_model_script, "CustomAttentionRouter", Router)
+    monkeypatch.setattr(
+        full_model_script, "TurboQuantCache", lambda _config, _policy: Cache()
+    )
+    captures = full_model_script._capture_full_model_activations(
+        Model(),
+        [torch.zeros((1, 18), dtype=torch.int64)],
+        prefill_tokens=16,
+        decode_steps=2,
+        policy="tq4-lm-wht",
+    )
+    assert captures == {}
+    assert seen["kv_read_contract"] == FULL_MODEL_KV_READ_CONTRACT == "current_packed"
 
 
 def test_geometry_only_kv_abi_has_all_layers_and_no_active_layer():
@@ -256,6 +441,8 @@ def test_build_receipt_identity_covers_every_source_and_option():
         options={"weight_bits": 8, "activation_bits": 16, "per_row": True},
     )
     identity = build_receipt_id(inputs)
+    assert inputs["schema_version"] == BUILD_RECEIPT_SCHEMA
+    assert inputs["kv_attention_contract"] == full_model_kv_attention_contract()
     for field in ("weight_sha256", "calibration_sha256", "builder_sha256"):
         changed = copy.deepcopy(inputs)
         changed[field] = _hash("9")
@@ -263,6 +450,27 @@ def test_build_receipt_identity_covers_every_source_and_option():
     changed = copy.deepcopy(inputs)
     changed["options"]["per_row"] = False
     assert build_receipt_id(changed) != identity
+    changed = copy.deepcopy(inputs)
+    changed["kv_attention_contract"]["kv_read_contract"] = "exact_current"
+    assert build_receipt_id(changed) != identity
+
+    context_inputs = full_model_script._context_receipt_inputs(
+        SimpleNamespace(
+            sdk_root=Path("/sdk/2.48"),
+            tool=lambda _name: Path(__file__),
+            backend=lambda _name: Path(__file__),
+        ),
+        context_shards()[0],
+        {
+            key: {
+                "context_graph_name": graph["context_graph_name"],
+                "dlc_sha256": _hash(key),
+            }
+            for key, graph in _manifest()["graphs"].items()
+        },
+    )
+    assert context_inputs["schema_version"] == CONTEXT_RECEIPT_SCHEMA
+    assert context_inputs["kv_attention_contract"] == full_model_kv_attention_contract()
 
 
 def test_dlc_contract_checks_a16_io_and_symmetric_axis0_w8_static_weight():

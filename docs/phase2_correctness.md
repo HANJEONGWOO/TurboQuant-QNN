@@ -9,7 +9,7 @@ Phase 6는 Phase 5에서 만든 Qwen3-1.7B W8A16 graph 394개와 SM8850 context 
 | KV cache | token 입력 | 목적 |
 | --- | --- | --- |
 | FP16 | teacher | 같은 평가 token을 사용한 layer/logits 직접 비교 |
-| `tq4-lm-wht` | teacher | 압축된 과거 KV를 읽는 layer/logits 직접 비교 |
+| `tq4-lm-wht` | teacher | 현재 token을 포함한 압축 KV를 읽는 layer/logits 직접 비교 |
 | FP16 | greedy | 직전 argmax가 다음 decode 입력으로 돌아가는지 검증 |
 | `tq4-lm-wht` | greedy | 압축 KV를 사용한 실제 greedy feedback 검증 |
 
@@ -38,7 +38,9 @@ device 양쪽의 NaN/Inf, 0-norm 또는 degenerate logits, shape·dtype·파일 
 
 고정 수치 기준은 각 S26 실행을 **동일 KV policy의 host BF16 reference**와 비교할 때
 적용합니다. FP16↔TurboQuant 상호 비교의 cosine/RMS/argmax는 압축 영향을 보여 주는
-진단값이며, 이 비교에서는 prefill 동일성과 decode 변화 관측만 구조 gate로 사용합니다.
+진단값입니다. Native API는 현재 K/V도 먼저 cache에 저장하는 `CURRENT_PACKED` 계약이므로
+prefill부터 policy 차이가 생길 수 있습니다. 구조 gate는 decode에서 실제 policy 효과가
+관측되는지 확인합니다.
 
 다음 구조 조건도 모두 만족해야 합니다.
 
@@ -48,13 +50,15 @@ device 양쪽의 NaN/Inf, 0-norm 또는 degenerate logits, shape·dtype·파일 
 - 모든 layer checkpoint, logits, predicted token 파일의 정확한 inventory와 SHA-256 일치
 - greedy run에서 직전 `TOKEN_PREDICTION`이 다음 `TOKEN_FEEDBACK`과 정확히 일치
 - FP16과 TurboQuant가 서로 다른 cache path, inode, ABI 및 storage dtype을 사용
-- 과거 cache를 읽지 않는 prefill은 두 policy에서 byte-identical이고, decode는 적어도 한
-  logits 또는 layer checkpoint가 달라 실제 policy 전환이 관측됨
+- append 뒤 attention이 현재 K/V의 별도 dense operand 없이 application-managed cache만 읽음
+- decode에서 적어도 한 logits 또는 layer checkpoint가 달라 실제 policy 전환이 관측됨
 - context/weights가 상주한 뒤 한 S26 PID에서 실행되고 host fallback이 없음
 - 네 case 모두 수치 gate를 통과한 경우에만 최상위 `passed`가 `true`
 
 `KV commit` 또는 최종 sequence length만 맞는 것은 과거 cache를 읽었다는 증거가 아닙니다.
 검증기는 실제 FP16 load 및 TurboQuant decode 지점에서 기록된 `KV_PRIOR_READ`를 요구합니다.
+이 marker는 이전 step의 위치만 계수합니다. 현재 step을 포함한 전체 cache read는 Phase 7의
+`cpu_attention_logical_read_bytes`에서 별도로 계수합니다.
 
 ## 사전 조건
 
@@ -86,6 +90,9 @@ python scripts/phase2_correctness.py reference --force
 사용합니다. Phase 5 calibration의 `train` sample과 text/token hash가 겹치면 실패합니다.
 두 KV policy 각각에 대해 teacher layer output, final logits와 greedy token sequence를 만들고,
 모든 파일의 shape, dtype, byte 수와 SHA-256을 correctness manifest에 기록합니다.
+reference도 `TQ_KV_APPEND → TQ_DECODE_ATTENTION` 순서와 `CURRENT_PACKED` 의미를 사용합니다.
+이 변경 전 생성된 schema 1 reference는 재사용할 수 없으며 `reference --force`로 다시
+생성해야 합니다.
 
 이 reference는 S26에서 회수한 결과나 W8A16 graph output으로 만들지 않습니다. reference
 tensor는 device stage에도 포함되지 않습니다. 따라서 같은 잘못된 device 결과를 정답으로

@@ -26,10 +26,10 @@ from .device_kv import (
 )
 
 
-FULL_MODEL_SCHEMA = 1
+FULL_MODEL_SCHEMA = 2
 PLAN_SCHEMA = 1
-BUILD_RECEIPT_SCHEMA = 1
-CONTEXT_RECEIPT_SCHEMA = 1
+BUILD_RECEIPT_SCHEMA = 2
+CONTEXT_RECEIPT_SCHEMA = 2
 STAGE_PROVENANCE_SCHEMA = 1
 
 DEFAULT_MODEL = "Qwen/Qwen3-1.7B"
@@ -43,6 +43,12 @@ DEFAULT_MAX_CACHE_TOKENS = 4096
 EXPECTED_NUM_LAYERS = 28
 LAYERS_PER_CONTEXT = 4
 FULL_MODEL_SCOPE = "qwen3_1_7b_full_model_s26_phase5"
+FULL_MODEL_KV_ATTENTION_ABI = "tq_custom_op_current_packed_v1"
+FULL_MODEL_KV_READ_CONTRACT = "current_packed"
+FULL_MODEL_NATIVE_SOURCE_FILES = (
+    "device/phase2_full_model.cpp",
+    "device/turboquant_custom_op_api.h",
+)
 
 PINNED_MODEL_CONTRACT = {
     "id": DEFAULT_MODEL,
@@ -97,6 +103,24 @@ def canonical_json(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def full_model_kv_attention_contract() -> dict[str, object]:
+    """Return the immutable Phase-5 append/read semantic contract.
+
+    This identity is deliberately separate from ``device_kv_interface.abi_id``:
+    the latter describes physical cache geometry, while this contract describes
+    when the current K/V block is packed and which operands attention may read.
+    """
+
+    return {
+        "abi": FULL_MODEL_KV_ATTENTION_ABI,
+        "kv_read_contract": FULL_MODEL_KV_READ_CONTRACT,
+        "operation_order": ["TQ_KV_APPEND", "TQ_DECODE_ATTENTION"],
+        "current_kv_representation": "PACKED_CACHE",
+        "attention_kv_sources": ["APPLICATION_MANAGED_KV_CACHE"],
+        "separate_exact_current_operand": False,
+    }
+
+
 def sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
@@ -107,6 +131,22 @@ def sha256_file(path: str | Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def full_model_native_source_hashes(repo_root: str | Path) -> dict[str, str]:
+    """Hash the canonical native inputs used to build the full-model runner."""
+
+    root = Path(repo_root)
+    return {
+        relative: sha256_file(root / relative)
+        for relative in FULL_MODEL_NATIVE_SOURCE_FILES
+    }
+
+
+def full_model_native_source_sha256(repo_root: str | Path) -> str:
+    """Return one stable identity for the complete full-model native source set."""
+
+    return sha256_bytes(canonical_json(full_model_native_source_hashes(repo_root)))
 
 
 def verify_file_descriptor(
@@ -548,6 +588,9 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         raise ValueError("Phase-5 manifest requires tq4-lm-wht")
     if manifest.get("weight_quantization") != "W8A16_per_row":
         raise ValueError("Phase-5 manifest requires per-row W8A16")
+    kv_attention_contract = full_model_kv_attention_contract()
+    if manifest.get("kv_attention_contract") != kv_attention_contract:
+        raise ValueError("Phase-5 KV attention semantic contract differs")
     model = manifest.get("model")
     if not isinstance(model, Mapping):
         raise ValueError("manifest model contract is missing")
@@ -571,6 +614,8 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
     validate_dataset_provenance(manifest)
     if manifest["calibration"].get("split") != "train":
         raise ValueError("Phase-5 calibration split must be train")
+    if manifest["calibration"].get("kv_attention_contract") != kv_attention_contract:
+        raise ValueError("Phase-5 calibration KV attention contract differs")
     if manifest["evaluation"].get("split") != "test":
         raise ValueError("Phase-5 evaluation split must be test")
     validate_graph_coverage(manifest)
@@ -695,6 +740,7 @@ def make_build_receipt_inputs(
 ) -> dict[str, object]:
     return {
         "schema_version": BUILD_RECEIPT_SCHEMA,
+        "kv_attention_contract": full_model_kv_attention_contract(),
         "graph_key": graph["key"],
         "graph_name": graph["graph_name"],
         "rows": int(graph["rows"]),
@@ -878,6 +924,7 @@ def build_device_plan(manifest: Mapping[str, object]) -> str:
     graphs = manifest["graphs"]
     values: dict[str, object] = {
         "schema": PLAN_SCHEMA,
+        "kv_attention.abi": manifest["kv_attention_contract"]["abi"],
         "model.hidden_size": model["hidden_size"],
         "model.intermediate_size": model["intermediate_size"],
         "model.num_layers": model["num_hidden_layers"],

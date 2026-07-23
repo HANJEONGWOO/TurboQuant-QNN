@@ -20,6 +20,8 @@ S26 HTP가 모든 projection/MLP와 LM head를 W8A16 graph로 실행합니다.
 - context: decoder layer 4개씩 7 shard(각 56 graph)와 LM-head shard 1개
 - 기대 HTP 호출: `(28 × 7 + 1) × 3 steps = 591`
 - KV commit: `28 layers × 3 steps = 84`, 최종 committed length 18
+- Native KV API: `tq_custom_op_current_packed_v1`
+- dispatch: `tq_kv_append_cpu` + `tq_decode_attention_cpu`
 
 전체 순서는 다음과 같습니다.
 
@@ -28,7 +30,9 @@ S26 CPU  token IDs → BF16 embedding
   ├─ layer 0..27
   │    CPU RMSNorm
   │    HTP q/k/v projection
-  │    CPU q/k norm + RoPE + TurboQuant attention/KV append
+  │    CPU q/k norm + RoPE
+  │    CPU TQ_KV_APPEND → cache-only TQ_DECODE_ATTENTION
+  │    application KV sequence commit
   │    HTP o projection
   │    CPU residual + RMSNorm
   │    HTP gate/up projection
@@ -44,6 +48,12 @@ CPU tensor와 28-layer mmap KV cache를 상주시킨 뒤 graph 실행을 시작�
 8개 context binary의 bytes는 실행이 끝날 때까지 S26 프로세스 메모리에 유지됩니다.
 각 QNN context는 persistent-binary config와 512 MiB memory-limit hint로 생성하며,
 HTP는 상주한 context에서 현재 필요한 graph로 lazy switching합니다.
+
+두 CPU operation은 향후 HTP kernel과 같은 공개 POD/function-pointer 계약을 사용합니다.
+K/V payload와 metadata는 하나의 application-owned allocation을 공유하고, CPU용과 HTP용
+cache를 따로 만들지 않습니다. 현재 token까지 먼저 pack한 뒤 attention이 같은 cache만
+읽는 `CURRENT_PACKED` 의미, commit 책임과 Phase 3/4 교체 방법은
+[Native custom-op 호환 API](phase2_custom_op_api.md)에 정의되어 있습니다.
 
 ## 사전 준비
 
@@ -70,8 +80,19 @@ calibration으로 재사용하지 않습니다. dataset 이름/config/revision/s
 SHA-256, 원문·token SHA-256과 source index가 manifest에 남고 calibration/evaluation
 교집합은 fail-closed입니다.
 
+calibration forward도 device runner와 같은 `CURRENT_PACKED` 순서를 사용합니다. 즉 각
+layer에서 현재 K/V를 TurboQuant cache에 먼저 append한 뒤, attention이 별도의 exact-current
+operand 없이 그 cache를 읽어 다음 linear의 activation을 만듭니다. 이 의미는 Phase 5
+manifest schema 2의 최상위와 calibration provenance 양쪽에
+`tq_custom_op_current_packed_v1`로 기록됩니다.
+
 기본 artifact 위치는 `.phase2_full_model/qwen3-1.7b`입니다. 기존 artifact를 다시
 만들 때만 `--force`를 사용합니다.
+
+> schema 1 artifact는 exact-current calibration으로 생성되었으므로 호환되지 않습니다.
+> 이번 계약 변경 뒤에는 `export --force`부터 다시 실행해야 합니다. DLC build receipt와
+> context receipt도 schema 2 및 같은 semantic ABI를 포함하므로 기존 DLC/context를
+> 재사용하지 않고 다시 생성합니다. 기존 stage 역시 새 manifest/plan hash 검증에 실패합니다.
 
 ## 2. W8A16 DLC 394개 빌드
 
@@ -82,8 +103,9 @@ python scripts/phase2_full_model.py build
 각 graph는 static weight의 output-row axis 0별 signed symmetric int8(offset 0)과
 native uFxp16 input/output을 가져야 합니다. DLC inspection이 dtype, shape, scale/offset,
 W8 axis와 scale 수를 확인합니다. build receipt에는 raw weight, calibration, builder,
-converter/quantizer SDK와 옵션 hash가 들어갑니다. raw weight나 calibration의 bytes/SHA가
-export manifest와 다르면 새 receipt로 승인하지 않고 빌드 전에 실패합니다.
+converter/quantizer SDK, 옵션 hash와 KV attention semantic ABI가 들어갑니다. raw weight나
+calibration의 bytes/SHA가 export manifest와 다르면 새 receipt로 승인하지 않고 빌드 전에
+실패합니다.
 
 394개 graph 빌드는 시간과 저장 공간을 많이 사용합니다. 각 성공 graph 뒤 manifest와
 receipt를 원자적으로 갱신하므로, 정상 receipt와 DLC hash가 남아 있으면 재실행 시
@@ -98,7 +120,7 @@ python scripts/phase2_full_model.py context
 `qnn-context-binary-generator`가 `--htp_socs sm8850`과 raw client-buffer I/O로
 7개 decoder shard와 1개 LM-head shard를 생성합니다. 이후 context utility inventory가
 각 shard의 정확한 graph 이름과 개수를 확인합니다. DLC, generator, backend 또는 옵션
-hash가 바뀌면 이전 context receipt를 재사용하지 않습니다.
+hash, KV attention semantic ABI가 바뀌면 이전 context receipt를 재사용하지 않습니다.
 
 ## 4. 최소 Android stage 생성
 
@@ -119,8 +141,11 @@ calibration, 평가 reference activation, raw linear weight, DLC, `qnn-net-run`,
 - 8개 offline context binary
 - `libQnnHtp.so`, V81 Stub/Skel, HTP Prepare와 QNN System runtime
 
-stage 전체 파일 hash, source manifest, C++ runner source와 plan hash는
+stage 전체 파일 hash, source manifest, C++ runner와 public custom-op header의 통합 source
+identity 및 plan hash는
 `stage_provenance.json`에 기록됩니다.
+`full_model.plan`도 `kv_attention.abi=tq_custom_op_current_packed_v1`을 포함하며,
+native runner가 이 값을 요구하므로 예전 plan을 새 binary와 수동 조합해 실행할 수 없습니다.
 
 ## 5. S26 배포·실행·pull 검증
 

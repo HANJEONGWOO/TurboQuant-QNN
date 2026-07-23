@@ -35,6 +35,7 @@ from turboquant_qnn.phase2.correctness import (
 )
 from turboquant_qnn.phase2.full_model import (
     canonical_json,
+    full_model_native_source_sha256,
     sha256_bytes,
     sha256_file,
     validate_full_model_manifest,
@@ -54,7 +55,6 @@ DEFAULT_PHASE6_ARTIFACT_DIR = ROOT / ".phase2_correctness" / "qwen3-1.7b"
 DEFAULT_STAGE_DIR = Path("/mnt/c/tq-full-model-stage")
 DEFAULT_ADB = Path("/mnt/c/adb/adb.exe")
 DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-full-model"
-RUNNER_SOURCE = ROOT / "device" / "phase2_full_model.cpp"
 PARSER_SOURCE = ROOT / "src" / "turboquant_qnn" / "phase2" / "performance.py"
 
 PHASE7_SCHEMA = 1
@@ -879,7 +879,7 @@ def _provenance(
         "phase5_manifest_canonical_sha256": sha256_bytes(canonical_json(manifest)),
         "stage_provenance_sha256": sha256_file(stage_dir / "stage_provenance.json"),
         "stage_files_sha256": sha256_bytes(canonical_json(stage["files"])),
-        "runner_source_sha256": sha256_file(RUNNER_SOURCE),
+        "runner_source_sha256": full_model_native_source_sha256(ROOT),
         "runner_binary_sha256": sha256_file(stage_dir / "phase2_full_model"),
         "device": dict(device),
         "cold_process_runs": True,

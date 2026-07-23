@@ -35,6 +35,12 @@ prefill은 16 token, decode는 1 token씩 두 번 실행합니다. prefill atten
 K/V를 exact하게 사용하면서 packed cache에 저장합니다. 첫 decode는 압축된 16개
 과거 token을, 두 번째 decode는 압축된 17개 과거 token을 실제로 읽습니다.
 
+이 파일의 단일-layer runner는 기존 exact-current 수치 비교를 보존하는 legacy
+하네스입니다. 전체 28-layer persistent runtime은 최종 HTP signature에 맞춘
+`TQ_KV_APPEND → cache-only TQ_DECODE_ATTENTION`의 `CURRENT_PACKED` 계약을 사용합니다.
+두 경로의 차이와 Phase 3/4 교체 계약은
+[Native custom-op 호환 API](phase2_custom_op_api.md)를 참고하세요.
+
 ## 정확히 무엇을 증명하는가
 
 - 실제 Qwen3 layer 가중치의 7개 linear가 S26 HTP에서 실행됨

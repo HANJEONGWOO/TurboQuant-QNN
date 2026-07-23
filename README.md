@@ -956,6 +956,9 @@ export → 14개 DLC 빌드 → x86 ABI 사전검증 → Android stage → S26 �
 이 경로는 모든 수치 계산이 S26에서 일어나는 correctness harness입니다. CPU-owned
 device KV ABI는 구현됐지만, 아직 전체 28개 layer/LM head 생성이나 QNN에 등록된
 상주형 rpcmem/DMA-BUF zero-copy runtime 완료를 의미하지 않습니다.
+또한 이 단일-layer runner는 `packed past + exact current` 비교를 보존하는 legacy
+경로입니다. 최종 HTP interface를 흉내 낸 교체 가능한 Native API는 아래 Phase 5
+persistent runtime에 적용됩니다.
 
 ### Phase 5 — Qwen3-1.7B 전체 28-layer persistent runtime
 
@@ -964,6 +967,14 @@ decoder layer의 `q/k/v/o/gate/up/down`과 LM head를 prefill/decode shape별 W8
 변환하여 총 394개 graph를 만들고, decoder 4개 layer씩 7개 context와 LM-head context
 하나로 구성합니다. embedding, norm, RoPE, TurboQuant attention/KV와 elementwise 연산은
 S26 CPU, linear graph는 S26 HTP에서 실행됩니다.
+
+KV 경로는 공개 C-compatible API로 분리되어 현재
+`tq_kv_append_cpu → tq_decode_attention_cpu`를 호출합니다. `packed_K`, `packed_V`,
+K/V metadata와 sequence metadata는 하나의 application-owned allocation을 공유하며,
+두 kernel 성공 뒤 application이 commit합니다. 현재 K/V도 먼저 pack한 뒤 attention이
+같은 cache만 읽는 `CURRENT_PACKED` 계약입니다. Phase 3에서는 append dispatch만 HTP로,
+Phase 4에서는 attention dispatch까지 HTP로 교체할 수 있습니다. 상세 계약은
+[Phase 2 Native custom-op 호환 API](docs/phase2_custom_op_api.md)에 있습니다.
 
 ```bash
 source venv/bin/activate
@@ -988,6 +999,10 @@ native runner 한 PID가 8개 persistent context binary의 모든 bytes와 CPU s
 정확히 591개 HTP 호출, 84개 KV commit과 CPU/HTP event interleaving을 확인합니다.
 calibration은 pinned WikiText `train`, 평가는 `test`로 분리되고 raw weight/calibration,
 context, stage와 push된 기기 파일까지 SHA-256으로 fail-closed 검증합니다.
+Phase 5 calibration forward 자체도 native runner와 같은 `CURRENT_PACKED`
+(`tq_custom_op_current_packed_v1`) 계약을 사용합니다. 이 계약을 포함하지 않는 기존
+schema 1 export/DLC/context/stage는 재사용할 수 없으므로 `export --force`부터 다시
+생성해야 합니다.
 
 자세한 준비 조건, artifact 구성과 성공 조건은
 [Phase 5 전체 모델 배포 런북](docs/phase2_full_model.md)을 참고하세요. 이 구현의 존재는
@@ -1013,11 +1028,13 @@ python scripts/phase2_correctness.py verify
 각 decoder layer와 logits의 row별 cosine 0.99 이상, relative RMS 0.15 이하,
 teacher argmax 95% 이상, greedy token 90% 이상이 고정 gate입니다. 모든 decode/layer의
 실제 prior-KV read, greedy prediction→feedback recurrence, 서로 다른 FP16/TurboQuant cache와
-prefill 동일성·decode policy 효과, 네 policy/mode case가 모두 확인되어야 최종
+decode policy 효과, 네 policy/mode case가 모두 확인되어야 최종
 `passed=true`가 됩니다. 어느 하나라도 실패하면
 실행 자체가 완료됐더라도 Phase 6는 미완료입니다.
 고정 수치 gate는 각 device case를 동일 KV policy의 host reference와 비교하며,
 FP16↔TurboQuant 상호 수치는 압축 영향 진단으로 별도 기록합니다.
+`CURRENT_PACKED`에서는 prefill의 현재 K/V도 policy별 cache encoding을 거치므로
+FP16/TurboQuant prefill의 byte-identical 결과를 요구하지 않습니다.
 
 자세한 명령, artifact 계약과 실패 해석은
 [Phase 6 S26 end-to-end correctness 런북](docs/phase2_correctness.md)을 참고하세요.
@@ -1025,7 +1042,7 @@ FP16↔TurboQuant 상호 수치는 압축 영향 진단으로 별도 기록합�
 ### Phase 7 — S26 실기기 성능 기준선
 
 Phase 5의 동일한 전체 모델 runtime을 S26에서 직접 반복 실행하여 model loading, TTFT,
-decode TPOT/token/s, CPU TurboQuant attention, HTP projection/MLP, 명시적인 QNN client-buffer
+decode TPOT/token/s, CPU TurboQuant cache-only attention, HTP projection/MLP, 명시적인 QNN client-buffer
 준비·복원, KV reserved/active byte와 process peak RAM을 측정합니다. thermal telemetry도
 수집하지만 USB adb 연결 중 battery current는 전체 기기 전력이 아니므로 전력 수치로
 승인하지 않습니다.

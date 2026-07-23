@@ -29,7 +29,7 @@ import numpy as np
 import torch
 
 from turboquant_qnn.hf_cache import TurboQuantCache, cache_policy
-from turboquant_qnn.phase2.attention import CustomAttentionRouter
+from turboquant_qnn.phase2.attention import CURRENT_PACKED, CustomAttentionRouter
 from turboquant_qnn.phase2.full_model import (
     BUILD_RECEIPT_SCHEMA,
     CONTEXT_RECEIPT_SCHEMA,
@@ -42,6 +42,8 @@ from turboquant_qnn.phase2.full_model import (
     DEFAULT_MODEL_REVISION,
     DEFAULT_PREFILL_TOKENS,
     EXPECTED_NUM_LAYERS,
+    FULL_MODEL_SCHEMA,
+    FULL_MODEL_KV_READ_CONTRACT,
     GRAPH_SHAPES,
     LINEAR_NAMES,
     STAGE_PROVENANCE_SCHEMA,
@@ -53,6 +55,8 @@ from turboquant_qnn.phase2.full_model import (
     context_shards,
     decoder_graph_key,
     expected_graphs,
+    full_model_native_source_sha256,
+    full_model_kv_attention_contract,
     geometry_kv_interface,
     lm_head_graph_key,
     make_build_receipt_inputs,
@@ -230,6 +234,8 @@ def _decoder_linears(layer) -> dict[str, torch.nn.Linear]:
 def _capture_full_model_activations(
     model, sequences: Iterable[torch.Tensor], *, prefill_tokens: int, decode_steps: int, policy: str
 ):
+    if FULL_MODEL_KV_READ_CONTRACT != CURRENT_PACKED:
+        raise RuntimeError("Phase-5 calibration is not bound to CURRENT_PACKED")
     captures = defaultdict(list)
     handles = []
     for layer_index, layer in enumerate(model.model.layers):
@@ -257,7 +263,9 @@ def _capture_full_model_activations(
 
     handles.append(model.lm_head.register_forward_pre_hook(lm_hook))
     try:
-        with torch.inference_mode(), CustomAttentionRouter(model):
+        with torch.inference_mode(), CustomAttentionRouter(
+            model, kv_read_contract=FULL_MODEL_KV_READ_CONTRACT
+        ):
             for sequence in sequences:
                 cache = TurboQuantCache(model.config, cache_policy(policy))
                 model(
@@ -471,10 +479,11 @@ def export_artifacts(args: argparse.Namespace) -> None:
         graph["build_receipt"] = f"receipts/build/{key.replace('/', '__')}.json"
 
     manifest: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": FULL_MODEL_SCHEMA,
         "scope": "qwen3_1_7b_full_model_s26_phase5",
         "model": model_contract,
         "policy": args.policy,
+        "kv_attention_contract": full_model_kv_attention_contract(),
         "schedule": {
             "batch_size": 1,
             "prefill_tokens": args.prefill_tokens,
@@ -487,6 +496,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
             "split": "train",
             "arrow_files": _arrow_provenance(calibration_dataset),
             "samples": calibration_samples,
+            "kv_attention_contract": full_model_kv_attention_contract(),
         },
         "evaluation": {
             "dataset": DEFAULT_DATASET,
@@ -665,6 +675,7 @@ def _context_receipt_inputs(
 ) -> dict[str, object]:
     return {
         "schema_version": CONTEXT_RECEIPT_SCHEMA,
+        "kv_attention_contract": full_model_kv_attention_contract(),
         "shard_index": shard["index"],
         "graph_names": [graphs[key]["context_graph_name"] for key in shard["graph_keys"]],
         "dlc_sha256": [graphs[key]["dlc_sha256"] for key in shard["graph_keys"]],
@@ -867,6 +878,7 @@ def stage_artifacts(args: argparse.Namespace) -> None:
         "source_manifest_sha256": sha256_file(artifact_dir / "manifest.json"),
         "model": manifest["model"],
         "schedule": manifest["schedule"],
+        "kv_attention_contract": manifest["kv_attention_contract"],
         "device_kv_interface": manifest["device_kv_interface"],
         "context_shards": [
             {
@@ -883,7 +895,7 @@ def stage_artifacts(args: argparse.Namespace) -> None:
     assert_minimal_stage(files, require_complete=True)
     provenance = StageProvenance(
         source_manifest_sha256=sha256_file(artifact_dir / "manifest.json"),
-        runner_source_sha256=sha256_file(RUNNER_SOURCE),
+        runner_source_sha256=full_model_native_source_sha256(ROOT),
         plan_sha256=sha256_bytes(plan.encode()),
         remote_dir=remote_dir,
         files=files,
@@ -900,7 +912,7 @@ def _verify_stage(stage_dir: Path, artifact_dir: Path, remote_dir: str) -> dict[
     expected = {
         "schema_version": STAGE_PROVENANCE_SCHEMA,
         "source_manifest_sha256": sha256_file(artifact_dir / "manifest.json"),
-        "runner_source_sha256": sha256_file(RUNNER_SOURCE),
+        "runner_source_sha256": full_model_native_source_sha256(ROOT),
         "plan_sha256": sha256_file(stage_dir / "full_model.plan"),
         "remote_dir": remote_dir,
         "files": stage_file_hashes(stage_dir),
