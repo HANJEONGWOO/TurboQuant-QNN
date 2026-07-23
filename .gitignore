@@ -11,3 +11,4 @@ results/
 .qnn_cache/
 .phase2_device_layer/
 .phase2_full_model/
+.phase2_correctness/

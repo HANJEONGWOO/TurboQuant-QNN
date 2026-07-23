@@ -45,7 +45,9 @@
 namespace {
 
 constexpr std::array<char, 8> kCacheMagic = {'T', 'Q', 'K', 'V', 'D', 'V', '2', '\0'};
+constexpr std::array<char, 8> kFp16CacheMagic = {'F', '1', '6', 'K', 'V', 'D', '1', '\0'};
 constexpr uint32_t kCacheVersion = 2;
+constexpr uint32_t kFp16CacheVersion = 1;
 constexpr uint32_t kCacheHeaderBytes = 256;
 constexpr uint32_t kLayerStateBytes = 64;
 constexpr uint32_t kCacheAlignment = 64;
@@ -54,6 +56,7 @@ constexpr uint32_t kQnnUfixedPoint16 = 0x0416;
 constexpr uint32_t kQnnFloat16 = 0x0216;
 constexpr uint32_t kProjectionLayoutBshd = 1;
 constexpr uint32_t kCacheLayoutLhtc = 2;
+constexpr uint32_t kCacheLayoutLhtd = 3;
 constexpr size_t kExpectedLayers = 28;
 constexpr size_t kExpectedHiddenSize = 2048;
 constexpr size_t kExpectedIntermediateSize = 6144;
@@ -125,6 +128,13 @@ std::string relative_path(const std::string& root, const std::string& value,
   if (value.empty() || value.front() == '/') {
     fail(key + " must be a non-empty stage-root-relative path");
   }
+  for (const char character : value) {
+    const bool safe = (character >= 'a' && character <= 'z') ||
+                      (character >= 'A' && character <= 'Z') ||
+                      (character >= '0' && character <= '9') || character == '.' ||
+                      character == '_' || character == '-' || character == '/';
+    if (!safe) fail(key + " contains a character outside the safe path alphabet");
+  }
   std::istringstream components(value);
   std::string component;
   while (std::getline(components, component, '/')) {
@@ -133,6 +143,72 @@ std::string relative_path(const std::string& root, const std::string& value,
     }
   }
   return root == "/" ? root + value : root + "/" + value;
+}
+
+std::string safe_input_path(const std::string& root, const std::string& value,
+                            const std::string& key) {
+  if (value.empty()) fail(key + " must not be empty");
+  const std::string candidate = value.front() == '/' ? value
+                                                      : relative_path(root, value, key);
+  char* const resolved_root_raw = realpath(root.c_str(), nullptr);
+  if (resolved_root_raw == nullptr) {
+    fail("cannot resolve stage root for " + key + ": " + std::strerror(errno));
+  }
+  const std::string resolved_root(resolved_root_raw);
+  std::free(resolved_root_raw);
+  char* const resolved_value_raw = realpath(candidate.c_str(), nullptr);
+  if (resolved_value_raw == nullptr) {
+    fail("cannot resolve " + key + ": " + std::strerror(errno));
+  }
+  const std::string resolved_value(resolved_value_raw);
+  std::free(resolved_value_raw);
+  const std::string prefix = resolved_root == "/" ? resolved_root : resolved_root + "/";
+  if (resolved_value.rfind(prefix, 0) != 0 || resolved_value.size() == prefix.size()) {
+    fail(key + " absolute path must remain under the stage root");
+  }
+  const std::string relative = resolved_value.substr(prefix.size());
+  (void)relative_path(resolved_root, relative, key);
+  struct stat status {};
+  if (lstat(candidate.c_str(), &status) != 0 || !S_ISREG(status.st_mode) ||
+      S_ISLNK(status.st_mode)) {
+    fail(key + " absolute path must name a regular, non-symlink file");
+  }
+  return resolved_value;
+}
+
+std::string stage_relative_input(const std::string& root, const std::string& value,
+                                 const std::string& key) {
+  if (value.empty() || value.front() != '/') return value;
+  char* const resolved_root_raw = realpath(root.c_str(), nullptr);
+  if (resolved_root_raw == nullptr) {
+    fail("cannot resolve stage root for " + key + ": " + std::strerror(errno));
+  }
+  const std::string resolved_root(resolved_root_raw);
+  std::free(resolved_root_raw);
+  const std::string prefix = resolved_root == "/" ? resolved_root : resolved_root + "/";
+  if (value.rfind(prefix, 0) != 0 || value.size() == prefix.size()) {
+    fail(key + " resolved path is not under the stage root");
+  }
+  return value.substr(prefix.size());
+}
+
+void ensure_directory_tree(const std::string& root, const std::string& relative,
+                           const std::string& key) {
+  (void)relative_path(root, relative, key);
+  std::istringstream components(relative);
+  std::string component;
+  std::string current = root;
+  while (std::getline(components, component, '/')) {
+    current = current == "/" ? current + component : current + "/" + component;
+    if (mkdir(current.c_str(), 0700) != 0 && errno != EEXIST) {
+      fail("cannot create directory " + current + ": " + std::strerror(errno));
+    }
+    struct stat status {};
+    if (lstat(current.c_str(), &status) != 0 || !S_ISDIR(status.st_mode) ||
+        S_ISLNK(status.st_mode)) {
+      fail(key + " contains a non-directory or symlink component");
+    }
+  }
 }
 
 CliArgs parse_cli(int argc, char** argv) {
@@ -268,6 +344,43 @@ void write_f32(const std::string& path, const std::vector<float>& values) {
   stream.write(reinterpret_cast<const char*>(values.data()),
                static_cast<std::streamsize>(bytes));
   if (!stream) fail("failed writing " + path);
+}
+
+void write_i32(const std::string& path, const std::vector<int32_t>& values) {
+  const size_t bytes = checked_mul(values.size(), sizeof(int32_t), path + " bytes");
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  if (!stream) fail("cannot create " + path + ": " + std::strerror(errno));
+  stream.write(reinterpret_cast<const char*>(values.data()),
+               static_cast<std::streamsize>(bytes));
+  if (!stream) fail("failed writing " + path);
+}
+
+std::vector<int32_t> read_i32_file(const std::string& path) {
+  const std::vector<uint8_t> bytes = read_all_bytes(path);
+  if (bytes.size() % sizeof(int32_t) != 0) {
+    fail(path + " byte size is not divisible by four");
+  }
+  std::vector<int32_t> result(bytes.size() / sizeof(int32_t));
+  std::memcpy(result.data(), bytes.data(), bytes.size());
+  return result;
+}
+
+bool all_finite(const std::vector<float>& values) {
+  return std::all_of(values.begin(), values.end(),
+                     [](float value) { return std::isfinite(value); });
+}
+
+uint64_t checksum_floats(const std::vector<float>& values) {
+  uint64_t checksum = UINT64_C(1469598103934665603);
+  for (const float value : values) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    for (size_t byte = 0; byte < sizeof(bits); ++byte) {
+      checksum ^= static_cast<uint8_t>(bits >> (byte * 8));
+      checksum *= UINT64_C(1099511628211);
+    }
+  }
+  return checksum;
 }
 
 uint64_t touch_bytes(const uint8_t* data, size_t bytes) {
@@ -494,6 +607,37 @@ CacheGeometry cache_geometry(uint32_t layers, uint32_t heads, uint32_t head_dim,
   return result;
 }
 
+CacheGeometry fp16_cache_geometry(uint32_t layers, uint32_t heads, uint32_t head_dim,
+                                  uint32_t max_tokens) {
+  CacheGeometry result;
+  result.layer_state_offset = kCacheHeaderBytes;
+  const uint64_t vector_bytes = checked_mul_u64(head_dim, sizeof(uint16_t),
+                                                 "FP16 cache vector bytes");
+  result.index_head_stride = align_up_u64(
+      checked_mul_u64(max_tokens, vector_bytes, "FP16 cache head stride"),
+      kCacheAlignment, "FP16 cache head stride");
+  result.index_layer_stride = checked_mul_u64(
+      heads, result.index_head_stride, "FP16 cache layer stride");
+  result.key_indices_offset = align_up_u64(
+      checked_add_u64(result.layer_state_offset,
+                      checked_mul_u64(layers, kLayerStateBytes, "FP16 layer states"),
+                      "FP16 key offset"),
+      kCacheAlignment, "FP16 key offset");
+  result.value_indices_offset = align_up_u64(
+      checked_add_u64(result.key_indices_offset,
+                      checked_mul_u64(layers, result.index_layer_stride,
+                                      "FP16 key plane"),
+                      "FP16 value offset"),
+      kCacheAlignment, "FP16 value offset");
+  result.total_bytes = align_up_u64(
+      checked_add_u64(result.value_indices_offset,
+                      checked_mul_u64(layers, result.index_layer_stride,
+                                      "FP16 value plane"),
+                      "FP16 cache size"),
+      kCacheAlignment, "FP16 cache size");
+  return result;
+}
+
 uint8_t hex_nibble(char value) {
   if (value >= '0' && value <= '9') return static_cast<uint8_t>(value - '0');
   if (value >= 'a' && value <= 'f') return static_cast<uint8_t>(value - 'a' + 10);
@@ -528,13 +672,14 @@ class MappedKvCache {
     if (*reinterpret_cast<const uint8_t*>(&endian_probe) != 1) {
       fail("device KV ABI requires a little-endian CPU");
     }
-    fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd_ < 0) fail("cannot open cache " + path + ": " + std::strerror(errno));
     try {
       if (flock(fd_, LOCK_EX) != 0) fail("cannot lock cache " + path + ": " + std::strerror(errno));
       locked_ = true;
       struct stat status {};
       if (fstat(fd_, &status) != 0) fail("cannot stat cache " + path + ": " + std::strerror(errno));
+      if (!S_ISREG(status.st_mode)) fail("device KV cache path is not a regular file");
       const bool created = status.st_size == 0;
       if (created) {
         if (geometry_.total_bytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
@@ -575,6 +720,7 @@ class MappedKvCache {
   uint64_t generation(size_t layer) const { return state(layer)->generation; }
   size_t packed_width() const { return header()->packed_width; }
   size_t head_dim() const { return header()->head_dim; }
+  size_t capacity() const { return header()->max_tokens; }
   size_t bytes() const { return bytes_; }
   uint64_t inode() const { return inode_; }
 
@@ -762,6 +908,241 @@ class MappedKvCache {
   bool locked_ = false;
 };
 
+class MappedFp16KvCache {
+ public:
+  MappedFp16KvCache(const std::string& path, uint32_t layers, uint32_t heads,
+                    uint32_t head_dim, uint32_t max_tokens,
+                    const std::array<uint8_t, 32>& abi_id)
+      : path_(path),
+        geometry_(fp16_cache_geometry(layers, heads, head_dim, max_tokens)) {
+    const uint16_t endian_probe = 1;
+    if (*reinterpret_cast<const uint8_t*>(&endian_probe) != 1) {
+      fail("FP16 device KV ABI requires a little-endian CPU");
+    }
+    fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd_ < 0) fail("cannot open FP16 cache " + path + ": " + std::strerror(errno));
+    try {
+      if (flock(fd_, LOCK_EX) != 0) {
+        fail("cannot lock FP16 cache " + path + ": " + std::strerror(errno));
+      }
+      locked_ = true;
+      struct stat status {};
+      if (fstat(fd_, &status) != 0) {
+        fail("cannot stat FP16 cache " + path + ": " + std::strerror(errno));
+      }
+      if (!S_ISREG(status.st_mode)) fail("FP16 KV cache path is not a regular file");
+      const bool created = status.st_size == 0;
+      if (created) {
+        if (geometry_.total_bytes >
+            static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+          fail("FP16 cache is too large for off_t");
+        }
+        if (ftruncate(fd_, static_cast<off_t>(geometry_.total_bytes)) != 0) {
+          fail("cannot allocate FP16 cache " + path + ": " + std::strerror(errno));
+        }
+        status.st_size = static_cast<off_t>(geometry_.total_bytes);
+      }
+      if (status.st_size < 0 ||
+          static_cast<uint64_t>(status.st_size) != geometry_.total_bytes) {
+        fail("FP16 cache file size does not match the runtime schedule");
+      }
+      bytes_ = static_cast<size_t>(geometry_.total_bytes);
+      mapping_ = static_cast<uint8_t*>(
+          mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0));
+      if (mapping_ == MAP_FAILED) {
+        mapping_ = nullptr;
+        fail("cannot mmap FP16 cache " + path + ": " + std::strerror(errno));
+      }
+      inode_ = static_cast<uint64_t>(status.st_ino);
+      if (reinterpret_cast<uintptr_t>(mapping_) % kCacheAlignment != 0) {
+        fail("FP16 cache mmap base is not 64-byte aligned");
+      }
+      if (created) initialize(layers, heads, head_dim, max_tokens, abi_id);
+      validate(layers, heads, head_dim, max_tokens, abi_id);
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+
+  MappedFp16KvCache(const MappedFp16KvCache&) = delete;
+  MappedFp16KvCache& operator=(const MappedFp16KvCache&) = delete;
+  ~MappedFp16KvCache() { release(); }
+
+  uint32_t sequence(size_t layer) const { return state(layer)->committed_tokens; }
+  size_t head_dim() const { return header()->head_dim; }
+  size_t capacity() const { return header()->max_tokens; }
+  size_t bytes() const { return bytes_; }
+  uint64_t inode() const { return inode_; }
+
+  void append(bool key, size_t layer, size_t head, size_t token,
+              const float* values, size_t dimension) {
+    if (dimension != head_dim()) fail("FP16 KV append dimension mismatch");
+    uint16_t* const destination = mutable_vector(key, layer, head, token);
+    for (size_t channel = 0; channel < dimension; ++channel) {
+      if (!std::isfinite(values[channel])) fail("FP16 KV append received a non-finite value");
+      const float bounded = std::max(-65504.0f, std::min(65504.0f, values[channel]));
+      destination[channel] = float_to_half(bounded);
+    }
+  }
+
+  std::vector<float> read(bool key, size_t layer, size_t head, size_t token) const {
+    if (token >= sequence(layer)) fail("FP16 KV read exceeds committed sequence length");
+    const uint16_t* const source = vector(key, layer, head, token);
+    std::vector<float> result(head_dim());
+    for (size_t channel = 0; channel < result.size(); ++channel) {
+      result[channel] = half_to_float(source[channel]);
+      if (!std::isfinite(result[channel])) fail("FP16 KV cache contains a non-finite value");
+    }
+    return result;
+  }
+
+  void commit(size_t layer, uint32_t committed_tokens) {
+    if (committed_tokens > header()->max_tokens) fail("FP16 KV commit exceeds capacity");
+    LayerState* const layer_state = state(layer);
+    if (committed_tokens < layer_state->committed_tokens) {
+      fail("FP16 KV commit cannot move backwards");
+    }
+    const uint64_t next = checked_add_u64(header()->generation, 1, "FP16 KV generation");
+    header()->generation = next;
+    layer_state->generation = next;
+    layer_state->committed_tokens = committed_tokens;
+  }
+
+  void flush() {
+    if (sync_mapping(mapping_, bytes_, MS_SYNC) != 0) {
+      fail("failed flushing FP16 KV cache: " + std::string(std::strerror(errno)));
+    }
+  }
+
+ private:
+  CacheHeader* header() { return reinterpret_cast<CacheHeader*>(mapping_); }
+  const CacheHeader* header() const {
+    return reinterpret_cast<const CacheHeader*>(mapping_);
+  }
+
+  LayerState* state(size_t layer) {
+    if (layer >= header()->num_layers) fail("FP16 KV layer is out of range");
+    return reinterpret_cast<LayerState*>(mapping_ + header()->layer_state_offset) + layer;
+  }
+  const LayerState* state(size_t layer) const {
+    return const_cast<MappedFp16KvCache*>(this)->state(layer);
+  }
+
+  const uint16_t* vector(bool key, size_t layer, size_t head, size_t token) const {
+    if (layer >= header()->num_layers || head >= header()->num_kv_heads ||
+        token >= header()->max_tokens) {
+      fail("FP16 KV vector address is out of range");
+    }
+    const uint64_t plane = key ? header()->key_indices_offset
+                               : header()->value_indices_offset;
+    const uint64_t token_stride = checked_mul_u64(
+        header()->head_dim, sizeof(uint16_t), "FP16 KV token stride");
+    const uint64_t offset =
+        plane + layer * header()->index_layer_stride +
+        head * header()->index_head_stride + token * token_stride;
+    return reinterpret_cast<const uint16_t*>(mapping_ + offset);
+  }
+
+  uint16_t* mutable_vector(bool key, size_t layer, size_t head, size_t token) {
+    return const_cast<uint16_t*>(
+        static_cast<const MappedFp16KvCache*>(this)->vector(key, layer, head, token));
+  }
+
+  void initialize(uint32_t layers, uint32_t heads, uint32_t head_dim,
+                  uint32_t max_tokens, const std::array<uint8_t, 32>& abi_id) {
+    std::memset(mapping_, 0, bytes_);
+    CacheHeader value{};
+    std::memcpy(value.magic, kFp16CacheMagic.data(), kFp16CacheMagic.size());
+    value.version = kFp16CacheVersion;
+    value.header_bytes = kCacheHeaderBytes;
+    value.alignment = kCacheAlignment;
+    value.flags = kCacheFlags;
+    value.batch_size = 1;
+    value.num_layers = layers;
+    value.num_kv_heads = heads;
+    value.head_dim = head_dim;
+    value.max_tokens = max_tokens;
+    value.packed_width = head_dim * sizeof(uint16_t);
+    value.projection_dtype = kQnnFloat16;
+    value.norm_dtype = kQnnFloat16;
+    value.index_bits = 16;
+    value.projection_layout = kProjectionLayoutBshd;
+    value.cache_layout = kCacheLayoutLhtd;
+    value.layer_state_offset = geometry_.layer_state_offset;
+    value.key_indices_offset = geometry_.key_indices_offset;
+    value.value_indices_offset = geometry_.value_indices_offset;
+    value.index_head_stride = geometry_.index_head_stride;
+    value.index_layer_stride = geometry_.index_layer_stride;
+    value.total_bytes = geometry_.total_bytes;
+    std::memcpy(value.abi_id, abi_id.data(), abi_id.size());
+    std::memcpy(mapping_, &value, sizeof(value));
+    const size_t metadata_bytes = static_cast<size_t>(geometry_.key_indices_offset);
+    if (sync_mapping(mapping_, metadata_bytes, MS_SYNC) != 0) {
+      fail("failed initializing FP16 KV metadata: " +
+           std::string(std::strerror(errno)));
+    }
+  }
+
+  void validate(uint32_t layers, uint32_t heads, uint32_t head_dim,
+                uint32_t max_tokens, const std::array<uint8_t, 32>& abi_id) const {
+    const CacheHeader& value = *header();
+    if (!std::equal(kFp16CacheMagic.begin(), kFp16CacheMagic.end(), value.magic) ||
+        value.version != kFp16CacheVersion || value.header_bytes != kCacheHeaderBytes ||
+        value.alignment != kCacheAlignment || value.flags != kCacheFlags ||
+        value.batch_size != 1 || value.num_layers != layers ||
+        value.num_kv_heads != heads || value.head_dim != head_dim ||
+        value.max_tokens != max_tokens ||
+        value.packed_width != head_dim * sizeof(uint16_t) ||
+        value.projection_dtype != kQnnFloat16 || value.norm_dtype != kQnnFloat16 ||
+        value.index_bits != 16 || value.projection_layout != kProjectionLayoutBshd ||
+        value.cache_layout != kCacheLayoutLhtd || value.reserved0 != 0 ||
+        value.layer_state_offset != geometry_.layer_state_offset ||
+        value.key_indices_offset != geometry_.key_indices_offset ||
+        value.key_norms_offset != 0 ||
+        value.value_indices_offset != geometry_.value_indices_offset ||
+        value.value_norms_offset != 0 ||
+        value.index_head_stride != geometry_.index_head_stride ||
+        value.index_layer_stride != geometry_.index_layer_stride ||
+        value.norm_head_stride != 0 || value.norm_layer_stride != 0 ||
+        value.total_bytes != geometry_.total_bytes || value.total_bytes != bytes_ ||
+        std::memcmp(value.abi_id, abi_id.data(), abi_id.size()) != 0 ||
+        std::any_of(std::begin(value.reserved), std::end(value.reserved),
+                    [](uint8_t byte) { return byte != 0; })) {
+      fail("FP16 KV cache metadata does not match the runtime schedule");
+    }
+    for (size_t layer = 0; layer < layers; ++layer) {
+      const LayerState& layer_state = *state(layer);
+      if (layer_state.committed_tokens > max_tokens ||
+          layer_state.generation > value.generation || layer_state.reserved0 != 0 ||
+          std::any_of(std::begin(layer_state.reserved), std::end(layer_state.reserved),
+                      [](uint8_t byte) { return byte != 0; })) {
+        fail("FP16 KV cache layer state is corrupt");
+      }
+    }
+  }
+
+  void release() noexcept {
+    if (mapping_ != nullptr) {
+      munmap(mapping_, bytes_);
+      mapping_ = nullptr;
+    }
+    if (fd_ >= 0) {
+      if (locked_) flock(fd_, LOCK_UN);
+      close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  std::string path_;
+  CacheGeometry geometry_;
+  int fd_ = -1;
+  uint8_t* mapping_ = nullptr;
+  size_t bytes_ = 0;
+  uint64_t inode_ = 0;
+  bool locked_ = false;
+};
+
 std::vector<float> rotate_forward(const float* values, size_t dimension,
                                   const Rotation& rotation, float* norm_out) {
   float norm_squared = 0.0f;
@@ -824,6 +1205,98 @@ std::vector<float> decode_cache_vector(const MappedKvCache& cache, bool key, siz
   return result;
 }
 
+class KvCacheStore {
+ public:
+  virtual ~KvCacheStore() = default;
+  virtual const char* mode() const = 0;
+  virtual uint32_t sequence(size_t layer) const = 0;
+  virtual size_t capacity() const = 0;
+  virtual size_t bytes() const = 0;
+  virtual uint64_t inode() const = 0;
+  virtual size_t logical_vector_bytes() const = 0;
+  virtual void append(bool key, size_t layer, size_t head, size_t token,
+                      const float* values, size_t dimension, const Rotation& rotation,
+                      const std::vector<float>& codebook) = 0;
+  virtual std::vector<float> read(bool key, size_t layer, size_t token, size_t head,
+                                  const Rotation& rotation,
+                                  const std::vector<float>& codebook) const = 0;
+  virtual void commit(size_t layer, uint32_t committed_tokens) = 0;
+  virtual void flush() = 0;
+};
+
+class TurboQuantKvStore final : public KvCacheStore {
+ public:
+  TurboQuantKvStore(const std::string& path, uint32_t layers, uint32_t heads,
+                    uint32_t head_dim, uint32_t max_tokens,
+                    const std::array<uint8_t, 32>& abi_id)
+      : cache_(path, layers, heads, head_dim, max_tokens, abi_id) {}
+
+  const char* mode() const override { return "tq4-lm-wht"; }
+  uint32_t sequence(size_t layer) const override { return cache_.sequence(layer); }
+  size_t capacity() const override { return cache_.capacity(); }
+  size_t bytes() const override { return cache_.bytes(); }
+  uint64_t inode() const override { return cache_.inode(); }
+  size_t logical_vector_bytes() const override {
+    return cache_.packed_width() + sizeof(uint16_t);
+  }
+  void append(bool key, size_t layer, size_t head, size_t token,
+              const float* values, size_t dimension, const Rotation& rotation,
+              const std::vector<float>& codebook) override {
+    append_cache_vector(values, dimension, rotation, codebook, &cache_, key, layer,
+                        head, token);
+  }
+  std::vector<float> read(bool key, size_t layer, size_t token, size_t head,
+                          const Rotation& rotation,
+                          const std::vector<float>& codebook) const override {
+    return decode_cache_vector(cache_, key, layer, token, head, rotation, codebook);
+  }
+  void commit(size_t layer, uint32_t committed_tokens) override {
+    cache_.commit(layer, committed_tokens);
+  }
+  void flush() override { cache_.flush(); }
+
+ private:
+  MappedKvCache cache_;
+};
+
+class Fp16KvStore final : public KvCacheStore {
+ public:
+  Fp16KvStore(const std::string& path, uint32_t layers, uint32_t heads,
+              uint32_t head_dim, uint32_t max_tokens,
+              const std::array<uint8_t, 32>& abi_id)
+      : cache_(path, layers, heads, head_dim, max_tokens, abi_id) {}
+
+  const char* mode() const override { return "fp16"; }
+  uint32_t sequence(size_t layer) const override { return cache_.sequence(layer); }
+  size_t capacity() const override { return cache_.capacity(); }
+  size_t bytes() const override { return cache_.bytes(); }
+  uint64_t inode() const override { return cache_.inode(); }
+  size_t logical_vector_bytes() const override {
+    return checked_mul(cache_.head_dim(), sizeof(uint16_t), "FP16 logical vector bytes");
+  }
+  void append(bool key, size_t layer, size_t head, size_t token,
+              const float* values, size_t dimension, const Rotation& rotation,
+              const std::vector<float>& codebook) override {
+    (void)rotation;
+    (void)codebook;
+    cache_.append(key, layer, head, token, values, dimension);
+  }
+  std::vector<float> read(bool key, size_t layer, size_t token, size_t head,
+                          const Rotation& rotation,
+                          const std::vector<float>& codebook) const override {
+    (void)rotation;
+    (void)codebook;
+    return cache_.read(key, layer, head, token);
+  }
+  void commit(size_t layer, uint32_t committed_tokens) override {
+    cache_.commit(layer, committed_tokens);
+  }
+  void flush() override { cache_.flush(); }
+
+ private:
+  MappedFp16KvCache cache_;
+};
+
 void head_norm_rope(std::vector<float>* states, size_t rows, size_t heads,
                     size_t head_dim, const std::vector<float>& norm_weight,
                     size_t position_start, float epsilon, float theta) {
@@ -875,9 +1348,22 @@ struct LayerConstants {
   std::vector<float> codebook;
 };
 
+struct CacheReadTotals {
+  uint64_t key_vectors = 0;
+  uint64_t value_vectors = 0;
+  uint64_t key_bytes = 0;
+  uint64_t value_bytes = 0;
+};
+
+void fold_checksum(uint64_t* aggregate, uint64_t value) {
+  *aggregate ^= value + UINT64_C(0x9e3779b97f4a7c15) + (*aggregate << 6) +
+                (*aggregate >> 2);
+}
+
 std::vector<float> turboquant_attention(
     std::vector<float> query, std::vector<float> key, const std::vector<float>& value,
-    const LayerConstants& constants, MappedKvCache* cache, const std::string& step,
+    const LayerConstants& constants, KvCacheStore* cache, const std::string& step,
+    const std::string& token_mode, CacheReadTotals* read_totals,
     size_t layer, size_t rows, size_t query_heads, size_t kv_heads, size_t head_dim,
     size_t position_start, float epsilon, float rope_theta) {
   const size_t query_elements = checked_product({rows, query_heads, head_dim}, "query tensor");
@@ -900,6 +1386,10 @@ std::vector<float> turboquant_attention(
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   std::vector<float> output(query_elements, 0.0f);
   std::vector<float> scores;
+  uint64_t key_vectors = 0;
+  uint64_t value_vectors = 0;
+  uint64_t key_checksum = UINT64_C(1469598103934665603);
+  uint64_t value_checksum = UINT64_C(1469598103934665603);
   for (size_t row = 0; row < rows; ++row) {
     const size_t allowed = before + row + 1;
     for (size_t query_head = 0; query_head < query_heads; ++query_head) {
@@ -911,8 +1401,10 @@ std::vector<float> turboquant_attention(
         std::vector<float> decoded;
         const float* k = nullptr;
         if (position < before) {
-          decoded = decode_cache_vector(*cache, true, layer, position, kv_head,
-                                        constants.key_rotation, constants.codebook);
+          decoded = cache->read(true, layer, position, kv_head,
+                                constants.key_rotation, constants.codebook);
+          ++key_vectors;
+          fold_checksum(&key_checksum, checksum_floats(decoded));
           k = decoded.data();
         } else {
           k = &key[((position - before) * kv_heads + kv_head) * head_dim];
@@ -927,13 +1419,18 @@ std::vector<float> turboquant_attention(
         score = std::exp(score - maximum);
         denominator += score;
       }
+      if (!std::isfinite(denominator) || denominator <= 0.0f) {
+        fail("attention softmax denominator is invalid");
+      }
       float* out = &output[(row * query_heads + query_head) * head_dim];
       for (size_t position = 0; position < allowed; ++position) {
         std::vector<float> decoded;
         const float* v = nullptr;
         if (position < before) {
-          decoded = decode_cache_vector(*cache, false, layer, position, kv_head,
-                                        constants.value_rotation, constants.codebook);
+          decoded = cache->read(false, layer, position, kv_head,
+                                constants.value_rotation, constants.codebook);
+          ++value_vectors;
+          fold_checksum(&value_checksum, checksum_floats(decoded));
           v = decoded.data();
         } else {
           v = &value[((position - before) * kv_heads + kv_head) * head_dim];
@@ -946,17 +1443,44 @@ std::vector<float> turboquant_attention(
     }
   }
 
+  if (before != 0) {
+    const uint64_t expected = checked_mul_u64(before, query_heads,
+                                               "prior KV vector read count");
+    if (key_vectors != expected || value_vectors != expected) {
+      fail("prior KV cache was not read exactly once per query head and position");
+    }
+    read_totals->key_vectors = checked_add_u64(
+        read_totals->key_vectors, key_vectors, "total prior key reads");
+    read_totals->value_vectors = checked_add_u64(
+        read_totals->value_vectors, value_vectors, "total prior value reads");
+    const uint64_t key_bytes = checked_mul_u64(
+        key_vectors, cache->logical_vector_bytes(), "prior key payload bytes");
+    const uint64_t value_bytes = checked_mul_u64(
+        value_vectors, cache->logical_vector_bytes(), "prior value payload bytes");
+    read_totals->key_bytes = checked_add_u64(
+        read_totals->key_bytes, key_bytes, "total prior key payload bytes");
+    read_totals->value_bytes = checked_add_u64(
+        read_totals->value_bytes, value_bytes, "total prior value payload bytes");
+    std::cout << "KV_PRIOR_READ step=" << step << " layer=" << layer
+              << " mode=" << cache->mode() << " token_mode=" << token_mode
+              << " prior_tokens=" << before << " key_vectors=" << key_vectors
+              << " value_vectors=" << value_vectors << " key_bytes=" << key_bytes
+              << " value_bytes=" << value_bytes << " key_checksum=" << key_checksum
+              << " value_checksum=" << value_checksum << " pid=" << getpid() << '\n';
+  }
+
   for (size_t row = 0; row < rows; ++row) {
     for (size_t head = 0; head < kv_heads; ++head) {
       const size_t token = before + row;
-      append_cache_vector(&key[(row * kv_heads + head) * head_dim], head_dim,
-                          constants.key_rotation, constants.codebook, cache, true,
-                          layer, head, token);
-      append_cache_vector(&value[(row * kv_heads + head) * head_dim], head_dim,
-                          constants.value_rotation, constants.codebook, cache, false,
-                          layer, head, token);
+      cache->append(true, layer, head, token,
+                    &key[(row * kv_heads + head) * head_dim], head_dim,
+                    constants.key_rotation, constants.codebook);
+      cache->append(false, layer, head, token,
+                    &value[(row * kv_heads + head) * head_dim], head_dim,
+                    constants.value_rotation, constants.codebook);
     }
   }
+  if (!all_finite(output)) fail("attention produced a non-finite output");
   const uint32_t after = static_cast<uint32_t>(before + rows);
   cache->commit(layer, after);
   std::cout << "KV_LAYER_COMMIT step=" << step << " layer=" << layer
@@ -1595,6 +2119,52 @@ class QnnRuntime {
   size_t execute_count_ = 0;
 };
 
+struct RunnerOptions {
+  std::string kv_mode = "tq4-lm-wht";
+  std::string token_mode = "teacher";
+  bool decode_steps_overridden = false;
+  size_t decode_steps = 0;
+  std::string input_ids;
+  std::string output_dir = "outputs";
+  std::string cache_path;
+  bool dump_intermediates = false;
+};
+
+size_t parse_size_option(const std::string& text, const std::string& name) {
+  if (text.empty() || text.front() == '-') fail("--" + name + " must be non-negative");
+  size_t consumed = 0;
+  const unsigned long long value = std::stoull(text, &consumed);
+  if (consumed != text.size() || value > std::numeric_limits<size_t>::max()) {
+    fail("invalid --" + name + " value: " + text);
+  }
+  return static_cast<size_t>(value);
+}
+
+RunnerOptions read_runner_options(const CliArgs& args) {
+  RunnerOptions result;
+  if (args.count("kv-mode") != 0) result.kv_mode = args.at("kv-mode");
+  if (args.count("token-mode") != 0) result.token_mode = args.at("token-mode");
+  if (args.count("decode-steps") != 0) {
+    result.decode_steps_overridden = true;
+    result.decode_steps = parse_size_option(args.at("decode-steps"), "decode-steps");
+  }
+  if (args.count("input-ids") != 0) result.input_ids = args.at("input-ids");
+  if (args.count("output-dir") != 0) result.output_dir = args.at("output-dir");
+  if (args.count("cache-path") != 0) result.cache_path = args.at("cache-path");
+  if (args.count("dump-intermediates") != 0) {
+    const std::string& value = args.at("dump-intermediates");
+    if (value != "0" && value != "1") fail("--dump-intermediates must be 0 or 1");
+    result.dump_intermediates = value == "1";
+  }
+  if (result.kv_mode != "fp16" && result.kv_mode != "tq4-lm-wht") {
+    fail("--kv-mode must be fp16 or tq4-lm-wht");
+  }
+  if (result.token_mode != "teacher" && result.token_mode != "greedy") {
+    fail("--token-mode must be teacher or greedy");
+  }
+  return result;
+}
+
 struct ModelConfig {
   size_t hidden_size = 0;
   size_t intermediate_size = 0;
@@ -1717,14 +2287,48 @@ size_t layer_bytes(const LayerConstants& layer) {
 class FullModelRunner {
  public:
   FullModelRunner(const std::string& plan_path, const std::string& backend_path,
-                  const std::string& system_path)
+                  const std::string& system_path, RunnerOptions options)
       : plan_(plan_path), config_(read_model_config(plan_)), backend_path_(backend_path),
-        system_path_(system_path) {
+        system_path_(system_path), options_(std::move(options)) {
+    decode_steps_ = options_.decode_steps_overridden ? options_.decode_steps
+                                                     : config_.decode_steps;
+    if (decode_steps_ > config_.max_cache_tokens - config_.prefill_tokens) {
+      fail("runtime decode schedule exceeds KV cache capacity");
+    }
+    output_dir_relative_ = options_.output_dir;
+    output_dir_path_ = relative_path(plan_.root(), output_dir_relative_, "output-dir");
+    cache_path_relative_ = options_.cache_path.empty() ? plan_.get("cache.path")
+                                                       : options_.cache_path;
+    cache_path_ = relative_path(plan_.root(), cache_path_relative_, "cache-path");
+    if (options_.input_ids.empty()) {
+      input_ids_relative_ = plan_.get("input_ids.path");
+      input_ids_path_ = safe_input_path(plan_.root(), input_ids_relative_,
+                                        "input_ids.path");
+    } else {
+      input_ids_path_ = safe_input_path(plan_.root(), options_.input_ids, "input-ids");
+      input_ids_relative_ = stage_relative_input(plan_.root(), input_ids_path_, "input-ids");
+    }
+    if (cache_path_ == input_ids_path_ || cache_path_ == output_dir_path_) {
+      fail("cache-path must not alias the input file or output directory");
+    }
     load_resident_assets();
   }
 
   void run() {
+    ensure_directory_tree(plan_.root(), output_dir_relative_, "output-dir");
+    const size_t cache_separator = cache_path_relative_.find_last_of('/');
+    if (cache_separator != std::string::npos) {
+      ensure_directory_tree(plan_.root(), cache_path_relative_.substr(0, cache_separator),
+                            "cache-path parent");
+    }
     std::cout << "FULL_MODEL_PID pid=" << getpid() << '\n';
+    std::cout << "FULL_MODEL_MODE kv_mode=" << options_.kv_mode
+              << " token_mode=" << options_.token_mode
+              << " decode_steps=" << decode_steps_
+              << " dump_intermediates=" << (options_.dump_intermediates ? 1 : 0)
+              << " input_ids=" << input_ids_relative_
+              << " output_dir=" << output_dir_relative_
+              << " cache_path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
     uint64_t checksum = touch_vector(embedding_) + touch_vector(final_norm_) +
                         touch_vector(input_ids_);
     size_t static_bytes = embedding_.size() * sizeof(uint16_t) +
@@ -1756,53 +2360,130 @@ class FullModelRunner {
               << " graphs=" << runtime.graph_count() << " pid=" << getpid() << '\n';
     log_memory("qnn_contexts");
 
-    MappedKvCache cache(plan_.file("cache.path"), static_cast<uint32_t>(config_.layers),
-                        static_cast<uint32_t>(config_.kv_heads),
-                        static_cast<uint32_t>(config_.head_dim),
-                        static_cast<uint32_t>(config_.max_cache_tokens),
-                        parse_abi_id(config_.cache_abi_id));
+    std::unique_ptr<KvCacheStore> cache = make_cache();
     for (size_t layer = 0; layer < config_.layers; ++layer) {
-      if (cache.sequence(layer) != 0) {
-        fail("full-model run requires a fresh zero-length KV cache; remove cache.path");
+      if (cache->sequence(layer) != 0) {
+        fail("full-model run requires a fresh zero-length KV cache; remove cache-path");
       }
     }
     std::cout << "KV_READY layers=" << config_.layers << " capacity="
-              << config_.max_cache_tokens << " bytes=" << cache.bytes()
-              << " inode=" << cache.inode() << " pid=" << getpid() << '\n';
+              << cache->capacity() << " bytes=" << cache->bytes()
+              << " inode=" << cache->inode() << " pid=" << getpid() << '\n';
+    std::cout << "KV_MODE_READY mode=" << cache->mode()
+              << " token_mode=" << options_.token_mode << " layers=" << config_.layers
+              << " capacity=" << cache->capacity() << " bytes=" << cache->bytes()
+              << " inode=" << cache->inode() << " path=" << cache_path_relative_
+              << " pid=" << getpid() << '\n';
 
-    run_step(&runtime, &cache, "prefill", 0, config_.prefill_tokens, 0,
-             prefill_graphs_, prefill_lm_);
-    for (size_t decode = 0; decode < config_.decode_steps; ++decode) {
+    const auto prompt_end = input_ids_.begin() +
+                            static_cast<std::vector<int32_t>::difference_type>(
+                                config_.prefill_tokens);
+    const std::vector<int32_t> prompt(input_ids_.begin(), prompt_end);
+    StepResult previous = run_step(&runtime, cache.get(), "prefill", prompt, 0,
+                                   prefill_graphs_, prefill_lm_);
+    std::vector<int32_t> predictions;
+    predictions.reserve(decode_steps_ + 1);
+    predictions.push_back(previous.argmax);
+    std::string previous_step = "prefill";
+    for (size_t decode = 0; decode < decode_steps_; ++decode) {
       const std::string step = "decode_" + three_digits(decode);
-      run_step(&runtime, &cache, step, config_.prefill_tokens + decode, 1,
-               config_.prefill_tokens + decode, decode_graphs_, decode_lm_);
+      const int32_t input_token = options_.token_mode == "greedy"
+                                      ? previous.argmax
+                                      : input_ids_[config_.prefill_tokens + decode];
+      std::cout << "TOKEN_FEEDBACK step=" << step << " input_token=" << input_token
+                << " source=" << (options_.token_mode == "greedy" ? "argmax" : "teacher")
+                << " previous_step=" << previous_step
+                << " previous_token=" << previous.argmax << " mode=" << cache->mode()
+                << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+      previous = run_step(&runtime, cache.get(), step, {input_token},
+                          config_.prefill_tokens + decode, decode_graphs_, decode_lm_);
+      predictions.push_back(previous.argmax);
+      previous_step = step;
     }
-    cache.flush();
-    const size_t final_tokens = config_.prefill_tokens + config_.decode_steps;
+    const std::string prediction_relative =
+        output_dir_relative_ + "/predicted_tokens.i32";
+    write_i32(plan_.root() + "/" + prediction_relative, predictions);
+    std::cout << "TOKEN_SEQUENCE count=" << predictions.size()
+              << " path=" << prediction_relative << " mode=" << cache->mode()
+              << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+
+    cache->flush();
+    const size_t final_tokens = config_.prefill_tokens + decode_steps_;
     for (size_t layer = 0; layer < config_.layers; ++layer) {
-      if (cache.sequence(layer) != final_tokens) fail("a decoder layer has an incomplete KV cache");
+      if (cache->sequence(layer) != final_tokens) {
+        fail("a decoder layer has an incomplete KV cache");
+      }
     }
     const size_t expected_executes =
-        config_.layers * kLinearsPerLayer * (1 + config_.decode_steps) +
-        1 + config_.decode_steps;
+        config_.layers * kLinearsPerLayer * (1 + decode_steps_) + 1 + decode_steps_;
     if (runtime.execute_count() != expected_executes) {
       fail("HTP graph execution count mismatch");
     }
+    if (decode_steps_ != 0 &&
+        (read_totals_.key_vectors == 0 || read_totals_.value_vectors == 0)) {
+      fail("decode completed without reading prior KV cache vectors");
+    }
+    std::cout << "KV_CACHE_SUMMARY mode=" << cache->mode()
+              << " token_mode=" << options_.token_mode << " layers=" << config_.layers
+              << " tokens=" << final_tokens << " bytes=" << cache->bytes()
+              << " prior_key_vectors=" << read_totals_.key_vectors
+              << " prior_value_vectors=" << read_totals_.value_vectors
+              << " prior_key_bytes=" << read_totals_.key_bytes
+              << " prior_value_bytes=" << read_totals_.value_bytes
+              << " path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
     log_memory("complete");
     std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
   }
 
  private:
+  struct StepResult {
+    std::vector<float> logits;
+    int32_t argmax = 0;
+  };
+
+  std::unique_ptr<KvCacheStore> make_cache() const {
+    if (config_.layers > std::numeric_limits<uint32_t>::max() ||
+        config_.kv_heads > std::numeric_limits<uint32_t>::max() ||
+        config_.head_dim > std::numeric_limits<uint32_t>::max()) {
+      fail("model KV geometry exceeds the native ABI");
+    }
+    const auto layers = static_cast<uint32_t>(config_.layers);
+    const auto heads = static_cast<uint32_t>(config_.kv_heads);
+    const auto dimension = static_cast<uint32_t>(config_.head_dim);
+    const std::array<uint8_t, 32> abi_id = parse_abi_id(config_.cache_abi_id);
+    if (options_.kv_mode == "fp16") {
+      const size_t capacity = config_.prefill_tokens + decode_steps_;
+      if (capacity > std::numeric_limits<uint32_t>::max()) {
+        fail("FP16 KV schedule exceeds the native ABI");
+      }
+      return std::make_unique<Fp16KvStore>(
+          cache_path_, layers, heads, dimension, static_cast<uint32_t>(capacity), abi_id);
+    }
+    if (config_.max_cache_tokens > std::numeric_limits<uint32_t>::max()) {
+      fail("TurboQuant KV capacity exceeds the native ABI");
+    }
+    return std::make_unique<TurboQuantKvStore>(
+        cache_path_, layers, heads, dimension,
+        static_cast<uint32_t>(config_.max_cache_tokens), abi_id);
+  }
+
   void load_resident_assets() {
     const size_t embedding_elements =
         checked_product({config_.vocab_size, config_.hidden_size}, "embedding matrix");
     embedding_ = read_exact<uint16_t>(plan_.file("embedding.path"), embedding_elements);
     final_norm_ = read_exact<float>(plan_.file("final_norm.path"), config_.hidden_size);
-    const size_t input_count = plan_.size_value("input_ids.count");
-    if (input_count != config_.prefill_tokens + config_.decode_steps) {
-      fail("input_ids.count does not match prefill+decode schedule");
+    input_ids_ = read_i32_file(input_ids_path_);
+    if (options_.input_ids.empty() &&
+        input_ids_.size() != plan_.size_value("input_ids.count")) {
+      fail("input_ids payload size differs from full_model.plan");
     }
-    input_ids_ = read_exact<int32_t>(plan_.file("input_ids.path"), input_count);
+    const size_t required = config_.prefill_tokens + decode_steps_;
+    if (options_.token_mode == "teacher" && input_ids_.size() != required) {
+      fail("teacher token mode requires exactly prefill+decode input IDs");
+    }
+    if (options_.token_mode == "greedy" && input_ids_.size() < config_.prefill_tokens) {
+      fail("greedy token mode requires at least the prefill prompt IDs");
+    }
     for (const int32_t token : input_ids_) {
       if (token < 0 || static_cast<size_t>(token) >= config_.vocab_size) {
         fail("input_ids contains an out-of-vocabulary token");
@@ -1854,13 +2535,16 @@ class FullModelRunner {
     return result;
   }
 
-  std::vector<float> embedding_rows(size_t token_start, size_t rows) const {
-    if (token_start > input_ids_.size() || rows > input_ids_.size() - token_start) {
-      fail("embedding schedule exceeds input_ids");
-    }
+  std::vector<float> embedding_rows(const std::vector<int32_t>& tokens) const {
+    const size_t rows = tokens.size();
+    if (rows == 0) fail("embedding input cannot be empty");
     std::vector<float> result(checked_product({rows, config_.hidden_size}, "embedding output"));
     for (size_t row = 0; row < rows; ++row) {
-      const size_t token = static_cast<size_t>(input_ids_[token_start + row]);
+      const int32_t token_id = tokens[row];
+      if (token_id < 0 || static_cast<size_t>(token_id) >= config_.vocab_size) {
+        fail("embedding input contains an out-of-vocabulary token");
+      }
+      const size_t token = static_cast<size_t>(token_id);
       const size_t source = token * config_.hidden_size;
       const size_t destination = row * config_.hidden_size;
       for (size_t channel = 0; channel < config_.hidden_size; ++channel) {
@@ -1870,21 +2554,32 @@ class FullModelRunner {
     return result;
   }
 
-  void ensure_outputs_directory() const {
-    const std::string path = plan_.root() + "/outputs";
-    if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
-      fail("cannot create outputs directory: " + std::string(std::strerror(errno)));
+  int32_t last_row_argmax(const std::vector<float>& logits, size_t rows) const {
+    const size_t expected = checked_product({rows, config_.vocab_size}, "logits");
+    if (rows == 0 || logits.size() != expected || !all_finite(logits)) {
+      fail("cannot select argmax from invalid logits");
     }
-    struct stat status {};
-    if (stat(path.c_str(), &status) != 0 || !S_ISDIR(status.st_mode)) {
-      fail("outputs path is not a directory");
+    const size_t base = (rows - 1) * config_.vocab_size;
+    size_t best = 0;
+    for (size_t token = 1; token < config_.vocab_size; ++token) {
+      if (logits[base + token] > logits[base + best]) best = token;
     }
+    if (best > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      fail("argmax token exceeds int32 range");
+    }
+    return static_cast<int32_t>(best);
   }
 
-  void run_step(QnnRuntime* runtime, MappedKvCache* cache, const std::string& step,
-                size_t token_start, size_t rows, size_t position_start,
-                const std::vector<LayerGraphSpecs>& graphs, const GraphSpec& lm_graph) {
-    std::vector<float> hidden = embedding_rows(token_start, rows);
+  StepResult run_step(QnnRuntime* runtime, KvCacheStore* cache,
+                      const std::string& step, const std::vector<int32_t>& tokens,
+                      size_t position_start,
+                      const std::vector<LayerGraphSpecs>& graphs,
+                      const GraphSpec& lm_graph) {
+    const size_t rows = tokens.size();
+    if (rows != (step == "prefill" ? config_.prefill_tokens : 1)) {
+      fail("runtime step rows do not match its fixed QNN graph");
+    }
+    std::vector<float> hidden = embedding_rows(tokens);
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       const LayerConstants& constants = layer_constants_[layer];
       const LayerGraphSpecs& layer_graphs = graphs[layer];
@@ -1898,7 +2593,8 @@ class FullModelRunner {
       std::vector<float> value = runtime->execute(layer_graphs.v, normalized, step,
                                                   std::to_string(layer), "v_proj");
       std::vector<float> context = turboquant_attention(
-          std::move(query), std::move(key), value, constants, cache, step, layer, rows,
+          std::move(query), std::move(key), value, constants, cache, step,
+          options_.token_mode, &read_totals_, layer, rows,
           config_.query_heads, config_.kv_heads, config_.head_dim, position_start,
           config_.rms_epsilon, config_.rope_theta);
       std::vector<float> attention_output = runtime->execute(
@@ -1915,26 +2611,51 @@ class FullModelRunner {
       const std::vector<float> down = runtime->execute(
           layer_graphs.down, gated, step, std::to_string(layer), "down_proj");
       add_in_place(&hidden, down);
+      if (!all_finite(hidden)) fail("decoder layer produced a non-finite hidden state");
+      if (options_.dump_intermediates) {
+        const std::string relative = output_dir_relative_ + "/" + step +
+                                     "_layer_" + three_digits(layer) + "_hidden.f32";
+        write_f32(plan_.root() + "/" + relative, hidden);
+        std::cout << "LAYER_HIDDEN step=" << step << " layer=" << layer
+                  << " rows=" << rows << " features=" << config_.hidden_size
+                  << " finite=1 path=" << relative << " mode=" << cache->mode()
+                  << " token_mode=" << options_.token_mode << " pid=" << getpid()
+                  << '\n';
+      }
     }
     std::vector<float> normalized;
     rmsnorm(hidden, final_norm_, rows, config_.hidden_size, config_.rms_epsilon, &normalized);
-    const std::vector<float> logits = runtime->execute(
+    std::vector<float> logits = runtime->execute(
         lm_graph, normalized, step, "lm_head", "lm_head");
-    bool finite = true;
-    for (const float value : logits) finite = finite && std::isfinite(value);
-    if (!finite) fail("LM head produced non-finite logits");
-    ensure_outputs_directory();
-    const std::string relative = "outputs/" + step + "_logits.f32";
+    if (!all_finite(logits)) fail("LM head produced non-finite logits");
+    const int32_t argmax = last_row_argmax(logits, rows);
+    const std::string relative = output_dir_relative_ + "/" + step + "_logits.f32";
     write_f32(plan_.root() + "/" + relative, logits);
     std::cout << "FULL_MODEL_LOGITS step=" << step << " rows=" << rows
               << " vocab=" << config_.vocab_size << " finite=1 path=" << relative
               << " pid=" << getpid() << '\n';
+    std::cout << "CORRECTNESS_LOGITS step=" << step << " rows=" << rows
+              << " vocab=" << config_.vocab_size << " finite=1 argmax=" << argmax
+              << " path=" << relative << " mode=" << cache->mode()
+              << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+    std::cout << "TOKEN_PREDICTION step=" << step << " token=" << argmax
+              << " mode=" << cache->mode() << " token_mode=" << options_.token_mode
+              << " pid=" << getpid() << '\n';
+    return StepResult{std::move(logits), argmax};
   }
 
   Plan plan_;
   ModelConfig config_;
   std::string backend_path_;
   std::string system_path_;
+  RunnerOptions options_;
+  size_t decode_steps_ = 0;
+  std::string input_ids_path_;
+  std::string input_ids_relative_;
+  std::string output_dir_path_;
+  std::string output_dir_relative_;
+  std::string cache_path_;
+  std::string cache_path_relative_;
   std::vector<uint16_t> embedding_;
   std::vector<float> final_norm_;
   std::vector<int32_t> input_ids_;
@@ -1944,11 +2665,15 @@ class FullModelRunner {
   GraphSpec prefill_lm_;
   GraphSpec decode_lm_;
   std::vector<ResidentContext> resident_contexts_;
+  CacheReadTotals read_totals_;
 };
 
 void usage() {
   std::cerr << "usage: phase2_full_model --plan full_model.plan "
-               "[--backend libQnnHtp.so] [--system libQnnSystem.so]\n";
+               "[--backend libQnnHtp.so] [--system libQnnSystem.so] "
+               "[--kv-mode fp16|tq4-lm-wht] [--token-mode teacher|greedy] "
+               "[--decode-steps N] [--input-ids PATH] [--output-dir RELATIVE] "
+               "[--cache-path RELATIVE] [--dump-intermediates 0|1]\n";
 }
 
 }  // namespace
@@ -1964,13 +2689,16 @@ int main(int argc, char** argv) {
     const std::string system = args.count("system") != 0
                                    ? args.at("system")
                                    : root + "/libQnnSystem.so";
+    const std::unordered_set<std::string> allowed = {
+        "plan",          "backend",      "system",       "kv-mode",
+        "token-mode",    "decode-steps", "input-ids",    "output-dir",
+        "cache-path",    "dump-intermediates"};
     for (const auto& argument : args) {
-      if (argument.first != "plan" && argument.first != "backend" &&
-          argument.first != "system") {
+      if (allowed.find(argument.first) == allowed.end()) {
         fail("unknown CLI argument --" + argument.first);
       }
     }
-    FullModelRunner runner(plan_path, backend, system);
+    FullModelRunner runner(plan_path, backend, system, read_runner_options(args));
     runner.run();
     return 0;
   } catch (const std::exception& error) {

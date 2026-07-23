@@ -993,6 +993,35 @@ context, stage와 push된 기기 파일까지 SHA-256으로 fail-closed 검증�
 [Phase 5 전체 모델 배포 런북](docs/phase2_full_model.md)을 참고하세요. 이 구현의 존재는
 실기기 end-to-end 정확도나 성능 수치가 이미 측정되었다는 뜻은 아닙니다.
 
+### Phase 6 — S26 end-to-end correctness
+
+Phase 5의 finite/shape smoke를 통과한 전체 모델을 pinned BF16 reference와 비교합니다.
+FP16 KV와 `tq4-lm-wht` KV 각각에 대해 prefill 16 token과 M=1 decode 8회를 실행하며,
+teacher-forced layer/logits 비교와 greedy token feedback을 별도 검증합니다.
+
+```bash
+source venv/bin/activate
+export PYTHONPATH="$PWD/src"
+
+python scripts/phase2_correctness.py reference --force
+python scripts/phase2_correctness.py run \
+  --stage-dir /mnt/c/tq-full-model-stage \
+  --adb /mnt/c/adb/adb.exe
+python scripts/phase2_correctness.py verify
+```
+
+각 decoder layer와 logits의 row별 cosine 0.99 이상, relative RMS 0.15 이하,
+teacher argmax 95% 이상, greedy token 90% 이상이 고정 gate입니다. 모든 decode/layer의
+실제 prior-KV read, greedy prediction→feedback recurrence, 서로 다른 FP16/TurboQuant cache와
+prefill 동일성·decode policy 효과, 네 policy/mode case가 모두 확인되어야 최종
+`passed=true`가 됩니다. 어느 하나라도 실패하면
+실행 자체가 완료됐더라도 Phase 6는 미완료입니다.
+고정 수치 gate는 각 device case를 동일 KV policy의 host reference와 비교하며,
+FP16↔TurboQuant 상호 수치는 압축 영향 진단으로 별도 기록합니다.
+
+자세한 명령, artifact 계약과 실패 해석은
+[Phase 6 S26 end-to-end correctness 런북](docs/phase2_correctness.md)을 참고하세요.
+
 아래 블록을 **위에서 아래로 복사·실행**하면 예제 생성 → ONNX → QNN DLC 빌드 →
 양자화 → x86 검증 → 실기기(HTP) 실행까지 됩니다. 배경은
 [docs/phase2_device_bridge.md](docs/phase2_device_bridge.md).

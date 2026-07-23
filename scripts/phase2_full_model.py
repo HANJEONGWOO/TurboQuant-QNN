@@ -781,6 +781,7 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wconversion",
             "-static-libstdc++",
             "-I",
             str(sdk_root / "include" / "QNN"),
