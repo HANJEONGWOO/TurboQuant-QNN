@@ -72,6 +72,8 @@ constexpr size_t kPageBytes = 4096;
 constexpr uint64_t kContextMemoryLimitMb = 512;
 
 using CliArgs = std::unordered_map<std::string, std::string>;
+using PerformanceClock = std::chrono::steady_clock;
+using PerformanceTimePoint = PerformanceClock::time_point;
 
 [[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
 
@@ -100,6 +102,20 @@ uint64_t checked_mul_u64(uint64_t left, uint64_t right, const std::string& what)
     fail(what + " exceeds the uint64 range");
   }
   return left * right;
+}
+
+uint64_t elapsed_ns(PerformanceTimePoint started, PerformanceTimePoint finished,
+                    const std::string& what) {
+  const auto count =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count();
+  if (count < 0) fail(what + " duration is negative");
+  return static_cast<uint64_t>(count);
+}
+
+uint64_t checked_difference_u64(uint64_t after, uint64_t before,
+                                const std::string& what) {
+  if (after < before) fail(what + " counter moved backwards");
+  return after - before;
 }
 
 uint64_t align_up_u64(uint64_t value, uint64_t alignment, const std::string& what) {
@@ -1355,17 +1371,59 @@ struct CacheReadTotals {
   uint64_t value_bytes = 0;
 };
 
+struct AttentionPerformance {
+  uint64_t calls = 0;
+  uint64_t qk_norm_rope_ns = 0;
+  uint64_t score_key_ns = 0;
+  uint64_t value_ns = 0;
+  uint64_t append_ns = 0;
+  uint64_t commit_ns = 0;
+  uint64_t total_ns = 0;
+  uint64_t logical_read_bytes = 0;
+  uint64_t logical_append_bytes = 0;
+};
+
+struct AttentionResult {
+  std::vector<float> output;
+  AttentionPerformance performance;
+};
+
+void add_attention_performance(AttentionPerformance* total,
+                               const AttentionPerformance& value) {
+  total->calls = checked_add_u64(total->calls, value.calls, "attention calls");
+  total->qk_norm_rope_ns = checked_add_u64(
+      total->qk_norm_rope_ns, value.qk_norm_rope_ns, "attention QK/RoPE time");
+  total->score_key_ns = checked_add_u64(
+      total->score_key_ns, value.score_key_ns, "attention score/key time");
+  total->value_ns = checked_add_u64(
+      total->value_ns, value.value_ns, "attention value time");
+  total->append_ns = checked_add_u64(
+      total->append_ns, value.append_ns, "attention append time");
+  total->commit_ns = checked_add_u64(
+      total->commit_ns, value.commit_ns, "attention commit time");
+  total->total_ns = checked_add_u64(
+      total->total_ns, value.total_ns, "attention total time");
+  total->logical_read_bytes = checked_add_u64(
+      total->logical_read_bytes, value.logical_read_bytes,
+      "attention logical read bytes");
+  total->logical_append_bytes = checked_add_u64(
+      total->logical_append_bytes, value.logical_append_bytes,
+      "attention logical append bytes");
+}
+
 void fold_checksum(uint64_t* aggregate, uint64_t value) {
   *aggregate ^= value + UINT64_C(0x9e3779b97f4a7c15) + (*aggregate << 6) +
                 (*aggregate >> 2);
 }
 
-std::vector<float> turboquant_attention(
+AttentionResult turboquant_attention(
     std::vector<float> query, std::vector<float> key, const std::vector<float>& value,
     const LayerConstants& constants, KvCacheStore* cache, const std::string& step,
     const std::string& token_mode, CacheReadTotals* read_totals,
     size_t layer, size_t rows, size_t query_heads, size_t kv_heads, size_t head_dim,
-    size_t position_start, float epsilon, float rope_theta) {
+    size_t position_start, float epsilon, float rope_theta, bool performance) {
+  AttentionPerformance timing;
+  if (performance) timing.calls = 1;
   const size_t query_elements = checked_product({rows, query_heads, head_dim}, "query tensor");
   const size_t kv_elements = checked_product({rows, kv_heads, head_dim}, "KV tensor");
   if (query.size() != query_elements || key.size() != kv_elements ||
@@ -1377,10 +1435,17 @@ std::vector<float> turboquant_attention(
   if (before != position_start) {
     fail("KV position mismatch at layer " + std::to_string(layer));
   }
+  PerformanceTimePoint qk_started{};
+  if (performance) qk_started = PerformanceClock::now();
   head_norm_rope(&query, rows, query_heads, head_dim, constants.q_norm,
                  position_start, epsilon, rope_theta);
   head_norm_rope(&key, rows, kv_heads, head_dim, constants.k_norm,
                  position_start, epsilon, rope_theta);
+  if (performance) {
+    const PerformanceTimePoint qk_finished = PerformanceClock::now();
+    timing.qk_norm_rope_ns = elapsed_ns(
+        qk_started, qk_finished, "attention QK norm/RoPE");
+  }
 
   const size_t groups = query_heads / kv_heads;
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
@@ -1395,6 +1460,8 @@ std::vector<float> turboquant_attention(
     for (size_t query_head = 0; query_head < query_heads; ++query_head) {
       const size_t kv_head = query_head / groups;
       const float* q = &query[(row * query_heads + query_head) * head_dim];
+      PerformanceTimePoint score_started{};
+      if (performance) score_started = PerformanceClock::now();
       scores.assign(allowed, 0.0f);
       float maximum = -std::numeric_limits<float>::infinity();
       for (size_t position = 0; position < allowed; ++position) {
@@ -1422,6 +1489,15 @@ std::vector<float> turboquant_attention(
       if (!std::isfinite(denominator) || denominator <= 0.0f) {
         fail("attention softmax denominator is invalid");
       }
+      if (performance) {
+        const PerformanceTimePoint score_finished = PerformanceClock::now();
+        timing.score_key_ns = checked_add_u64(
+            timing.score_key_ns,
+            elapsed_ns(score_started, score_finished, "attention score/key"),
+            "attention score/key time");
+      }
+      PerformanceTimePoint value_started{};
+      if (performance) value_started = PerformanceClock::now();
       float* out = &output[(row * query_heads + query_head) * head_dim];
       for (size_t position = 0; position < allowed; ++position) {
         std::vector<float> decoded;
@@ -1440,9 +1516,17 @@ std::vector<float> turboquant_attention(
           out[channel] += probability * v[channel];
         }
       }
+      if (performance) {
+        const PerformanceTimePoint value_finished = PerformanceClock::now();
+        timing.value_ns = checked_add_u64(
+            timing.value_ns,
+            elapsed_ns(value_started, value_finished, "attention value"),
+            "attention value time");
+      }
     }
   }
 
+  uint64_t logical_read_bytes = 0;
   if (before != 0) {
     const uint64_t expected = checked_mul_u64(before, query_heads,
                                                "prior KV vector read count");
@@ -1461,14 +1545,20 @@ std::vector<float> turboquant_attention(
         read_totals->key_bytes, key_bytes, "total prior key payload bytes");
     read_totals->value_bytes = checked_add_u64(
         read_totals->value_bytes, value_bytes, "total prior value payload bytes");
-    std::cout << "KV_PRIOR_READ step=" << step << " layer=" << layer
-              << " mode=" << cache->mode() << " token_mode=" << token_mode
-              << " prior_tokens=" << before << " key_vectors=" << key_vectors
-              << " value_vectors=" << value_vectors << " key_bytes=" << key_bytes
-              << " value_bytes=" << value_bytes << " key_checksum=" << key_checksum
-              << " value_checksum=" << value_checksum << " pid=" << getpid() << '\n';
+    logical_read_bytes = checked_add_u64(key_bytes, value_bytes,
+                                         "attention logical read bytes");
+    if (!performance) {
+      std::cout << "KV_PRIOR_READ step=" << step << " layer=" << layer
+                << " mode=" << cache->mode() << " token_mode=" << token_mode
+                << " prior_tokens=" << before << " key_vectors=" << key_vectors
+                << " value_vectors=" << value_vectors << " key_bytes=" << key_bytes
+                << " value_bytes=" << value_bytes << " key_checksum=" << key_checksum
+                << " value_checksum=" << value_checksum << " pid=" << getpid() << '\n';
+    }
   }
 
+  PerformanceTimePoint append_started{};
+  if (performance) append_started = PerformanceClock::now();
   for (size_t row = 0; row < rows; ++row) {
     for (size_t head = 0; head < kv_heads; ++head) {
       const size_t token = before + row;
@@ -1480,12 +1570,41 @@ std::vector<float> turboquant_attention(
                     constants.value_rotation, constants.codebook);
     }
   }
+  if (performance) {
+    const PerformanceTimePoint append_finished = PerformanceClock::now();
+    timing.append_ns = elapsed_ns(
+        append_started, append_finished, "attention KV append");
+  }
   if (!all_finite(output)) fail("attention produced a non-finite output");
   const uint32_t after = static_cast<uint32_t>(before + rows);
+  PerformanceTimePoint commit_started{};
+  if (performance) commit_started = PerformanceClock::now();
   cache->commit(layer, after);
-  std::cout << "KV_LAYER_COMMIT step=" << step << " layer=" << layer
-            << " before=" << before << " after=" << after << " pid=" << getpid() << '\n';
-  return output;
+  if (performance) {
+    const PerformanceTimePoint finished = PerformanceClock::now();
+    timing.commit_ns = elapsed_ns(commit_started, finished, "attention KV commit");
+    timing.total_ns = checked_add_u64(
+        timing.qk_norm_rope_ns, timing.score_key_ns, "attention total time");
+    timing.total_ns = checked_add_u64(
+        timing.total_ns, timing.value_ns, "attention total time");
+    timing.total_ns = checked_add_u64(
+        timing.total_ns, timing.append_ns, "attention total time");
+    timing.total_ns = checked_add_u64(
+        timing.total_ns, timing.commit_ns, "attention total time");
+    timing.logical_read_bytes = logical_read_bytes;
+    const uint64_t appended_vectors = checked_mul_u64(
+        checked_mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(kv_heads),
+                        "attention append vectors"),
+        UINT64_C(2), "attention append K/V vectors");
+    timing.logical_append_bytes = checked_mul_u64(
+        appended_vectors, static_cast<uint64_t>(cache->logical_vector_bytes()),
+        "attention logical append bytes");
+  }
+  if (!performance) {
+    std::cout << "KV_LAYER_COMMIT step=" << step << " layer=" << layer
+              << " before=" << before << " after=" << after << " pid=" << getpid() << '\n';
+  }
+  return AttentionResult{std::move(output), timing};
 }
 
 std::string three_digits(size_t value) {
@@ -1508,6 +1627,43 @@ struct GraphSpec {
   size_t input_features = 0;
   size_t output_features = 0;
 };
+
+struct QnnGroupPerformance {
+  uint64_t calls = 0;
+  uint64_t prepare_ns = 0;
+  uint64_t execute_ns = 0;
+  uint64_t recover_ns = 0;
+  uint64_t native_input_bytes = 0;
+  uint64_t native_output_bytes = 0;
+};
+
+struct QnnPerformance {
+  QnnGroupPerformance projection;
+  QnnGroupPerformance mlp;
+  QnnGroupPerformance lm_head;
+};
+
+QnnGroupPerformance performance_delta(const QnnGroupPerformance& after,
+                                      const QnnGroupPerformance& before,
+                                      const std::string& what) {
+  return QnnGroupPerformance{
+      checked_difference_u64(after.calls, before.calls, what + " calls"),
+      checked_difference_u64(after.prepare_ns, before.prepare_ns, what + " prepare"),
+      checked_difference_u64(after.execute_ns, before.execute_ns, what + " execute"),
+      checked_difference_u64(after.recover_ns, before.recover_ns, what + " recover"),
+      checked_difference_u64(after.native_input_bytes, before.native_input_bytes,
+                             what + " input bytes"),
+      checked_difference_u64(after.native_output_bytes, before.native_output_bytes,
+                             what + " output bytes")};
+}
+
+QnnPerformance performance_delta(const QnnPerformance& after,
+                                 const QnnPerformance& before) {
+  return QnnPerformance{
+      performance_delta(after.projection, before.projection, "projection"),
+      performance_delta(after.mlp, before.mlp, "mlp"),
+      performance_delta(after.lm_head, before.lm_head, "lm_head")};
+}
 
 GraphSpec read_graph_spec(const Plan& plan, const std::string& prefix) {
   GraphSpec result;
@@ -1743,7 +1899,9 @@ const char* graph_info(const QnnSystemContext_GraphInfo_t& graph, uint32_t* inpu
 
 class QnnRuntime {
  public:
-  QnnRuntime(const std::string& backend_path, const std::string& system_path) {
+  QnnRuntime(const std::string& backend_path, const std::string& system_path,
+             bool performance)
+      : performance_(performance) {
     try {
       backend_library_ = dlopen(backend_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
       if (backend_library_ == nullptr) fail("cannot dlopen QNN backend: " + dl_error());
@@ -1855,6 +2013,8 @@ class QnnRuntime {
     const size_t output_count = checked_product(
         {spec.input_rows, spec.output_features}, spec.prefix + " output");
     if (input.size() != input_count) fail(spec.prefix + " input element count mismatch");
+    PerformanceTimePoint prepare_started{};
+    if (performance_) prepare_started = PerformanceClock::now();
     AlignedU16 native_input(input_count);
     AlignedU16 native_output(output_count);
     for (size_t index = 0; index < input_count; ++index) {
@@ -1868,15 +2028,26 @@ class QnnRuntime {
         graph.input, native_input.data(), native_input.bytes());
     Qnn_Tensor_t output_tensor = make_client_tensor(
         graph.output, native_output.data(), native_output.bytes());
+    uint64_t prepare_ns = 0;
+    if (performance_) {
+      const PerformanceTimePoint prepare_finished = PerformanceClock::now();
+      prepare_ns = elapsed_ns(
+          prepare_started, prepare_finished, spec.prefix + " QNN prepare");
+    }
     const auto started = std::chrono::steady_clock::now();
     const Qnn_ErrorHandle_t execute_error = qnn_->QNN_INTERFACE_VER_NAME.graphExecute(
         graph.handle, &input_tensor, 1, &output_tensor, 1, nullptr, nullptr);
     if (execute_error != QNN_SUCCESS) {
       fail("graphExecute failed for " + spec.name + ": " + qnn_error(execute_error));
     }
+    const PerformanceTimePoint execute_finished = PerformanceClock::now();
     const double milliseconds = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - started)
+                                    execute_finished - started)
                                     .count();
+    const uint64_t execute_ns =
+        performance_ ? elapsed_ns(started, execute_finished, spec.prefix + " graphExecute") : 0;
+    PerformanceTimePoint recover_started{};
+    if (performance_) recover_started = PerformanceClock::now();
     std::vector<float> output(output_count);
     for (size_t index = 0; index < output_count; ++index) {
       output[index] =
@@ -1885,20 +2056,53 @@ class QnnRuntime {
           graph.output.scale;
       if (!std::isfinite(output[index])) fail(spec.prefix + " produced a non-finite output");
     }
+    if (performance_) {
+      const PerformanceTimePoint recover_finished = PerformanceClock::now();
+      QnnGroupPerformance* const group = performance_group(operation);
+      const uint64_t recover_ns = elapsed_ns(
+          recover_started, recover_finished, spec.prefix + " QNN recover");
+      group->calls = checked_add_u64(group->calls, UINT64_C(1), "QNN group calls");
+      group->prepare_ns = checked_add_u64(
+          group->prepare_ns, prepare_ns, "QNN group prepare time");
+      group->execute_ns = checked_add_u64(
+          group->execute_ns, execute_ns, "QNN group execute time");
+      group->recover_ns = checked_add_u64(
+          group->recover_ns, recover_ns, "QNN group recover time");
+      group->native_input_bytes = checked_add_u64(
+          group->native_input_bytes, native_input.bytes(), "QNN native input bytes");
+      group->native_output_bytes = checked_add_u64(
+          group->native_output_bytes, native_output.bytes(), "QNN native output bytes");
+    }
     ++execute_count_;
-    std::cout << "HTP_GRAPH step=" << step << " layer=" << layer << " op=" << operation
-              << " graph=" << graph.name << " pid=" << getpid() << '\n';
-    std::cout << "HTP_TIMING step=" << step << " graph=" << graph.name
-              << " context=" << spec.context << " milliseconds=" << milliseconds
-              << " pid=" << getpid() << '\n';
+    if (!performance_) {
+      std::cout << "HTP_GRAPH step=" << step << " layer=" << layer << " op=" << operation
+                << " graph=" << graph.name << " pid=" << getpid() << '\n';
+      std::cout << "HTP_TIMING step=" << step << " graph=" << graph.name
+                << " context=" << spec.context << " milliseconds=" << milliseconds
+                << " pid=" << getpid() << '\n';
+    }
     return output;
   }
 
   size_t context_count() const { return contexts_.size(); }
   size_t graph_count() const { return graph_count_; }
   size_t execute_count() const { return execute_count_; }
+  const QnnPerformance& performance_stats() const { return performance_stats_; }
 
  private:
+  QnnGroupPerformance* performance_group(const std::string& operation) {
+    if (operation == "q_proj" || operation == "k_proj" || operation == "v_proj" ||
+        operation == "o_proj") {
+      return &performance_stats_.projection;
+    }
+    if (operation == "gate_proj" || operation == "up_proj" ||
+        operation == "down_proj") {
+      return &performance_stats_.mlp;
+    }
+    if (operation == "lm_head") return &performance_stats_.lm_head;
+    fail("unclassified QNN operation for Phase-7 accounting: " + operation);
+  }
+
   static std::string dl_error() {
     const char* message = dlerror();
     return message == nullptr ? "unknown dlopen error" : message;
@@ -2117,6 +2321,8 @@ class QnnRuntime {
   std::vector<LoadedContext> contexts_;
   mutable size_t graph_count_ = 0;
   size_t execute_count_ = 0;
+  bool performance_ = false;
+  QnnPerformance performance_stats_;
 };
 
 struct RunnerOptions {
@@ -2128,6 +2334,7 @@ struct RunnerOptions {
   std::string output_dir = "outputs";
   std::string cache_path;
   bool dump_intermediates = false;
+  bool performance = false;
 };
 
 size_t parse_size_option(const std::string& text, const std::string& name) {
@@ -2156,11 +2363,19 @@ RunnerOptions read_runner_options(const CliArgs& args) {
     if (value != "0" && value != "1") fail("--dump-intermediates must be 0 or 1");
     result.dump_intermediates = value == "1";
   }
+  if (args.count("performance") != 0) {
+    const std::string& value = args.at("performance");
+    if (value != "0" && value != "1") fail("--performance must be 0 or 1");
+    result.performance = value == "1";
+  }
   if (result.kv_mode != "fp16" && result.kv_mode != "tq4-lm-wht") {
     fail("--kv-mode must be fp16 or tq4-lm-wht");
   }
   if (result.token_mode != "teacher" && result.token_mode != "greedy") {
     fail("--token-mode must be teacher or greedy");
+  }
+  if (result.performance && result.dump_intermediates) {
+    fail("--performance 1 requires --dump-intermediates 0");
   }
   return result;
 }
@@ -2287,13 +2502,18 @@ size_t layer_bytes(const LayerConstants& layer) {
 class FullModelRunner {
  public:
   FullModelRunner(const std::string& plan_path, const std::string& backend_path,
-                  const std::string& system_path, RunnerOptions options)
-      : plan_(plan_path), config_(read_model_config(plan_)), backend_path_(backend_path),
-        system_path_(system_path), options_(std::move(options)) {
+                  const std::string& system_path, RunnerOptions options,
+                  PerformanceTimePoint main_started)
+      : main_started_(main_started), plan_(plan_path), config_(read_model_config(plan_)),
+        backend_path_(backend_path), system_path_(system_path),
+        options_(std::move(options)) {
     decode_steps_ = options_.decode_steps_overridden ? options_.decode_steps
                                                      : config_.decode_steps;
     if (decode_steps_ > config_.max_cache_tokens - config_.prefill_tokens) {
       fail("runtime decode schedule exceeds KV cache capacity");
+    }
+    if (options_.performance && decode_steps_ == 0) {
+      fail("--performance 1 requires at least one decode step");
     }
     output_dir_relative_ = options_.output_dir;
     output_dir_path_ = relative_path(plan_.root(), output_dir_relative_, "output-dir");
@@ -2312,6 +2532,7 @@ class FullModelRunner {
       fail("cache-path must not alias the input file or output directory");
     }
     load_resident_assets();
+    assets_resident_ = PerformanceClock::now();
   }
 
   void run() {
@@ -2329,6 +2550,13 @@ class FullModelRunner {
               << " input_ids=" << input_ids_relative_
               << " output_dir=" << output_dir_relative_
               << " cache_path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
+    if (options_.performance) {
+      std::cout << "PHASE7_MODE performance=1 clock=steady_clock unit=ns prefill_tokens="
+                << config_.prefill_tokens << " decode_steps=" << decode_steps_
+                << " kv_mode=" << options_.kv_mode
+                << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+    }
+    const PerformanceTimePoint resident_touch_started = PerformanceClock::now();
     uint64_t checksum = touch_vector(embedding_) + touch_vector(final_norm_) +
                         touch_vector(input_ids_);
     size_t static_bytes = embedding_.size() * sizeof(uint16_t) +
@@ -2343,22 +2571,56 @@ class FullModelRunner {
       checksum += touch_vector(context.bytes);
       context_bytes += context.bytes.size();
     }
+    const PerformanceTimePoint resident_touch_finished = PerformanceClock::now();
     log_memory("resident_vectors");
     std::cout << "FULL_MODEL_RESIDENT_READY static_bytes=" << static_bytes
               << " context_bytes=" << context_bytes << " checksum=" << checksum
               << " pid=" << getpid() << '\n';
 
-    QnnRuntime runtime(backend_path_, system_path_);
+    const PerformanceTimePoint qnn_init_started = PerformanceClock::now();
+    QnnRuntime runtime(backend_path_, system_path_, options_.performance);
+    const PerformanceTimePoint qnn_init_finished = PerformanceClock::now();
+    const PerformanceTimePoint context_load_started = PerformanceClock::now();
     runtime.load_contexts(std::move(resident_contexts_));
+    const PerformanceTimePoint context_load_finished = PerformanceClock::now();
+    const PerformanceTimePoint inventory_started = PerformanceClock::now();
     const std::vector<const GraphSpec*> graph_specs = all_graph_specs();
     runtime.validate_graph_inventory(graph_specs);
     if (runtime.context_count() != kExpectedContexts ||
         runtime.graph_count() != graph_specs.size()) {
       fail("resident QNN context/graph count mismatch");
     }
+    const PerformanceTimePoint inventory_finished = PerformanceClock::now();
     std::cout << "FULL_MODEL_CONTEXTS_READY count=" << runtime.context_count()
               << " graphs=" << runtime.graph_count() << " pid=" << getpid() << '\n';
     log_memory("qnn_contexts");
+    if (options_.performance) {
+      const uint64_t main_to_assets_resident_ns = elapsed_ns(
+          main_started_, assets_resident_, "main to resident assets");
+      const uint64_t resident_touch_ns = elapsed_ns(
+          resident_touch_started, resident_touch_finished, "resident touch");
+      const uint64_t qnn_init_ns = elapsed_ns(
+          qnn_init_started, qnn_init_finished, "QNN initialization");
+      const uint64_t context_load_ns = elapsed_ns(
+          context_load_started, context_load_finished, "QNN context load");
+      const uint64_t inventory_ns = elapsed_ns(
+          inventory_started, inventory_finished, "QNN graph inventory");
+      uint64_t model_load_total_ns = checked_add_u64(
+          main_to_assets_resident_ns, resident_touch_ns, "Phase-7 model load total");
+      model_load_total_ns = checked_add_u64(
+          model_load_total_ns, qnn_init_ns, "Phase-7 model load total");
+      model_load_total_ns = checked_add_u64(
+          model_load_total_ns, context_load_ns, "Phase-7 model load total");
+      model_load_total_ns = checked_add_u64(
+          model_load_total_ns, inventory_ns, "Phase-7 model load total");
+      std::cout << "PHASE7_MODEL_LOAD main_to_assets_resident_ns="
+                << main_to_assets_resident_ns
+                << " resident_touch_ns=" << resident_touch_ns
+                << " qnn_init_ns=" << qnn_init_ns
+                << " context_load_ns=" << context_load_ns
+                << " inventory_ns=" << inventory_ns
+                << " total_ns=" << model_load_total_ns << " pid=" << getpid() << '\n';
+    }
 
     std::unique_ptr<KvCacheStore> cache = make_cache();
     for (size_t layer = 0; layer < config_.layers; ++layer) {
@@ -2381,6 +2643,8 @@ class FullModelRunner {
     const std::vector<int32_t> prompt(input_ids_.begin(), prompt_end);
     StepResult previous = run_step(&runtime, cache.get(), "prefill", prompt, 0,
                                    prefill_graphs_, prefill_lm_);
+    const uint64_t ttft_ns = options_.performance ? previous.duration_ns : 0;
+    uint64_t decode_total_ns = 0;
     std::vector<int32_t> predictions;
     predictions.reserve(decode_steps_ + 1);
     predictions.push_back(previous.argmax);
@@ -2390,24 +2654,35 @@ class FullModelRunner {
       const int32_t input_token = options_.token_mode == "greedy"
                                       ? previous.argmax
                                       : input_ids_[config_.prefill_tokens + decode];
-      std::cout << "TOKEN_FEEDBACK step=" << step << " input_token=" << input_token
-                << " source=" << (options_.token_mode == "greedy" ? "argmax" : "teacher")
-                << " previous_step=" << previous_step
-                << " previous_token=" << previous.argmax << " mode=" << cache->mode()
-                << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+      if (!options_.performance) {
+        std::cout << "TOKEN_FEEDBACK step=" << step << " input_token=" << input_token
+                  << " source="
+                  << (options_.token_mode == "greedy" ? "argmax" : "teacher")
+                  << " previous_step=" << previous_step
+                  << " previous_token=" << previous.argmax << " mode=" << cache->mode()
+                  << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+      }
       previous = run_step(&runtime, cache.get(), step, {input_token},
                           config_.prefill_tokens + decode, decode_graphs_, decode_lm_);
+      if (options_.performance) {
+        decode_total_ns = checked_add_u64(
+            decode_total_ns, previous.duration_ns, "Phase-7 decode total");
+      }
       predictions.push_back(previous.argmax);
       previous_step = step;
     }
-    const std::string prediction_relative =
-        output_dir_relative_ + "/predicted_tokens.i32";
-    write_i32(plan_.root() + "/" + prediction_relative, predictions);
-    std::cout << "TOKEN_SEQUENCE count=" << predictions.size()
-              << " path=" << prediction_relative << " mode=" << cache->mode()
-              << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+    if (!options_.performance) {
+      const std::string prediction_relative =
+          output_dir_relative_ + "/predicted_tokens.i32";
+      write_i32(plan_.root() + "/" + prediction_relative, predictions);
+      std::cout << "TOKEN_SEQUENCE count=" << predictions.size()
+                << " path=" << prediction_relative << " mode=" << cache->mode()
+                << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+    }
 
+    const PerformanceTimePoint flush_started = PerformanceClock::now();
     cache->flush();
+    const PerformanceTimePoint flush_finished = PerformanceClock::now();
     const size_t final_tokens = config_.prefill_tokens + decode_steps_;
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       if (cache->sequence(layer) != final_tokens) {
@@ -2431,6 +2706,42 @@ class FullModelRunner {
               << " prior_key_bytes=" << read_totals_.key_bytes
               << " prior_value_bytes=" << read_totals_.value_bytes
               << " path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
+    if (options_.performance) {
+      const uint64_t logical_vector_bytes =
+          static_cast<uint64_t>(cache->logical_vector_bytes());
+      uint64_t active_payload_bytes = checked_mul_u64(
+          static_cast<uint64_t>(config_.layers), static_cast<uint64_t>(config_.kv_heads),
+          "active KV layer/head vectors");
+      active_payload_bytes = checked_mul_u64(
+          active_payload_bytes, static_cast<uint64_t>(final_tokens),
+          "active KV token vectors");
+      active_payload_bytes = checked_mul_u64(
+          active_payload_bytes, UINT64_C(2), "active KV K/V vectors");
+      active_payload_bytes = checked_mul_u64(
+          active_payload_bytes, logical_vector_bytes, "active KV payload bytes");
+      const uint64_t flush_ns = elapsed_ns(
+          flush_started, flush_finished, "final KV flush");
+      std::cout << "PHASE7_KV_MEMORY reserved_bytes=" << cache->bytes()
+                << " active_payload_bytes=" << active_payload_bytes
+                << " logical_vector_bytes=" << logical_vector_bytes
+                << " tokens=" << final_tokens << " flush_ns=" << flush_ns
+                << " pid=" << getpid() << '\n';
+      std::cout << "PHASE7_TRANSFER_SCOPE qnn_internal=unobserved "
+                   "hardware_traffic=unobserved pid="
+                << getpid() << '\n';
+      const uint64_t decode_tokens = static_cast<uint64_t>(decode_steps_);
+      const uint64_t tpot_ns =
+          decode_tokens == 0 ? 0 : decode_total_ns / decode_tokens;
+      const uint64_t run_total_ns = checked_add_u64(
+          ttft_ns, decode_total_ns, "Phase-7 inference total");
+      std::cout << "PHASE7_RUN ttft_ns=" << ttft_ns
+                << " decode_tokens=" << decode_tokens
+                << " decode_total_ns=" << decode_total_ns
+                << " tpot_ns=" << tpot_ns
+                << " token_rate_tokens=" << decode_tokens
+                << " token_rate_duration_ns=" << decode_total_ns
+                << " total_ns=" << run_total_ns << " pid=" << getpid() << '\n';
+    }
     log_memory("complete");
     std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
   }
@@ -2439,6 +2750,7 @@ class FullModelRunner {
   struct StepResult {
     std::vector<float> logits;
     int32_t argmax = 0;
+    uint64_t duration_ns = 0;
   };
 
   std::unique_ptr<KvCacheStore> make_cache() const {
@@ -2579,6 +2891,13 @@ class FullModelRunner {
     if (rows != (step == "prefill" ? config_.prefill_tokens : 1)) {
       fail("runtime step rows do not match its fixed QNN graph");
     }
+    PerformanceTimePoint step_started{};
+    QnnPerformance qnn_before;
+    if (options_.performance) {
+      step_started = PerformanceClock::now();
+      qnn_before = runtime->performance_stats();
+    }
+    AttentionPerformance attention_total;
     std::vector<float> hidden = embedding_rows(tokens);
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       const LayerConstants& constants = layer_constants_[layer];
@@ -2592,11 +2911,15 @@ class FullModelRunner {
                                                 std::to_string(layer), "k_proj");
       std::vector<float> value = runtime->execute(layer_graphs.v, normalized, step,
                                                   std::to_string(layer), "v_proj");
-      std::vector<float> context = turboquant_attention(
+      AttentionResult attention = turboquant_attention(
           std::move(query), std::move(key), value, constants, cache, step,
           options_.token_mode, &read_totals_, layer, rows,
           config_.query_heads, config_.kv_heads, config_.head_dim, position_start,
-          config_.rms_epsilon, config_.rope_theta);
+          config_.rms_epsilon, config_.rope_theta, options_.performance);
+      if (options_.performance) {
+        add_attention_performance(&attention_total, attention.performance);
+      }
+      std::vector<float> context = std::move(attention.output);
       std::vector<float> attention_output = runtime->execute(
           layer_graphs.o, context, step, std::to_string(layer), "o_proj");
       add_in_place(&hidden, attention_output);
@@ -2629,21 +2952,77 @@ class FullModelRunner {
         lm_graph, normalized, step, "lm_head", "lm_head");
     if (!all_finite(logits)) fail("LM head produced non-finite logits");
     const int32_t argmax = last_row_argmax(logits, rows);
-    const std::string relative = output_dir_relative_ + "/" + step + "_logits.f32";
-    write_f32(plan_.root() + "/" + relative, logits);
-    std::cout << "FULL_MODEL_LOGITS step=" << step << " rows=" << rows
-              << " vocab=" << config_.vocab_size << " finite=1 path=" << relative
-              << " pid=" << getpid() << '\n';
-    std::cout << "CORRECTNESS_LOGITS step=" << step << " rows=" << rows
-              << " vocab=" << config_.vocab_size << " finite=1 argmax=" << argmax
-              << " path=" << relative << " mode=" << cache->mode()
-              << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
-    std::cout << "TOKEN_PREDICTION step=" << step << " token=" << argmax
-              << " mode=" << cache->mode() << " token_mode=" << options_.token_mode
-              << " pid=" << getpid() << '\n';
-    return StepResult{std::move(logits), argmax};
+    uint64_t duration_ns = 0;
+    if (options_.performance) {
+      const PerformanceTimePoint step_finished = PerformanceClock::now();
+      duration_ns = elapsed_ns(step_started, step_finished, "Phase-7 inference step");
+      const QnnPerformance qnn = performance_delta(
+          runtime->performance_stats(), qnn_before);
+      const uint64_t expected_projection_calls = checked_mul_u64(
+          static_cast<uint64_t>(config_.layers), UINT64_C(4),
+          "Phase-7 projection calls");
+      const uint64_t expected_mlp_calls = checked_mul_u64(
+          static_cast<uint64_t>(config_.layers), UINT64_C(3),
+          "Phase-7 MLP calls");
+      if (qnn.projection.calls != expected_projection_calls ||
+          qnn.mlp.calls != expected_mlp_calls || qnn.lm_head.calls != 1 ||
+          attention_total.calls != static_cast<uint64_t>(config_.layers)) {
+        fail("Phase-7 step aggregate call count differs from the decoder plan");
+      }
+      std::cout << "PHASE7_STEP step=" << step << " rows=" << rows
+                << " duration_ns=" << duration_ns
+                << " projection_calls=" << qnn.projection.calls
+                << " projection_prepare_ns=" << qnn.projection.prepare_ns
+                << " projection_execute_ns=" << qnn.projection.execute_ns
+                << " projection_recover_ns=" << qnn.projection.recover_ns
+                << " projection_native_input_bytes="
+                << qnn.projection.native_input_bytes
+                << " projection_native_output_bytes="
+                << qnn.projection.native_output_bytes
+                << " mlp_calls=" << qnn.mlp.calls
+                << " mlp_prepare_ns=" << qnn.mlp.prepare_ns
+                << " mlp_execute_ns=" << qnn.mlp.execute_ns
+                << " mlp_recover_ns=" << qnn.mlp.recover_ns
+                << " mlp_native_input_bytes=" << qnn.mlp.native_input_bytes
+                << " mlp_native_output_bytes=" << qnn.mlp.native_output_bytes
+                << " lm_head_calls=" << qnn.lm_head.calls
+                << " lm_head_prepare_ns=" << qnn.lm_head.prepare_ns
+                << " lm_head_execute_ns=" << qnn.lm_head.execute_ns
+                << " lm_head_recover_ns=" << qnn.lm_head.recover_ns
+                << " lm_head_native_input_bytes=" << qnn.lm_head.native_input_bytes
+                << " lm_head_native_output_bytes=" << qnn.lm_head.native_output_bytes
+                << " cpu_attention_calls=" << attention_total.calls
+                << " cpu_attention_qk_norm_rope_ns="
+                << attention_total.qk_norm_rope_ns
+                << " cpu_attention_score_key_ns=" << attention_total.score_key_ns
+                << " cpu_attention_value_ns=" << attention_total.value_ns
+                << " cpu_attention_append_ns=" << attention_total.append_ns
+                << " cpu_attention_commit_ns=" << attention_total.commit_ns
+                << " cpu_attention_total_ns=" << attention_total.total_ns
+                << " cpu_attention_logical_read_bytes="
+                << attention_total.logical_read_bytes
+                << " cpu_attention_logical_append_bytes="
+                << attention_total.logical_append_bytes << " pid=" << getpid() << '\n';
+    }
+    if (!options_.performance) {
+      const std::string relative = output_dir_relative_ + "/" + step + "_logits.f32";
+      write_f32(plan_.root() + "/" + relative, logits);
+      std::cout << "FULL_MODEL_LOGITS step=" << step << " rows=" << rows
+                << " vocab=" << config_.vocab_size << " finite=1 path=" << relative
+                << " pid=" << getpid() << '\n';
+      std::cout << "CORRECTNESS_LOGITS step=" << step << " rows=" << rows
+                << " vocab=" << config_.vocab_size << " finite=1 argmax=" << argmax
+                << " path=" << relative << " mode=" << cache->mode()
+                << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+      std::cout << "TOKEN_PREDICTION step=" << step << " token=" << argmax
+                << " mode=" << cache->mode() << " token_mode=" << options_.token_mode
+                << " pid=" << getpid() << '\n';
+    }
+    return StepResult{std::move(logits), argmax, duration_ns};
   }
 
+  PerformanceTimePoint main_started_;
+  PerformanceTimePoint assets_resident_;
   Plan plan_;
   ModelConfig config_;
   std::string backend_path_;
@@ -2673,12 +3052,14 @@ void usage() {
                "[--backend libQnnHtp.so] [--system libQnnSystem.so] "
                "[--kv-mode fp16|tq4-lm-wht] [--token-mode teacher|greedy] "
                "[--decode-steps N] [--input-ids PATH] [--output-dir RELATIVE] "
-               "[--cache-path RELATIVE] [--dump-intermediates 0|1]\n";
+               "[--cache-path RELATIVE] [--dump-intermediates 0|1] "
+               "[--performance 0|1]\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  const PerformanceTimePoint main_started = PerformanceClock::now();
   try {
     const CliArgs args = parse_cli(argc, argv);
     const std::string plan_path = require_cli(args, "plan");
@@ -2692,13 +3073,14 @@ int main(int argc, char** argv) {
     const std::unordered_set<std::string> allowed = {
         "plan",          "backend",      "system",       "kv-mode",
         "token-mode",    "decode-steps", "input-ids",    "output-dir",
-        "cache-path",    "dump-intermediates"};
+        "cache-path",    "dump-intermediates", "performance"};
     for (const auto& argument : args) {
       if (allowed.find(argument.first) == allowed.end()) {
         fail("unknown CLI argument --" + argument.first);
       }
     }
-    FullModelRunner runner(plan_path, backend, system, read_runner_options(args));
+    FullModelRunner runner(plan_path, backend, system, read_runner_options(args),
+                           main_started);
     runner.run();
     return 0;
   } catch (const std::exception& error) {

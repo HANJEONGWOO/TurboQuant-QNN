@@ -1,0 +1,563 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from turboquant_qnn.phase2.performance import (
+    PHASE7_ATTENTION_CALLS_PER_STEP,
+    PHASE7_HTP_CALLS_PER_STEP,
+    PHASE7_SCHEMA_CONTRACT,
+    aggregate_performance_runs,
+    nearest_rank,
+    parse_performance_log,
+    validate_performance_metrics,
+    validate_performance_run,
+)
+
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _manifest(prefill_tokens: int = 16) -> dict[str, object]:
+    model = {
+        "num_hidden_layers": 28,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "vocab_size": 151936,
+    }
+    graphs: dict[str, object] = {}
+    dimensions = {
+        "q_proj": (2048, 2048),
+        "k_proj": (2048, 1024),
+        "v_proj": (2048, 1024),
+        "o_proj": (2048, 2048),
+        "gate_proj": (2048, 6144),
+        "up_proj": (2048, 6144),
+        "down_proj": (6144, 2048),
+    }
+    for shape, rows in (("prefill", prefill_tokens), ("decode", 1)):
+        for layer in range(28):
+            for op, (input_features, output_features) in dimensions.items():
+                graphs[f"{shape}/layers/{layer:03d}/{op}"] = {
+                    "input_dimensions": [rows, input_features],
+                    "output_dimensions": [rows, output_features],
+                }
+        graphs[f"{shape}/lm_head"] = {
+            "input_dimensions": [rows, model["hidden_size"]],
+            "output_dimensions": [rows, model["vocab_size"]],
+        }
+    return {"model": model, "graphs": graphs}
+
+
+def _native_bytes(
+    manifest: dict[str, object], shape: str, group: str
+) -> tuple[int, int]:
+    names = {
+        "projection": ("q_proj", "k_proj", "v_proj", "o_proj"),
+        "mlp": ("gate_proj", "up_proj", "down_proj"),
+    }
+    if group == "lm_head":
+        graphs = [manifest["graphs"][f"{shape}/lm_head"]]
+    else:
+        graphs = [
+            manifest["graphs"][f"{shape}/layers/{layer:03d}/{op}"]
+            for layer in range(28)
+            for op in names[group]
+        ]
+    return (
+        sum(math.prod(graph["input_dimensions"]) * 2 for graph in graphs),
+        sum(math.prod(graph["output_dimensions"]) * 2 for graph in graphs),
+    )
+
+
+def _line(prefix: str, fields: list[tuple[str, object]]) -> str:
+    return prefix + " " + " ".join(f"{key}={value}" for key, value in fields)
+
+
+def _performance_log(
+    manifest: dict[str, object],
+    *,
+    pid: int = 4321,
+    policy: str = "tq4-lm-wht",
+    decode_steps: int = 8,
+    duration_offset: int = 0,
+) -> str:
+    prefill = 16
+    output_dir = "outputs/performance"
+    cache_path = "cache/performance.bin"
+    lines = [
+        f"FULL_MODEL_PID pid={pid}",
+        f"FULL_MODEL_MODE kv_mode={policy} token_mode=greedy decode_steps={decode_steps} "
+        f"dump_intermediates=0 input_ids=performance_input.i32 output_dir={output_dir} "
+        f"cache_path={cache_path} pid={pid}",
+        _line(
+            "PHASE7_MODE",
+            [
+                ("performance", 1),
+                ("clock", "steady_clock"),
+                ("unit", "ns"),
+                ("prefill_tokens", prefill),
+                ("decode_steps", decode_steps),
+                ("kv_mode", policy),
+                ("token_mode", "greedy"),
+                ("pid", pid),
+            ],
+        ),
+        _line(
+            "PHASE7_MODEL_LOAD",
+            [
+                ("main_to_assets_resident_ns", 100),
+                ("resident_touch_ns", 200),
+                ("qnn_init_ns", 300),
+                ("context_load_ns", 400),
+                ("inventory_ns", 500),
+                ("total_ns", 1500),
+                ("pid", pid),
+            ],
+        ),
+        f"FULL_MODEL_RSS phase=resident_vectors vm_size_kb=1000 rss_kb=500 "
+        f"hwm_kb=600 pid={pid}",
+        f"FULL_MODEL_RSS phase=qnn_contexts vm_size_kb=1200 rss_kb=700 "
+        f"hwm_kb=800 pid={pid}",
+    ]
+    vector_bytes = 256 if policy == "fp16" else 66
+    step_durations: list[int] = []
+    total_logical_read = 0
+    total_logical_append = 0
+    for index in range(1 + decode_steps):
+        name = "prefill" if index == 0 else f"decode_{index - 1:03d}"
+        shape = "prefill" if index == 0 else "decode"
+        rows = prefill if index == 0 else 1
+        prior = 0 if index == 0 else prefill + index - 1
+        logical_read = prior * 16 * 2 * vector_bytes * 28
+        logical_append = rows * 8 * 2 * vector_bytes * 28
+        total_logical_read += logical_read
+        total_logical_append += logical_append
+        projection_bytes = _native_bytes(manifest, shape, "projection")
+        mlp_bytes = _native_bytes(manifest, shape, "mlp")
+        lm_bytes = _native_bytes(manifest, shape, "lm_head")
+        duration = 10_000 + duration_offset + index * 100
+        step_durations.append(duration)
+        fields: list[tuple[str, object]] = [
+            ("step", name),
+            ("rows", rows),
+            ("duration_ns", duration),
+            ("projection_calls", 112),
+            ("projection_prepare_ns", 100),
+            ("projection_execute_ns", 200),
+            ("projection_recover_ns", 100),
+            ("projection_native_input_bytes", projection_bytes[0]),
+            ("projection_native_output_bytes", projection_bytes[1]),
+            ("mlp_calls", 84),
+            ("mlp_prepare_ns", 100),
+            ("mlp_execute_ns", 200),
+            ("mlp_recover_ns", 100),
+            ("mlp_native_input_bytes", mlp_bytes[0]),
+            ("mlp_native_output_bytes", mlp_bytes[1]),
+            ("lm_head_calls", 1),
+            ("lm_head_prepare_ns", 100),
+            ("lm_head_execute_ns", 200),
+            ("lm_head_recover_ns", 100),
+            ("lm_head_native_input_bytes", lm_bytes[0]),
+            ("lm_head_native_output_bytes", lm_bytes[1]),
+            ("cpu_attention_calls", 28),
+            ("cpu_attention_qk_norm_rope_ns", 10),
+            ("cpu_attention_score_key_ns", 20),
+            ("cpu_attention_value_ns", 30),
+            ("cpu_attention_append_ns", 40),
+            ("cpu_attention_commit_ns", 50),
+            # Five components sum to 150; total wall may include bookkeeping.
+            ("cpu_attention_total_ns", 175),
+            ("cpu_attention_logical_read_bytes", logical_read),
+            ("cpu_attention_logical_append_bytes", logical_append),
+            ("pid", pid),
+        ]
+        lines.append(_line("PHASE7_STEP", fields))
+    tokens = prefill + decode_steps
+    active = 28 * 8 * tokens * 2 * vector_bytes
+    reserved = active + 4096
+    lines.extend(
+        [
+            _line(
+                "PHASE7_KV_MEMORY",
+                [
+                    ("reserved_bytes", reserved),
+                    ("active_payload_bytes", active),
+                    ("logical_vector_bytes", vector_bytes),
+                    ("tokens", tokens),
+                    ("flush_ns", 900),
+                    ("pid", pid),
+                ],
+            ),
+            _line(
+                "PHASE7_TRANSFER_SCOPE",
+                [
+                    ("qnn_internal", "unobserved"),
+                    ("hardware_traffic", "unobserved"),
+                    ("pid", pid),
+                ],
+            ),
+        ]
+    )
+    decode_total = sum(step_durations[1:])
+    prior_vectors = sum((prefill + index) * 16 * 28 for index in range(decode_steps))
+    lines.append(
+        _line(
+            "PHASE7_RUN",
+            [
+                ("ttft_ns", step_durations[0]),
+                ("decode_tokens", decode_steps),
+                ("decode_total_ns", decode_total),
+                ("tpot_ns", decode_total // decode_steps),
+                ("token_rate_tokens", decode_steps),
+                ("token_rate_duration_ns", decode_total),
+                ("total_ns", sum(step_durations)),
+                ("pid", pid),
+            ],
+        )
+    )
+    lines.extend(
+        [
+            f"KV_CACHE_SUMMARY mode={policy} token_mode=greedy layers=28 tokens={tokens} "
+            f"bytes={reserved} prior_key_vectors={prior_vectors} "
+            f"prior_value_vectors={prior_vectors} "
+            f"prior_key_bytes={total_logical_read // 2} "
+            f"prior_value_bytes={total_logical_read // 2} path={cache_path} pid={pid}",
+            f"FULL_MODEL_RSS phase=complete vm_size_kb=1300 rss_kb=750 hwm_kb=900 pid={pid}",
+            # Unknown legacy output must be harmless to the Phase-7 namespace parser.
+            "QNN backend diagnostic: legacy line allowed",
+            f"FULL_MODEL_OK pid={pid}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _parse(manifest: dict[str, object], log: str) -> dict[str, object]:
+    return parse_performance_log(
+        manifest,
+        log,
+        policy="tq4-lm-wht",
+        token_mode="greedy",
+        decode_steps=8,
+        output_dir="outputs/performance",
+        cache_path="cache/performance.bin",
+    )
+
+
+def _provenance(run_count: int) -> dict[str, object]:
+    return {
+        "phase5_manifest_sha256": _hash("phase5"),
+        "phase5_manifest_canonical_sha256": _hash("phase5-canonical"),
+        "stage_provenance_sha256": _hash("stage-provenance"),
+        "stage_files_sha256": _hash("stage-files"),
+        "runner_source_sha256": _hash("runner-source"),
+        "runner_binary_sha256": _hash("runner-binary"),
+        "device": {
+            "product_model": "SM-S948N",
+            "soc_model": "SM8850",
+            "build_fingerprint": "samsung/e3qks/e3q:16/BP2A/test:user/release-keys",
+        },
+        "cold_process_runs": True,
+        "warmup_runs": 0,
+        "measured_runs": run_count,
+        "telemetry_sample_period_seconds": 1.0,
+        "telemetry_observer_effect": "adb shell sampler outside runner process",
+    }
+
+
+def _qualification(passed: bool = False) -> dict[str, object]:
+    return {
+        "phase6_metrics_sha256": _hash("phase6"),
+        "phase6_passed": passed,
+        "accuracy_qualified": passed,
+        "correctness_scope": "qwen3_1_7b_s26_end_to_end_correctness",
+        "benchmark_blocked": False,
+    }
+
+
+def _orchestrator() -> ModuleType:
+    path = Path(__file__).resolve().parents[1] / "scripts" / "phase2_performance.py"
+    spec = importlib.util.spec_from_file_location("phase2_performance_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _telemetry_rows(module: ModuleType) -> list[dict[str, object]]:
+    pid = 4321
+    start_ns = 100
+    sample = {
+        "schema_version": 1,
+        "kind": "sample",
+        "run_index": 0,
+        "sequence": 0,
+        "runner_pid": pid,
+        "device_uptime_seconds": 10.0,
+        "host_monotonic_ns": 110,
+        "collector_duration_ns": 5,
+        "battery": {
+            "usb_powered": False,
+            "status_raw": 2,
+            "level_raw": 50,
+            "voltage_mv_raw": 4000,
+            "temperature_tenths_c_raw": 300,
+            "current_now_ua_raw": -100,
+            "charge_counter_uah_raw": 1_000,
+        },
+        "thermal": {
+            "status": 0,
+            "hal_current": [
+                {"value_c": 30.0, "type": 0, "name": "CPU", "status": 0}
+            ],
+            "zones": [
+                {
+                    "zone": "thermal_zone0",
+                    "type": "cpu-0",
+                    "temp_millicelsius_raw": 30_000,
+                }
+            ],
+            "cdsp_cooling": [
+                {
+                    "device": "cooling_device0",
+                    "type": "cdsp",
+                    "cur_state": 0,
+                    "max_state": 10,
+                }
+            ],
+        },
+        "process_memory": {"vm_rss_kb": 100, "vm_hwm_kb": 200},
+        "cpu": {
+            "proc_stat": [1, 2, 3, 4],
+            "scaling_cur_freq_khz": {"policy0": 1_000_000},
+        },
+    }
+    return [
+        {
+            "schema_version": 1,
+            "kind": "metadata",
+            "run_index": 0,
+            "runner_pid": pid,
+            "sample_period_seconds": 1.0,
+            "observer_effect": module.OBSERVER_EFFECT,
+            "host_monotonic_start_ns": start_ns,
+        },
+        sample,
+        {
+            "schema_version": 1,
+            "kind": "end",
+            "run_index": 0,
+            "runner_pid": pid,
+            "runner_return_code": 0,
+            "sample_count": 1,
+            "host_monotonic_end_ns": 120,
+            "host_elapsed_ns": 20,
+        },
+    ]
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+
+
+def test_valid_single_process_run_parses_all_required_metrics():
+    manifest = _manifest()
+    run = _parse(manifest, _performance_log(manifest))
+
+    assert run["model_loads"] == 1
+    assert run["model_load"]["total_ns"] == 1500
+    assert [step["name"] for step in run["steps"]] == [
+        "prefill",
+        *(f"decode_{index:03d}" for index in range(8)),
+    ]
+    for step in run["steps"]:
+        assert (
+            step["projection"]["calls"]
+            + step["mlp"]["calls"]
+            + step["lm_head"]["calls"]
+        ) == PHASE7_HTP_CALLS_PER_STEP
+        assert step["cpu_attention"]["calls"] == PHASE7_ATTENTION_CALLS_PER_STEP
+    assert run["latency"]["ttft_ns"] == run["steps"][0]["duration_ns"]
+    assert run["latency"]["token_per_second"] > 0
+    assert run["transfer"]["qnn_internal"] == "unobserved"
+    assert run["kv"]["reserved_bytes"] > run["kv"]["active_payload_bytes"] > 0
+    assert run["memory"]["peak_vm_hwm_kb"] == 900
+    validate_performance_run(run)
+
+
+@pytest.mark.parametrize("mutation", ("missing", "duplicate", "negative"))
+def test_parser_rejects_missing_duplicate_and_negative_markers(mutation: str):
+    manifest = _manifest()
+    lines = _performance_log(manifest).splitlines()
+    index = next(i for i, line in enumerate(lines) if line.startswith("PHASE7_STEP "))
+    if mutation == "missing":
+        lines.pop(index)
+    elif mutation == "duplicate":
+        lines.insert(index, lines[index])
+    else:
+        lines[index] = lines[index].replace("duration_ns=10000", "duration_ns=-1", 1)
+    with pytest.raises((ValueError, RuntimeError)):
+        _parse(manifest, "\n".join(lines))
+
+
+def test_parser_rejects_wrong_counts_step_order_and_unknown_phase7_marker():
+    manifest = _manifest()
+    original = _performance_log(manifest)
+    with pytest.raises(RuntimeError, match="projection call"):
+        _parse(manifest, original.replace("projection_calls=112", "projection_calls=111", 1))
+
+    lines = original.splitlines()
+    indices = [i for i, line in enumerate(lines) if line.startswith("PHASE7_STEP ")]
+    lines[indices[0]], lines[indices[1]] = lines[indices[1]], lines[indices[0]]
+    with pytest.raises(RuntimeError, match="order/name"):
+        _parse(manifest, "\n".join(lines))
+
+    with pytest.raises(RuntimeError, match="unknown Phase-7"):
+        _parse(manifest, original + "\nPHASE7_POWER watts=1")
+
+
+def test_legacy_lines_are_allowed_but_completion_and_fallback_are_fail_closed():
+    manifest = _manifest()
+    log = _performance_log(manifest)
+    legacy = log.replace(
+        "QNN backend diagnostic: legacy line allowed",
+        "HTP_GRAPH step=prefill layer=0 op=q_proj graph=legacy pid=4321",
+    )
+    assert _parse(manifest, legacy)["completed"] is True
+    with pytest.raises(RuntimeError, match="FULL_MODEL_OK"):
+        _parse(manifest, log.replace("FULL_MODEL_OK pid=4321", ""))
+    with pytest.raises(RuntimeError, match="fallback"):
+        _parse(manifest, log + "\nHOST_FALLBACK")
+
+
+def test_nearest_rank_p50_p95_is_deterministic_and_rejects_invalid_inputs():
+    values = list(range(10, 101, 10))
+    assert nearest_rank(values, 0.50) == 50
+    assert nearest_rank(values, 0.95) == 100
+    with pytest.raises(ValueError):
+        nearest_rank([], 0.5)
+    with pytest.raises((TypeError, ValueError)):
+        nearest_rank([1, float("nan")], 0.5)
+
+
+def test_two_cold_runs_aggregate_pooled_tpot_components_and_false_qualification():
+    manifest = _manifest()
+    runs = [
+        _parse(manifest, _performance_log(manifest, pid=4321, duration_offset=0)),
+        _parse(manifest, _performance_log(manifest, pid=4322, duration_offset=1000)),
+    ]
+    metrics = aggregate_performance_runs(
+        runs,
+        provenance=_provenance(2),
+        qualification=_qualification(False),
+    )
+
+    pooled = [value for run in runs for value in run["latency"]["decode_step_ns"]]
+    assert metrics["aggregate"]["tpot_ns"]["count"] == 16
+    assert metrics["aggregate"]["tpot_ns"]["p50"] == nearest_rank(pooled, 0.50)
+    assert metrics["aggregate"]["tpot_ns"]["p95"] == nearest_rank(pooled, 0.95)
+    assert metrics["aggregate"]["token_per_second"] == pytest.approx(
+        len(pooled) * 1e9 / sum(pooled)
+    )
+    assert metrics["aggregate"]["htp_projection_execute_ns"]["count"] == 2
+    assert metrics["aggregate"]["cpu_attention_without_commit_ns"]["count"] == 2
+    assert metrics["qualification"]["accuracy_qualified"] is False
+    assert metrics["complete"] is True
+    validate_performance_metrics(metrics)
+
+    tampered = copy.deepcopy(metrics)
+    tampered["aggregate"]["ttft_ns"]["p50"] += 1
+    with pytest.raises(ValueError, match="aggregate"):
+        validate_performance_metrics(tampered)
+
+
+def test_bool_as_int_extra_schema_and_qualification_disagreement_are_rejected():
+    manifest = _manifest()
+    run = _parse(manifest, _performance_log(manifest))
+    broken = copy.deepcopy(run)
+    broken["pid"] = True
+    with pytest.raises(TypeError, match="bool"):
+        validate_performance_run(broken)
+    broken = copy.deepcopy(run)
+    broken["unexpected"] = 1
+    with pytest.raises(ValueError, match="fields differ"):
+        validate_performance_run(broken)
+
+    qualification = _qualification(False)
+    qualification["accuracy_qualified"] = True
+    with pytest.raises(ValueError, match="accuracy_qualified"):
+        aggregate_performance_runs(
+            [run, {**copy.deepcopy(run), "pid": 4322}],
+            provenance=_provenance(2),
+            qualification=qualification,
+        )
+
+
+def test_schema_contract_explicitly_contains_provenance_and_qualification():
+    assert PHASE7_SCHEMA_CONTRACT["schema_version"] == 1
+    assert "runner_binary_sha256" in PHASE7_SCHEMA_CONTRACT["provenance_fields"]
+    assert "accuracy_qualified" in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
+
+
+def test_orchestrator_runner_command_is_one_fresh_native_performance_process():
+    module = _orchestrator()
+    command, output_dir, cache_path = module._runner_command(
+        "/data/local/tmp/turboquant-phase2-full-model", 2, 8
+    )
+
+    assert command.count("exec ./phase2_full_model ") == 1
+    assert "--performance 1" in command
+    assert "--dump-intermediates 0" in command
+    assert "--kv-mode tq4-lm-wht --token-mode greedy" in command
+    assert "--decode-steps 8" in command
+    assert "rm -rf phase7/run_002" in command
+    assert output_dir == "phase7/run_002/outputs"
+    assert cache_path == "phase7/run_002/cache.bin"
+
+
+def test_orchestrator_telemetry_jsonl_accepts_exact_schema(tmp_path: Path):
+    module = _orchestrator()
+    path = tmp_path / "telemetry.jsonl"
+    _write_jsonl(path, _telemetry_rows(module))
+
+    samples, summary = module._read_telemetry(path, run_index=0, expected_pid=4321)
+
+    assert len(samples) == 1
+    assert summary["sample_count"] == 1
+    assert summary["observed_vm_hwm_kb_max"] == 200
+    assert summary["power_available"] is True
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ("boolean_period", "nested_extra", "non_monotonic_sample", "wrong_elapsed"),
+)
+def test_orchestrator_telemetry_jsonl_is_fail_closed(
+    tmp_path: Path, mutation: str
+):
+    module = _orchestrator()
+    rows = _telemetry_rows(module)
+    if mutation == "boolean_period":
+        rows[0]["sample_period_seconds"] = True
+    elif mutation == "nested_extra":
+        rows[1]["battery"]["unexpected"] = "must be rejected"
+    elif mutation == "non_monotonic_sample":
+        rows[1]["host_monotonic_ns"] = rows[0]["host_monotonic_start_ns"]
+    else:
+        rows[-1]["host_elapsed_ns"] = 19
+    path = tmp_path / f"{mutation}.jsonl"
+    _write_jsonl(path, rows)
+
+    with pytest.raises((TypeError, ValueError, RuntimeError)):
+        module._read_telemetry(path, run_index=0, expected_pid=4321)

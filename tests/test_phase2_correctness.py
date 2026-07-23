@@ -921,3 +921,33 @@ def test_remote_resume_removes_stale_reference_before_hash_verified_reuse(
     assert len(cleanup) == 1
     assert "reference/stale_logits.f32" in cleanup[0][1]
     assert pushed == [set()]
+
+
+def test_remote_cleanup_chunks_large_file_sets_for_windows_adb(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    commands: list[str] = []
+
+    def fake_adb(_adb: Path, *arguments: str, capture: bool = False):
+        del capture
+        assert arguments[0] == "shell"
+        commands.append(arguments[1])
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(correctness_script, "_adb", fake_adb)
+    paths = {
+        f"phase6/case/decode_000_layer_{index:03d}_hidden.f32"
+        for index in range(500)
+    }
+    correctness_script._remove_remote_files(
+        Path("/fake/adb.exe"), "/data/local/tmp/tq", paths
+    )
+
+    assert len(commands) > 1
+    assert all(len(command) <= 8192 for command in commands)
+    removed = {
+        token.removeprefix("./")
+        for command in commands
+        for token in command.split()[5:]
+    }
+    assert removed == paths

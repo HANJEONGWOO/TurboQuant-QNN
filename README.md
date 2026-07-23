@@ -1022,6 +1022,36 @@ FP16↔TurboQuant 상호 수치는 압축 영향 진단으로 별도 기록합�
 자세한 명령, artifact 계약과 실패 해석은
 [Phase 6 S26 end-to-end correctness 런북](docs/phase2_correctness.md)을 참고하세요.
 
+### Phase 7 — S26 실기기 성능 기준선
+
+Phase 5의 동일한 전체 모델 runtime을 S26에서 직접 반복 실행하여 model loading, TTFT,
+decode TPOT/token/s, CPU TurboQuant attention, HTP projection/MLP, 명시적인 QNN client-buffer
+준비·복원, KV reserved/active byte와 process peak RAM을 측정합니다. thermal telemetry도
+수집하지만 USB adb 연결 중 battery current는 전체 기기 전력이 아니므로 전력 수치로
+승인하지 않습니다.
+
+```bash
+source venv/bin/activate
+export PYTHONPATH="$PWD/src"
+
+python scripts/phase2_full_model.py stage \
+  --stage-dir /mnt/c/tq-full-model-stage --force
+python scripts/phase2_performance.py run \
+  --stage-dir /mnt/c/tq-full-model-stage \
+  --adb /mnt/c/adb/adb.exe \
+  --measured-runs 3 --decode-steps 8 --force
+python scripts/phase2_performance.py verify \
+  --stage-dir /mnt/c/tq-full-model-stage
+```
+
+QNN `graphExecute()` 내부의 DMA/FastRPC와 실제 bus traffic은 현재 API로 분리할 수 없으므로
+`unobserved`로 남기고, CPU 측 float32↔uFxp16 경계 시간과 논리 RAW payload만 별도
+보고합니다. Phase 6 gate가 실패한 상태에서 얻은 값은 `accuracy_qualified=false`인 잠정
+baseline이며, 성능 artifact의 `complete=true`를 정확도 통과로 해석하면 안 됩니다.
+
+자세한 프로토콜과 지표 정의는
+[Phase 7 S26 실기기 성능 런북](docs/phase2_performance.md)을 참고하세요.
+
 아래 블록을 **위에서 아래로 복사·실행**하면 예제 생성 → ONNX → QNN DLC 빌드 →
 양자화 → x86 검증 → 실기기(HTP) 실행까지 됩니다. 배경은
 [docs/phase2_device_bridge.md](docs/phase2_device_bridge.md).

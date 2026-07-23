@@ -520,6 +520,28 @@ def _push_groups(adb: Path, stage_dir: Path, remote_dir: str, paths: set[str]) -
         _adb(adb, "push", *local, remote_parent + "/")
 
 
+def _remove_remote_files(
+    adb: Path, remote_dir: str, paths: set[str], *, command_limit: int = 8192
+) -> None:
+    """Remove an exact file set without exceeding adb.exe's command-line limit."""
+
+    if not paths:
+        return
+    prefix = f"cd {shlex.quote(remote_dir)} && rm -f"
+    command = prefix
+    for relative in sorted(paths):
+        token = shlex.quote(f"./{relative}")
+        candidate = f"{command} {token}"
+        if len(candidate) > command_limit and command != prefix:
+            _adb(adb, "shell", command)
+            command = f"{prefix} {token}"
+        else:
+            command = candidate
+        if len(command) > command_limit:
+            raise ValueError(f"remote cleanup path exceeds the command limit: {relative}")
+    _adb(adb, "shell", command)
+
+
 def _deploy_stage(
     adb: Path,
     stage_dir: Path,
@@ -545,10 +567,7 @@ def _deploy_stage(
     inventory = _remote_inventory(adb, remote_dir)
     unexpected = inventory - set(files)
     if unexpected:
-        command = f"cd {quoted} && rm -f " + " ".join(
-            shlex.quote(f"./{path}") for path in sorted(unexpected)
-        )
-        _adb(adb, "shell", command)
+        _remove_remote_files(adb, remote_dir, unexpected)
         _adb(
             adb,
             "shell",
