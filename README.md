@@ -12,8 +12,9 @@ reference cache를 연결할 수 있지만, 현재 프로젝트 로드맵의 1�
 > [`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
 > 저장했습니다.
 
-CPU reference는 TurboQuant Algorithm 1을 따릅니다. 또한 향후 HTP custom
-operation으로 옮기기 쉬운 signed Walsh-Hadamard 변형도 포함합니다.
+CPU reference는 TurboQuant Algorithm 1을 따르며, Algorithm 2에서 제안한
+QJL residual correction의 orthogonal 변형도 제공합니다. 또한 향후 HTP custom
+operation으로 옮기기 쉬운 signed Walsh-Hadamard 변형을 포함합니다.
 
 ## TurboQuant Algorithm 1
 
@@ -96,6 +97,113 @@ rate를 얻는 것이 논문의 핵심입니다.
 자세한 이론과 pseudocode는 [TurboQuant 논문의 Section 3.1](https://arxiv.org/html/2504.19874#S3.SS1)을
 참고합니다.
 
+## TurboQuant Algorithm 2와 QJL
+
+Algorithm 1이 원본 vector의 reconstruction MSE를 줄이는 데 초점을 맞춘다면,
+Algorithm 2인 **Inner-product Optimal TurboQuant**는 query `q`와 원본 vector
+`x` 사이의 inner product를 보존하는 것이 목적입니다. Algorithm 2 전체가
+QJL인 것은 아니며, **Algorithm 1의 저비트 MSE quantization과 1-bit QJL
+residual correction을 결합한 two-stage algorithm**입니다.
+
+| 구분 | Algorithm 1 | Algorithm 2 |
+| --- | --- | --- |
+| 최적화 목표 | `x`와 `x_hat`의 reconstruction MSE | `dot(q, x)`의 낮은 bias와 IP error |
+| 전체 bit 수 | coordinate당 `b` bit | MSE stage에 `b-1` bit, QJL residual에 1 bit |
+| 주요 저장값 | `b`-bit centroid index | `(b-1)`-bit centroid index와 1-bit QJL sign |
+| 추가 scalar | 원본 vector norm | 원본 vector norm과 residual norm |
+| 현재 대표 mode | `tq4-lm` | `tq4-lm-qjl` |
+
+### 논문의 Algorithm 2
+
+목표 bit-width가 `b`이면 먼저 Algorithm 1을 `b-1` bit로 적용하고, 첫 번째
+복원값 `u0`와 residual `r`을 구합니다.
+
+```text
+gamma = ||x||2
+u     = x / gamma
+u0    = DeQuant_MSE(Quant_MSE(u, bits=b-1))
+r     = u - u0
+rho   = ||r||2
+```
+
+이후 i.i.d. Gaussian random projection matrix `S`로 정규화한 residual을
+투영하고 부호만 저장합니다. `m=d`이면 vector coordinate마다 QJL sign 1 bit가
+추가됩니다.
+
+```text
+z       = sign((r / rho) @ S^T)
+payload = MSE indices + packed(z) + FP16(gamma) + FP16(rho)
+```
+
+논문의 Gaussian QJL estimator를 row-vector 표기로 쓰면 residual 복원은 다음과
+같습니다.
+
+```text
+r_hat = (sqrt(pi/2) / d) * rho * (z @ S)
+u_hat = u0 + r_hat
+x_hat = gamma * u_hat
+```
+
+```mermaid
+flowchart LR
+    U["단위 vector u"] --> A1["Algorithm 1<br/>(b-1)-bit MSE quantization"]
+    A1 --> U0["1차 복원 u0"]
+    U --> RES["residual<br/>r = u - u0"]
+    U0 --> RES
+    RES --> RN["residual norm<br/>rho = ||r||2"]
+    RES --> QJL["Gaussian projection + sign<br/>1-bit QJL"]
+    RN --> QJL
+    U0 --> SUM["u_hat = u0 + r_hat"]
+    QJL --> SUM
+    SUM --> SCALE["x_hat = gamma * u_hat"]
+```
+
+QJL의 이론적 목적은 reconstruction MSE 자체를 최소화하는 것이 아닙니다.
+Gaussian projection randomness에 대한 기댓값에서 inner product estimator가
+unbiased하도록 만드는 것이 핵심입니다.
+
+```text
+E[dot(q, x_hat)] = dot(q, x)
+```
+
+따라서 Algorithm 2가 Algorithm 1보다 항상 reconstruction MSE나 cosine
+similarity에서 좋아야 하는 것은 아닙니다. 실제 attention에서는 inner product
+뒤에 scaling과 softmax가 이어지므로 IP bias, IP variance, perplexity 및 생성
+품질을 함께 확인해야 합니다.
+
+### 현재 `tq4-lm-qjl`: orthogonal QJL 변형
+
+현재 구현은 Algorithm 2의 two-stage 구조와 3-bit MSE + 1-bit residual bit
+budget을 유지하지만, 논문의 i.i.d. Gaussian estimator를 그대로 사용하지
+않습니다. `turboquant_plus` 구현 방향에 맞춰 다음 세 가지를 적용합니다.
+
+| 항목 | 논문의 Algorithm 2 | 현재 `tq4-lm-qjl` |
+| --- | --- | --- |
+| QJL projection | i.i.d. Gaussian matrix | Gaussian matrix를 QR 분해한 orthogonal matrix |
+| residual 복원 계수 | `sqrt(pi/2) / d` | `sqrt(pi/2) / sqrt(d)` |
+| KV 적용 정책 | quantize할 vector에 동일 알고리즘 적용 | K만 QJL, V는 4-bit Lloyd-Max MSE-only |
+
+현재 K residual 복원식은 다음과 같습니다.
+
+```text
+r_hat = (sqrt(pi/2) / sqrt(d)) * rho * (z @ S_orthogonal)
+u_hat = u0 + r_hat
+```
+
+`head_dim=128`에서 K vector는 3-bit index 48 B, QJL sign 16 B,
+원본/residual FP16 norm 4 B로 총 68 B를 사용합니다. V vector는 QJL 없이
+4-bit index 64 B와 FP16 norm 2 B로 총 66 B를 사용합니다. 따라서 K/V 한 쌍은
+134 B입니다.
+
+이 orthogonal QJL 경로는 Algorithm 2에서 파생된 저분산 변형이며, 논문의
+i.i.d. Gaussian unbiased estimator와 수학적으로 완전히 동일한 구현이라고
+간주하지 않습니다. 현재는 production 기본값이 아니라 QJL 비교 실험을 위한
+mode이며, 실제 1.7B perplexity는 아래 결과표에 별도로 기록합니다.
+
+자세한 원 논문 이론과 pseudocode는
+[TurboQuant 논문의 Section 3.2](https://arxiv.org/html/2504.19874#S3.SS2)를
+참고합니다.
+
 ## TurboQuant가 KV vector를 저장하는 방법
 
 Transformer는 token마다 attention의 Key와 Value를 KV cache에 저장합니다.
@@ -133,12 +241,17 @@ coordinate가 비슷한 분포를 갖게 합니다. Quantizer는 회전된 각 c
 Walsh-Hadamard rotation입니다. `tq2-4`는 regular/outlier split마다 독립적인
 R.R.을 사용합니다.
 
-| Preset | Rotation | Index 구성 | vector별 부가 정보 | 주 용도 |
-| --- | :---: | --- | --- | --- |
-| `fp16` | — | 없음 | 없음 | 정확도 및 메모리 baseline |
-| `tq4-lm` | R.R. | 4-bit Lloyd-Max | FP16 norm 1개 | 논문에 가까운 MSE reference |
-| `tq4-lm-wht` | WHT | 4-bit Lloyd-Max | FP16 norm 1개 | WHT + Lloyd-Max Phase 2 후보 |
-| `tq2-4` | R.R. | regular 2-bit, outlier channel 4-bit | FP16 norm 2개 | channel mixed-precision 실험 |
+| Preset | Rotation | QJL | Index 구성 | vector별 부가 정보 | 주 용도 |
+| --- | :---: | :---: | --- | --- | --- |
+| `fp16` | — | X | 없음 | 없음 | 정확도 및 메모리 baseline |
+| `tq4-lm` | R.R. | X | 4-bit Lloyd-Max | FP16 norm 1개 | 논문에 가까운 MSE reference |
+| `tq4-lm-wht` | WHT | X | 4-bit Lloyd-Max | FP16 norm 1개 | WHT + Lloyd-Max Phase 2 후보 |
+| `tq2-4` | R.R. | X | regular 2-bit, outlier channel 4-bit | FP16 norm 2개 | channel mixed-precision 실험 |
+| `tq4-lm-qjl` | R.R. | O (K only) | K: 3-bit Lloyd-Max + 1-bit QJL, V: 4-bit Lloyd-Max | K: FP16 norm 2개, V: FP16 norm 1개 | orthogonal QJL 품질 검증 |
+
+현재 `tq4-lm-qjl`은 K에만 별도의 orthogonal QJL projection과
+`sqrt(pi/2) / sqrt(d)` 복원 계수를 적용합니다. V는 QJL을 사용하지 않고 전체
+4 bit를 Lloyd-Max MSE quantization에 사용합니다.
 
 `tq4-uniform`은 signed WHT, norm 분리, 4-bit uniform scalar quantization을
 수행하지만 Lloyd-Max 기반 TurboQuant mode는 아닙니다. 따라서 아래
@@ -612,10 +725,13 @@ global threshold를 넣지 않습니다.
 타깃 크기인 `Qwen/Qwen3-4B`(약 4.02B)와 `Qwen/Qwen3-1.7B`(약 1.72B)를 8B와
 **동일한 조건**(BF16/CUDA SDPA, WikiText-2 raw test split revision
 `b08601e04326c79dfdd32d625aee71d232d685c3`의 처음 1,024 token, 128-token chunk,
-FP32 loss)으로 측정했습니다. 전체 report와 model/dataset/token hash는
+FP32 loss)으로 측정했습니다. 기존 baseline의 전체 report와
+model/dataset/token hash는
 [`benchmarks/qwen3-4b-wikitext2.json`](benchmarks/qwen3-4b-wikitext2.json)와
 [`benchmarks/qwen3-1.7b-wikitext2.json`](benchmarks/qwen3-1.7b-wikitext2.json)에
-보존했습니다. RTX 3090 peak CUDA reservation은 4B 7.78 GiB, 1.7B 4.10 GiB였습니다.
+보존했습니다. 1.7B QJL 결과는 같은 입력과 평가 조건으로 현재 구현을 별도
+재측정했습니다. RTX 3090 peak CUDA reservation은 4B 7.78 GiB,
+1.7B 4.10 GiB였습니다.
 
 세 표의 `Rotation` 표기는 위 mode 표와 같습니다. `tq4-uniform`은
 non-TurboQuant ablation이므로 이 주 결과표들에는 포함하지 않습니다.
@@ -631,12 +747,19 @@ non-TurboQuant ablation이므로 이 주 결과표들에는 포함하지 않습�
 
 **Qwen3-1.7B** (revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`, fp16 PPL 10.74)
 
-| Mode | Rotation | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
-| --- | :---: | ---: | ---: | ---: | ---: |
-| `fp16` | — | 10.74 | 0.00% | 111.89 | 0.00% |
-| `tq4-lm` | R.R. | 12.71 | +18.39% | 28.85 | 74.22% |
-| `tq4-lm-wht` (Phase 2 후보) | WHT | 11.78 | +9.65% | 28.85 | 74.22% |
-| `tq2-4` | R.R. | 11.96 | +11.35% | 19.23 | **82.81%** |
+| Mode | Rotation | QJL | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: |
+| `fp16` | — | X | 10.74 | 0.00% | 111.89 | 0.00% |
+| `tq4-lm` | R.R. | X | 12.71 | +18.39% | 28.85 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 11.78 | +9.65% | 28.85 | 74.22% |
+| `tq2-4` | R.R. | X | 11.96 | +11.35% | 19.23 | **82.81%** |
+| `tq4-lm-qjl` | R.R. | O (K only) | 33.56 | +212.52% | 29.28 | 73.83% |
+
+QJL 행은 token SHA-256
+`ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f`,
+평가 source SHA-256
+`095cd83771764aa447386ff534e95a1a4986ec59820488ebaaeb1b6a3b0cd3da`에서
+측정한 현재 구현 결과입니다.
 
 이 배포 타깃 측정에서 관찰되는 핵심은 다음과 같습니다.
 
@@ -644,8 +767,12 @@ non-TurboQuant ablation이므로 이 주 결과표들에는 포함하지 않습�
   모델이 작아질수록 단조 악화합니다(`tq4-lm`: 8B −0.22% → 4B +6.50% →
   1.7B +18.39% → historical 0.6B +113.02%).
 - **표시된 mode를 10% 기준으로 보면**, 4B에서는 `tq2-4`(+12.92%)가,
-  1.7B에서는 `tq4-lm`(+18.39%)과 `tq2-4`(+11.35%)가 기준을 넘습니다.
-  `tq4-lm-wht`는 4B와 1.7B에서 모두 10% 이내입니다.
+  1.7B에서는 `tq4-lm`(+18.39%), `tq2-4`(+11.35%) 및
+  `tq4-lm-qjl`(+212.52%)이 기준을 넘습니다. `tq4-lm-wht`는 4B와
+  1.7B에서 모두 10% 이내입니다.
+- **현재 QJL 구현은 품질 기준을 통과하지 못합니다.** K에만 orthogonal QJL을
+  적용하고 V를 4-bit MSE-only로 유지한 결과도 1.7B PPL이 33.56이므로,
+  현재는 배포 후보가 아니라 QJL 실험·검증 mode로 봐야 합니다.
 - **codebook 효과가 배포 크기에서 극적입니다.** 주 결과표 밖의 non-TurboQuant
   ablation과 비교하면, 1.7B에서 동일 WHT rotation 위의
   `tq4-lm-wht`(Lloyd-Max, +9.65%)와 `tq4-uniform`(uniform, +73.68%) 차이가 큽니다.
@@ -663,7 +790,8 @@ non-TurboQuant ablation이므로 이 주 결과표들에는 포함하지 않습�
 정리하면 8B 결과는 알고리즘 정확성의 상한 검증이고, 실제 배포 타깃(1.7B/3–4B)에서
 near-lossless를 얻으려면 비대칭 K/V 정책(K bit 상향 + token-0 sink + outlier 채널
 보호)과 WHT + Lloyd-Max codebook 조합이 필요합니다. 위 표의 대칭 preset run은 그
-조합을 포함하지 않습니다.
+조합을 포함하지 않습니다. QJL 행은 K-only QJL/V MSE-only 비대칭 정책이지만,
+이 측정에서는 near-lossless 품질을 달성하지 못했습니다.
 
 ### Qwen3-8B CUDA smoke
 

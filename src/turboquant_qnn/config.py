@@ -87,7 +87,8 @@ _PRESETS: dict[str, QuantizationConfig] = {
         high_bits=4,
     ),
     # Matched Algorithm 1 control for tq4-lm-qjl: the same 3-bit MSE stage,
-    # without the additional 1-bit QJL residual correction.
+    # without the additional 1-bit QJL residual correction. In a named cache
+    # policy, tq4-lm-qjl applies to K while V uses the full 4-bit MSE preset.
     "tq3-lm": QuantizationConfig(
         scheme="turbo", bits=3, codebook="lloyd-max", rotation="dense"
     ),

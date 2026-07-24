@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
@@ -8,7 +9,7 @@ import torch
 import torch.nn.functional as functional
 
 from turboquant_qnn import build_quantizer, preset, reconstruction_metrics
-from turboquant_qnn.quantizer import MixedPrecisionQuantizer, PackedQuantizedTensor
+from turboquant_qnn.quantizer import MixedPrecisionQuantizer, PackedQuantizedTensor, QJL
 from turboquant_qnn.rotations import SignedHadamardRotation
 
 
@@ -136,6 +137,42 @@ class QuantizerTest(unittest.TestCase):
         self.assertIsNotNone(compressed.residual_norms)
         reconstructed = quantizer.dequantize(compressed)
         self.assertTrue(torch.isfinite(reconstructed).all())
+
+    def test_qjl_projection_is_deterministic_orthogonal_and_correctly_scaled(self) -> None:
+        dimension = 32
+        qjl = QJL(dimension, seed=123)
+        repeated = QJL(dimension, seed=123)
+        identity = torch.eye(dimension)
+
+        self.assertTrue(torch.equal(qjl.projection, repeated.projection))
+        self.assertEqual(qjl.projection.dtype, torch.float32)
+        self.assertEqual(qjl.projection.device.type, "cpu")
+        self.assertTrue(qjl.projection.is_contiguous())
+        self.assertTrue(
+            torch.allclose(
+                qjl.projection @ qjl.projection.T,
+                identity,
+                atol=2e-5,
+                rtol=2e-5,
+            )
+        )
+        zero = qjl.reconstruct(torch.ones(1, dimension, dtype=torch.bool), torch.zeros(1, 1))
+        self.assertTrue(torch.equal(zero, torch.zeros_like(zero)))
+
+        vectors = functional.normalize(
+            torch.randn(8, dimension, generator=torch.Generator().manual_seed(124)),
+            dim=-1,
+        )
+        reconstructed = qjl.reconstruct(qjl.signs(vectors), torch.ones(8, 1))
+        expected_norm = torch.full((8,), math.sqrt(math.pi / 2.0))
+        self.assertTrue(
+            torch.allclose(
+                torch.linalg.vector_norm(reconstructed, dim=-1),
+                expected_norm,
+                atol=2e-5,
+                rtol=2e-5,
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Iterator
 
 import torch
@@ -62,11 +62,28 @@ class KVCachePolicy:
     def symmetric(cls, quantization: QuantizationConfig) -> KVCachePolicy:
         return cls(key_quantization=quantization, value_quantization=quantization)
 
+    @classmethod
+    def for_quantization(cls, quantization: QuantizationConfig) -> KVCachePolicy:
+        """Build the default objective-aware cache policy for one quantizer config."""
+
+        if not quantization.qjl:
+            return cls.symmetric(quantization)
+        return cls(
+            key_quantization=quantization,
+            value_quantization=replace(quantization, qjl=False),
+        )
+
 
 def cache_policy(name: str) -> KVCachePolicy:
-    """Resolve a quantizer preset as a symmetric K/V cache policy."""
+    """Resolve a preset into the default objective-aware K/V cache policy.
 
-    return KVCachePolicy.symmetric(preset(name))
+    QJL targets the query/key inner product, so QJL presets reserve their
+    residual sign bit for keys. Values retain the same total bit width but use
+    every index bit for the MSE stage. Explicit ``KVCachePolicy`` instances can
+    still request any K/V combination, including symmetric QJL experiments.
+    """
+
+    return KVCachePolicy.for_quantization(preset(name))
 
 
 def cache_policy_names() -> tuple[str, ...]:
@@ -276,7 +293,9 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         super().__init__()
         self.head_dim = head_dim
         self.policy = (
-            KVCachePolicy.symmetric(config) if isinstance(config, QuantizationConfig) else config
+            KVCachePolicy.for_quantization(config)
+            if isinstance(config, QuantizationConfig)
+            else config
         )
         # Keep the legacy attribute for callers that inspect symmetric layers.
         self.config = self.policy.key_quantization
@@ -497,7 +516,7 @@ class TurboQuantCache(Cache):
         text_config = model_config.get_text_config(decoder=True)
         _require_full_attention(text_config)
         policy = (
-            KVCachePolicy.symmetric(quantization)
+            KVCachePolicy.for_quantization(quantization)
             if isinstance(quantization, QuantizationConfig)
             else quantization
         )
@@ -544,14 +563,18 @@ class TurboQuantCache(Cache):
     def exact_payload_nbytes(self) -> int:
         return sum(layer.exact_payload_nbytes for layer in self.layers)
 
-    def storage_summary(self) -> dict[str, int | float | str]:
+    def storage_summary(self) -> dict[str, bool | int | float | str]:
         key_bits = self.policy.key_quantization.effective_bits(self.head_dim)
         value_bits = self.policy.value_quantization.effective_bits(self.head_dim)
         symmetric = self.policy.key_quantization == self.policy.value_quantization
+        uses_qjl = self.policy.key_quantization.qjl or self.policy.value_quantization.qjl
         return {
             "scheme": self.quantization.scheme if symmetric else "asymmetric",
             "key_scheme": self.policy.key_quantization.scheme,
             "value_scheme": self.policy.value_quantization.scheme,
+            "key_qjl": self.policy.key_quantization.qjl,
+            "value_qjl": self.policy.value_quantization.qjl,
+            "qjl_projection": "orthogonal" if uses_qjl else "none",
             "sequence_length": self.get_seq_length(),
             "payload_bytes": self.payload_nbytes,
             "exact_payload_bytes": self.exact_payload_nbytes,

@@ -68,14 +68,14 @@ class HuggingFaceCacheTest(unittest.TestCase):
         )
 
     def _run_two_steps(self, mode: str):
-        cache = TurboQuantCache(self.config, preset(mode))
+        cache = TurboQuantCache(self.config, cache_policy(mode))
         with torch.inference_mode():
             first = self.model(input_ids=self.prompt, past_key_values=cache, use_cache=True)
             second = self.model(input_ids=self.next_token, past_key_values=cache, use_cache=True)
         return cache, first, second
 
     def _run_qwen_stream(self, mode: str):
-        cache = TurboQuantCache(self.qwen_config, preset(mode))
+        cache = TurboQuantCache(self.qwen_config, cache_policy(mode))
         logits = []
         with torch.inference_mode():
             for position in range(self.quality_tokens.shape[1] - 1):
@@ -253,13 +253,59 @@ class HuggingFaceCacheTest(unittest.TestCase):
         layer.reorder_cache(torch.tensor([0, 0]))
         self.assertEqual(layer.batch_size, 2)
 
-    def test_named_cache_modes_are_quantizer_presets_only(self) -> None:
+    def test_named_cache_modes_use_objective_aware_qjl_policy(self) -> None:
         self.assertEqual(cache_policy_names(), preset_names())
         for name in preset_names():
             with self.subTest(name=name):
                 policy = cache_policy(name)
                 self.assertEqual(policy.key_quantization, preset(name))
-                self.assertEqual(policy.value_quantization, preset(name))
+                expected_value = preset("tq4-lm") if name == "tq4-lm-qjl" else preset(name)
+                self.assertEqual(policy.value_quantization, expected_value)
+
+    def test_named_qjl_policy_packs_qjl_for_keys_and_full_mse_for_values(self) -> None:
+        policy = cache_policy("tq4-lm-qjl")
+        layer = TurboQuantCacheLayer(head_dim=128, config=policy, layer_idx=0)
+        cache = TurboQuantCache(self.qwen_config, policy)
+
+        self.assertEqual(layer.key_quantizer.mse_bits, 3)
+        self.assertIsNotNone(layer.key_quantizer.qjl)
+        self.assertEqual(layer.value_quantizer.mse_bits, 4)
+        self.assertIsNone(layer.value_quantizer.qjl)
+        summary = cache.storage_summary()
+        self.assertEqual(summary["scheme"], "asymmetric")
+        self.assertTrue(summary["key_qjl"])
+        self.assertFalse(summary["value_qjl"])
+        self.assertEqual(summary["qjl_projection"], "orthogonal")
+
+        states = torch.randn(1, 1, 1, 128, generator=torch.Generator().manual_seed(31))
+        layer.append(states, states)
+        key_payload = layer._key_stream.compressed_chunks[0]
+        value_payload = layer._value_stream.compressed_chunks[0]
+
+        self.assertEqual(key_payload.payload_nbytes, 68)
+        self.assertIsNotNone(key_payload.packed_qjl_signs)
+        self.assertIsNotNone(key_payload.residual_norms)
+        self.assertEqual(value_payload.payload_nbytes, 66)
+        self.assertIsNone(value_payload.packed_qjl_signs)
+        self.assertIsNone(value_payload.residual_norms)
+
+    def test_explicit_symmetric_qjl_policy_remains_available(self) -> None:
+        policy = KVCachePolicy.symmetric(preset("tq4-lm-qjl"))
+        layer = TurboQuantCacheLayer(head_dim=128, config=policy, layer_idx=0)
+
+        self.assertIsNotNone(layer.key_quantizer.qjl)
+        self.assertIsNotNone(layer.value_quantizer.qjl)
+
+    def test_direct_qjl_config_uses_the_objective_aware_default(self) -> None:
+        layer = TurboQuantCacheLayer(
+            head_dim=128,
+            config=preset("tq4-lm-qjl"),
+            layer_idx=0,
+        )
+
+        self.assertIsNotNone(layer.key_quantizer.qjl)
+        self.assertIsNone(layer.value_quantizer.qjl)
+        self.assertEqual(layer.value_quantizer.mse_bits, 4)
 
     def test_mixed_key_calibration_is_independent_of_input_chunking(self) -> None:
         policy = KVCachePolicy(

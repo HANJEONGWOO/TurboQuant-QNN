@@ -192,22 +192,27 @@ class Fp16Quantizer:
 
 
 class QJL:
-    """One-bit Quantized Johnson-Lindenstrauss residual transform."""
+    """Low-variance one-bit residual transform with an orthogonal projection."""
 
     def __init__(self, dimension: int, seed: int) -> None:
         self.dimension = dimension
         generator = torch.Generator(device="cpu")
         generator.manual_seed(seed)
-        self.projection = torch.randn(
-            dimension, dimension, generator=generator, dtype=torch.float32, device="cpu"
-        ).contiguous()
+        gaussian = torch.randn(
+            dimension, dimension, generator=generator, dtype=torch.float64, device="cpu"
+        )
+        projection, upper = torch.linalg.qr(gaussian)
+        diagonal_signs = torch.where(torch.diagonal(upper) < 0, -1.0, 1.0)
+        self.projection = (
+            (projection * diagonal_signs.unsqueeze(0)).to(torch.float32).contiguous()
+        )
 
     def signs(self, unit_vectors: torch.Tensor) -> torch.Tensor:
         return unit_vectors @ self.projection.T >= 0
 
     def reconstruct(self, positive: torch.Tensor, residual_norms: torch.Tensor) -> torch.Tensor:
         signs = torch.where(positive, 1.0, -1.0)
-        coefficient = math.sqrt(math.pi / 2.0) / self.dimension
+        coefficient = math.sqrt(math.pi / 2.0) / math.sqrt(self.dimension)
         return coefficient * (signs @ self.projection) * residual_norms
 
     @property
@@ -216,7 +221,7 @@ class QJL:
 
 
 class TurboQuantizer:
-    """Algorithm 1, with optional Algorithm 2 QJL residual correction."""
+    """Algorithm 1 with an optional low-variance orthogonal QJL residual."""
 
     def __init__(self, dimension: int, config: QuantizationConfig, seed: int | None = None) -> None:
         if config.scheme != "turbo":

@@ -31,6 +31,14 @@ class QjlControlTest(unittest.TestCase):
         self.assertIsNotNone(qjl.packed_qjl_signs)
         self.assertLess(control.payload_nbytes, qjl.payload_nbytes)
 
+        control_error = torch.mean(
+            (values - build_quantizer(128, control_config).dequantize(control)).square()
+        )
+        qjl_error = torch.mean(
+            (values - build_quantizer(128, qjl_config).dequantize(qjl)).square()
+        )
+        self.assertLess(qjl_error.item(), control_error.item())
+
 
 try:
     from transformers import LlamaConfig

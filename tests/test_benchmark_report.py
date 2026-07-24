@@ -211,7 +211,9 @@ class BenchmarkReportTest(unittest.TestCase):
             "tq4-uniform": 66,
             "tq2-4": 44,
             "tq3-lm": 50,
-            "tq4-lm-qjl": 68,
+            # K uses 3-bit LM + 1-bit QJL (68 B); V uses 4-bit LM (66 B).
+            # ``vectors`` counts K and V equally, so one logical vector averages 67 B.
+            "tq4-lm-qjl": 67,
         }
         for model_id, report in self.decode_reports.items():
             with self.subTest(model_id=model_id):

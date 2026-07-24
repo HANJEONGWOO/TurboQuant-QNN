@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
         "--modes",
         default=",".join(cache_policy_names()),
         help=(
-            "comma-separated quantizer presets; "
+            "comma-separated KV-cache policies; "
             f"available: {', '.join(cache_policy_names())}"
         ),
     )
@@ -172,6 +172,9 @@ def evaluate(
     if execution_device.type == "cuda":
         torch.cuda.synchronize(execution_device)
     elapsed = time.perf_counter() - started
+    key_config = cache.policy.key_quantization
+    value_config = cache.policy.value_quantization
+    uses_qjl = key_config.qjl or value_config.qjl
     result: dict[str, float | int | str | bool] = {
         "mode": mode,
         "tokens": target_count,
@@ -192,6 +195,9 @@ def evaluate(
         "value_effective_index_bits": cache.policy.value_quantization.effective_bits(
             cache.head_dim
         ),
+        "key_qjl": key_config.qjl,
+        "value_qjl": value_config.qjl,
+        "qjl_projection": "orthogonal" if uses_qjl else "none",
         "attention_device": str(execution_device),
         "cache_storage_device": "cpu",
     }
@@ -253,7 +259,7 @@ def load_evaluation_text(args: argparse.Namespace) -> str:
 
 
 def add_fp16_deltas(
-    results: list[dict[str, float | int | str]], fp16_perplexity: float
+    results: list[dict[str, float | int | str | bool]], fp16_perplexity: float
 ) -> None:
     if not math.isfinite(fp16_perplexity) or fp16_perplexity <= 0:
         raise ValueError("fp16 perplexity must be finite and positive")
