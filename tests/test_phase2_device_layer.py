@@ -199,6 +199,7 @@ def test_dlc_builder_writes_every_held_out_calibration_sample(tmp_path, monkeypa
 
     def fake_run(command, env, produced, what):
         del env, what
+        captured["command"] = command
         input_list = Path(command[command.index("-l") + 1])
         captured["lines"] = input_list.read_text().splitlines()
         captured["samples"] = [
@@ -219,10 +220,14 @@ def test_dlc_builder_writes_every_held_out_calibration_sample(tmp_path, monkeypa
         True,
         "min-max",
         "symmetric",
+        "min-max",
+        "asymmetric",
     )
     assert len(captured["lines"]) == 3
     for actual, expected in zip(captured["samples"], calibration, strict=True):
         np.testing.assert_array_equal(actual, expected)
+    assert "--act_quantizer_calibration" in captured["command"]
+    assert "--act_quantizer_schema" in captured["command"]
 
 
 def test_dlc_builder_stores_explicit_graph_name_in_onnx(tmp_path):

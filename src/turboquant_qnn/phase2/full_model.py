@@ -26,10 +26,11 @@ from .device_kv import (
 )
 
 
-FULL_MODEL_SCHEMA = 2
+LEGACY_FULL_MODEL_SCHEMA = 3
+FULL_MODEL_SCHEMA = 4
 PLAN_SCHEMA = 1
-BUILD_RECEIPT_SCHEMA = 2
-CONTEXT_RECEIPT_SCHEMA = 2
+BUILD_RECEIPT_SCHEMA = 3
+CONTEXT_RECEIPT_SCHEMA = 3
 STAGE_PROVENANCE_SCHEMA = 1
 
 DEFAULT_MODEL = "Qwen/Qwen3-1.7B"
@@ -39,12 +40,17 @@ DEFAULT_DATASET_CONFIG = "wikitext-2-raw-v1"
 DEFAULT_DATASET_REVISION = "b08601e04326c79dfdd32d625aee71d232d685c3"
 DEFAULT_PREFILL_TOKENS = 16
 DEFAULT_DECODE_STEPS = 2
+DEFAULT_CALIBRATION_DECODE_STEPS = 8
+DEFAULT_CALIBRATION_SAMPLES = 16
 DEFAULT_MAX_CACHE_TOKENS = 4096
 EXPECTED_NUM_LAYERS = 28
 LAYERS_PER_CONTEXT = 4
 FULL_MODEL_SCOPE = "qwen3_1_7b_full_model_s26_phase5"
 FULL_MODEL_KV_ATTENTION_ABI = "tq_custom_op_current_packed_v1"
 FULL_MODEL_KV_READ_CONTRACT = "current_packed"
+FULL_MODEL_ACTIVATION_TRANSPORT_ABI = "a16_per_row_absmax_v1"
+ACTIVATION_RANGE_GUARD = 2.0
+CALIBRATION_POLICIES = ("fp16", "tq4-lm-wht")
 FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/phase2_full_model.cpp",
     "device/turboquant_custom_op_api.h",
@@ -76,7 +82,23 @@ LINEAR_NAMES = (
     "down_proj",
 )
 GRAPH_SHAPES = ("prefill", "decode")
+WEIGHT_QUANTIZATION_SCHEMA = 1
+WEIGHT_PROFILE_W8A16 = "all_w8a16_per_row_v1"
+WEIGHT_PROFILE_QKV_W16A16 = "qkv_w16a16_rest_w8a16_per_row_v1"
+WEIGHT_PROFILE_ALL_W16A16 = "all_w16a16_per_row_v1"
+WEIGHT_PROFILES = (
+    WEIGHT_PROFILE_W8A16,
+    WEIGHT_PROFILE_QKV_W16A16,
+    WEIGHT_PROFILE_ALL_W16A16,
+)
+QKV_LINEAR_NAMES = ("q_proj", "k_proj", "v_proj")
+HTP_CONTEXT_TARGET_V81 = {
+    "soc": "sm8850",
+    "soc_id": 87,
+    "dsp_arch": 81,
+}
 QNN_DATATYPE_SFIXED_POINT_8 = 0x0308
+QNN_DATATYPE_SFIXED_POINT_16 = 0x0316
 QNN_DATATYPE_FLOAT_32 = 0x0232
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -89,18 +111,108 @@ _KV_RE = re.compile(
     r"^KV_LAYER_COMMIT step=(\S+) layer=(\d+) before=(\d+) after=(\d+) pid=(\d+)$"
 )
 _CONTEXT_RE = re.compile(r"^QNN_CONTEXT_READY shard=(\d+) graphs=(\d+) pid=(\d+)$")
+_CONTEXT_MMAP_RE = re.compile(
+    r"^QNN_CONTEXT_BINARY_MMAP shard=(\d+) bytes=(\d+) advice=dontneed pid=(\d+)$"
+)
 _CONTEXT_CONFIG_RE = re.compile(
     r"^QNN_CONTEXT_CONFIG shard=(\d+) persistent_binary=1 "
     r"memory_limit_hint_mb=512 pid=(\d+)$"
+)
+_RESIDENT_RE = re.compile(
+    r"^FULL_MODEL_RESIDENT_READY static_bytes=(\d+) context_bytes=(\d+) "
+    r"checksum=(\d+) pid=(\d+)$"
 )
 _LOGITS_RE = re.compile(
     r"^FULL_MODEL_LOGITS step=(\S+) rows=(\d+) vocab=(\d+) finite=([01]) "
     r"path=(\S+) pid=(\d+)$"
 )
+_A16_SUMMARY_RE = re.compile(
+    r"^A16_SATURATION_SUMMARY calls=(\d+) input_low=(\d+) input_high=(\d+) "
+    r"output_low=(\d+) output_high=(\d+) pid=(\d+)$"
+)
 
 
 def canonical_json(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def activation_transport_contract() -> dict[str, object]:
+    """Return the immutable, homogeneity-preserving A16 transport contract."""
+
+    return {
+        "abi": FULL_MODEL_ACTIVATION_TRANSPORT_ABI,
+        "method": "per_row_absmax",
+        "normalized_absmax": 1.0,
+        "calibration_range_guard": ACTIVATION_RANGE_GUARD,
+        "activation_calibration": "min-max",
+        "activation_schema": "asymmetric",
+    }
+
+
+def op_quantization_contract(weight_bits: int) -> dict[str, object]:
+    """Return the exact QAIRT quantizer contract for one linear graph."""
+
+    if weight_bits not in (8, 16):
+        raise ValueError(f"unsupported Phase-5 weight bitwidth: {weight_bits}")
+    result: dict[str, object] = {
+        "weight_bits": weight_bits,
+        "activation_bits": 16,
+        "per_row": True,
+        "parameter_calibration": "min-max",
+        "parameter_schema": "symmetric",
+        "activation_calibration": "min-max",
+        "activation_schema": "asymmetric",
+        "activation_range_guard": ACTIVATION_RANGE_GUARD,
+    }
+    if weight_bits == 16:
+        # SM8850 HTP limits INT16 weights to [-0x8000, 0x7F7F] rather than the
+        # full signed-16 positive endpoint. QAIRT requires this restriction
+        # when quantizing A16W16 FullyConnected graphs.
+        result["restrict_quantization_steps"] = "-0x8000 0x7F7F"
+    return result
+
+
+def weight_quantization_contract(profile: str) -> dict[str, object]:
+    """Describe all graph bitwidths for a reproducible full-model profile."""
+
+    if profile not in WEIGHT_PROFILES:
+        raise ValueError(f"unsupported full-model weight profile: {profile}")
+    ops: dict[str, dict[str, object]] = {}
+    for op in (*LINEAR_NAMES, "lm_head"):
+        bits = 8
+        if profile == WEIGHT_PROFILE_ALL_W16A16:
+            bits = 16
+        elif profile == WEIGHT_PROFILE_QKV_W16A16 and op in QKV_LINEAR_NAMES:
+            bits = 16
+        ops[op] = op_quantization_contract(bits)
+    return {
+        "schema_version": WEIGHT_QUANTIZATION_SCHEMA,
+        "profile": profile,
+        "ops": ops,
+    }
+
+
+def graph_quantization_contract(
+    manifest: Mapping[str, object], graph: Mapping[str, object]
+) -> dict[str, object]:
+    """Resolve one graph's exact quantization, including legacy W8 artifacts."""
+
+    quantization = manifest.get("weight_quantization")
+    if int(manifest.get("schema_version", -1)) == LEGACY_FULL_MODEL_SCHEMA:
+        if quantization != "W8A16_per_row":
+            raise ValueError("legacy Phase-5 manifest requires per-row W8A16")
+        return op_quantization_contract(8)
+    if not isinstance(quantization, Mapping):
+        raise ValueError("structured full-model weight quantization is missing")
+    profile = quantization.get("profile")
+    expected = weight_quantization_contract(str(profile))
+    if dict(quantization) != expected:
+        raise ValueError("full-model weight quantization contract differs")
+    op = str(graph.get("op", ""))
+    try:
+        return dict(expected["ops"][op])
+    except KeyError as error:
+        raise ValueError(f"graph has no quantization contract: {op}") from error
 
 
 def full_model_kv_attention_contract() -> dict[str, object]:
@@ -485,6 +597,10 @@ def validate_graph_coverage(manifest: Mapping[str, object]) -> None:
         ):
             if graph.get(field) != contract[field]:
                 raise ValueError(f"graph {key} {field} differs from the Phase-5 contract")
+        if int(manifest.get("schema_version", -1)) == FULL_MODEL_SCHEMA:
+            expected_quantization = graph_quantization_contract(manifest, graph)
+            if graph.get("quantization") != expected_quantization:
+                raise ValueError(f"graph {key} quantization contract differs")
         names.append(str(graph["context_graph_name"]))
     if len(names) != len(set(names)):
         raise ValueError("QNN graph names are not globally unique")
@@ -580,14 +696,30 @@ def validate_dataset_provenance(manifest: Mapping[str, object]) -> None:
 def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
     """Validate the immutable Phase-5 target, schedule, shards, and KV geometry."""
 
-    if int(manifest.get("schema_version", -1)) != FULL_MODEL_SCHEMA:
+    schema = int(manifest.get("schema_version", -1))
+    if schema not in (LEGACY_FULL_MODEL_SCHEMA, FULL_MODEL_SCHEMA):
         raise ValueError("unsupported full-model manifest schema")
     if manifest.get("scope") != FULL_MODEL_SCOPE:
         raise ValueError("manifest scope is not the Phase-5 Qwen3-1.7B deployment")
     if manifest.get("policy") != "tq4-lm-wht":
         raise ValueError("Phase-5 manifest requires tq4-lm-wht")
-    if manifest.get("weight_quantization") != "W8A16_per_row":
-        raise ValueError("Phase-5 manifest requires per-row W8A16")
+    if schema == LEGACY_FULL_MODEL_SCHEMA:
+        if manifest.get("weight_quantization") != "W8A16_per_row":
+            raise ValueError("legacy Phase-5 manifest requires per-row W8A16")
+    else:
+        quantization = manifest.get("weight_quantization")
+        if not isinstance(quantization, Mapping):
+            raise ValueError("structured Phase-5 weight quantization is missing")
+        expected_quantization = weight_quantization_contract(
+            str(quantization.get("profile", ""))
+        )
+        if dict(quantization) != expected_quantization:
+            raise ValueError("full-model weight quantization contract differs")
+        if manifest.get("htp_context_target") != HTP_CONTEXT_TARGET_V81:
+            raise ValueError("structured Phase-5 manifest requires SM8850 HTP v81")
+    activation_transport = activation_transport_contract()
+    if manifest.get("activation_transport") != activation_transport:
+        raise ValueError("Phase-5 A16 activation transport contract differs")
     kv_attention_contract = full_model_kv_attention_contract()
     if manifest.get("kv_attention_contract") != kv_attention_contract:
         raise ValueError("Phase-5 KV attention semantic contract differs")
@@ -616,6 +748,21 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         raise ValueError("Phase-5 calibration split must be train")
     if manifest["calibration"].get("kv_attention_contract") != kv_attention_contract:
         raise ValueError("Phase-5 calibration KV attention contract differs")
+    expected_calibration_contract = {
+        "policies": list(CALIBRATION_POLICIES),
+        "prefill_tokens": DEFAULT_PREFILL_TOKENS,
+        "decode_steps": DEFAULT_CALIBRATION_DECODE_STEPS,
+        "activation_transport": activation_transport,
+    }
+    if any(
+        manifest["calibration"].get(field) != value
+        for field, value in expected_calibration_contract.items()
+    ):
+        raise ValueError("Phase-5 A16 calibration coverage/transport contract differs")
+    if len(manifest["calibration"].get("samples", ())) != DEFAULT_CALIBRATION_SAMPLES:
+        raise ValueError(
+            f"Phase-5 calibration requires exactly {DEFAULT_CALIBRATION_SAMPLES} samples"
+        )
     if manifest["evaluation"].get("split") != "test":
         raise ValueError("Phase-5 evaluation split must be test")
     validate_graph_coverage(manifest)
@@ -685,8 +832,8 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         )
         canonical_stem = key.replace("/", "__")
         calibration = graph.get("calibration")
-        expected_samples = calibration_sample_count * (
-            1 if graph["shape"] == "prefill" else DEFAULT_DECODE_STEPS
+        expected_samples = calibration_sample_count * len(CALIBRATION_POLICIES) * (
+            1 if graph["shape"] == "prefill" else DEFAULT_CALIBRATION_DECODE_STEPS
         )
         if (
             graph.get("key") != key
@@ -701,6 +848,7 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
             != f"calibration/activations/{canonical_stem}.npy"
             or int(calibration.get("samples", -1)) != expected_samples
             or int(calibration.get("bytes", -1)) <= 0
+            or calibration.get("activation_transport") != activation_transport
         ):
             raise ValueError(f"graph {key} calibration binding differs")
         checked_sha256(
@@ -761,8 +909,13 @@ def build_receipt_id(inputs: Mapping[str, object]) -> str:
 
 
 def validate_qnn_dlc_contract(
-    tensors: Mapping[str, Mapping[str, object]], graph: Mapping[str, object]
+    tensors: Mapping[str, Mapping[str, object]],
+    graph: Mapping[str, object],
+    *,
+    weight_bits: int = 8,
 ) -> dict[str, object]:
+    if weight_bits not in (8, 16):
+        raise ValueError(f"unsupported DLC weight bitwidth: {weight_bits}")
     inputs = [(name, value) for name, value in tensors.items() if int(value.get("type", -1)) == 0]
     outputs = [(name, value) for name, value in tensors.items() if int(value.get("type", -1)) == 1]
     if len(inputs) != 1 or len(outputs) != 1:
@@ -809,8 +962,15 @@ def validate_qnn_dlc_contract(
     if len(candidates) != 1:
         raise ValueError("DLC does not contain exactly one expected static linear weight")
     weight_name, weight = candidates[0]
-    if int(weight.get("data_type", -1)) != QNN_DATATYPE_SFIXED_POINT_8:
-        raise ValueError("DLC static weight is not signed fixed-point 8-bit")
+    expected_weight_dtype = (
+        QNN_DATATYPE_SFIXED_POINT_16
+        if weight_bits == 16
+        else QNN_DATATYPE_SFIXED_POINT_8
+    )
+    if int(weight.get("data_type", -1)) != expected_weight_dtype:
+        raise ValueError(
+            f"DLC static weight is not signed fixed-point {weight_bits}-bit"
+        )
     axis = weight.get("quant_params", {}).get("axis_scale_offset")
     if not isinstance(axis, Mapping) or int(axis.get("axis", -1)) != 0:
         raise ValueError("DLC weight is not per-row encoded on axis 0")
@@ -820,11 +980,13 @@ def validate_qnn_dlc_contract(
     canonical_scales = []
     for index, value in enumerate(scales):
         if (
-            int(value.get("bitwidth", -1)) != 8
+            int(value.get("bitwidth", -1)) != weight_bits
             or not bool(value.get("is_symmetric", False))
             or int(value.get("offset", 1)) != 0
         ):
-            raise ValueError(f"DLC weight row {index} is not symmetric W8 offset-0")
+            raise ValueError(
+                f"DLC weight row {index} is not symmetric W{weight_bits} offset-0"
+            )
         scale = float(value.get("scale", float("nan")))
         if not math.isfinite(scale) or scale <= 0:
             raise ValueError(f"DLC weight row {index} has an invalid scale")
@@ -834,7 +996,8 @@ def validate_qnn_dlc_contract(
         "output": output_meta,
         "weight": {
             "name": weight_name,
-            "dtype": QNN_DATATYPE_SFIXED_POINT_8,
+            "dtype": expected_weight_dtype,
+            "bitwidth": weight_bits,
             "dimensions": expected_weight_dims,
             "axis": 0,
             "scale_count": len(canonical_scales),
@@ -849,6 +1012,8 @@ def validate_context_inventory(
     inventory: Mapping[str, object],
     shard: Mapping[str, object],
     graphs: Mapping[str, Mapping[str, object]],
+    *,
+    expected_target: Mapping[str, object] | None = None,
 ) -> dict[str, dict[str, object]]:
     info = inventory.get("info")
     if not isinstance(info, Mapping):
@@ -856,6 +1021,17 @@ def validate_context_inventory(
     records = info.get("graphs")
     if not isinstance(records, list):
         raise ValueError("context inventory has no graph list")
+    if expected_target is not None:
+        if int(info.get("socModel", -1)) != int(expected_target["soc_id"]):
+            raise ValueError("context inventory SoC model differs from target")
+        metadata = info.get("contextMetadata")
+        if (
+            not isinstance(metadata, Mapping)
+            or not isinstance(metadata.get("info"), Mapping)
+            or int(metadata["info"].get("dspArch", -1))
+            != int(expected_target["dsp_arch"])
+        ):
+            raise ValueError("context inventory DSP architecture differs from target")
     by_name: dict[str, Mapping[str, object]] = {}
     for record in records:
         graph_info = record.get("info", {})
@@ -925,6 +1101,13 @@ def build_device_plan(manifest: Mapping[str, object]) -> str:
     values: dict[str, object] = {
         "schema": PLAN_SCHEMA,
         "kv_attention.abi": manifest["kv_attention_contract"]["abi"],
+        "activation_transport.abi": manifest["activation_transport"]["abi"],
+        "activation_transport.normalized_absmax": manifest["activation_transport"][
+            "normalized_absmax"
+        ],
+        "activation_transport.calibration_range_guard": manifest[
+            "activation_transport"
+        ]["calibration_range_guard"],
         "model.hidden_size": model["hidden_size"],
         "model.intermediate_size": model["intermediate_size"],
         "model.num_layers": model["num_hidden_layers"],
@@ -945,6 +1128,12 @@ def build_device_plan(manifest: Mapping[str, object]) -> str:
         "final_norm.path": static["final_norm"]["path"],
         "context.count": len(shards),
     }
+    quantization = manifest["weight_quantization"]
+    values["weight_quantization.profile"] = (
+        "legacy_all_w8a16_per_row"
+        if isinstance(quantization, str)
+        else quantization["profile"]
+    )
     for shard in shards:
         values[f"context.{int(shard['index'])}.path"] = shard["binary"]
     for layer in static["layers"]:
@@ -984,6 +1173,9 @@ def build_device_plan(manifest: Mapping[str, object]) -> str:
                 prefix + ".input_rows": graph["input_dimensions"][0],
                 prefix + ".input_features": graph["input_dimensions"][1],
                 prefix + ".output_features": graph["output_dimensions"][1],
+                prefix + ".weight_bits": graph_quantization_contract(
+                    manifest, graph
+                )["weight_bits"],
             }
         )
     return "".join(f"{key}={values[key]}\n" for key in sorted(values))
@@ -1057,6 +1249,9 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
         match for line in lines if (match := _CONTEXT_CONFIG_RE.fullmatch(line))
     ]
     context_matches = [match for line in lines if (match := _CONTEXT_RE.fullmatch(line))]
+    mmap_matches = [
+        match for line in lines if (match := _CONTEXT_MMAP_RE.fullmatch(line))
+    ]
     shards = manifest["context_shards"]
     expected_configs = [(int(shard["index"]), pid) for shard in shards]
     actual_configs = [
@@ -1070,19 +1265,37 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
     actual_contexts = [tuple(int(match.group(i)) for i in range(1, 4)) for match in context_matches]
     if actual_contexts != expected_contexts:
         raise RuntimeError(f"context-ready markers differ: {actual_contexts}")
+    expected_mmaps = [
+        (int(shard["index"]), int(shard["context_bytes"]), pid) for shard in shards
+    ]
+    actual_mmaps = [
+        tuple(int(match.group(i)) for i in range(1, 4)) for match in mmap_matches
+    ]
+    if actual_mmaps != expected_mmaps:
+        raise RuntimeError(f"file-backed context mmap markers differ: {actual_mmaps}")
     all_ready = f"FULL_MODEL_CONTEXTS_READY count={len(shards)} graphs=394 pid={pid}"
     if lines.count(all_ready) != 1:
         raise RuntimeError("full context inventory was not ready exactly once")
-    resident = [line for line in lines if line.startswith("FULL_MODEL_RESIDENT_READY ")]
-    if len(resident) != 1 or f"pid={pid}" not in resident[0]:
+    resident_matches = [
+        match for line in lines if (match := _RESIDENT_RE.fullmatch(line))
+    ]
+    expected_context_bytes = sum(int(shard["context_bytes"]) for shard in shards)
+    if (
+        len(resident_matches) != 1
+        or int(resident_matches[0].group(1)) <= 0
+        or int(resident_matches[0].group(2)) != expected_context_bytes
+        or int(resident_matches[0].group(4)) != pid
+    ):
         raise RuntimeError("resident context/weight marker is missing or uses another PID")
+    resident = resident_matches[0].group(0)
     first_htp = next((i for i, line in enumerate(lines) if line.startswith("HTP_GRAPH ")), None)
     if (
         first_htp is None
         or lines.index(switching_ready) >= first_htp
         or any(lines.index(match.group(0)) >= first_htp for match in config_matches)
+        or any(lines.index(match.group(0)) >= first_htp for match in mmap_matches)
         or lines.index(all_ready) >= first_htp
-        or lines.index(resident[0]) >= first_htp
+        or lines.index(resident) >= first_htp
     ):
         raise RuntimeError("execution began before all contexts and weights were resident")
 
@@ -1099,6 +1312,21 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
         )
     if len(actual_htp) != 591 or any(int(match.group(5)) != pid for match in htp_matches):
         raise RuntimeError("HTP execution did not contain exactly 591 calls in one PID")
+    transport_ready = (
+        f"A16_TRANSPORT_READY abi={FULL_MODEL_ACTIVATION_TRANSPORT_ABI} "
+        "method=per_row_absmax normalized_absmax=1 "
+        f"calibration_range_guard={ACTIVATION_RANGE_GUARD:g} pid={pid}"
+    )
+    if lines.count(transport_ready) != 1:
+        raise RuntimeError("A16 row transport readiness marker is missing")
+    saturation_matches = [
+        match for line in lines if (match := _A16_SUMMARY_RE.fullmatch(line))
+    ]
+    if len(saturation_matches) != 1:
+        raise RuntimeError("expected exactly one A16 saturation summary")
+    saturation = tuple(int(saturation_matches[0].group(index)) for index in range(1, 7))
+    if saturation != (591, 0, 0, 0, 0, pid):
+        raise RuntimeError(f"A16 activation saturation gate failed: {saturation}")
     kv_matches = [match for line in lines if (match := _KV_RE.fullmatch(line))]
     actual_kv = [
         (match.group(1), int(match.group(2)), int(match.group(3)), int(match.group(4)))
@@ -1154,11 +1382,18 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
     return {
         "pid": pid,
         "contexts": len(context_matches),
+        "file_backed_context_mmaps": len(mmap_matches),
         "persistent_context_configs": len(config_matches),
         "graphs_resident": 394,
         "htp_calls": len(htp_matches),
         "kv_commits": len(kv_matches),
         "logits_steps": [match.group(1) for match in logits_matches],
+        "a16_saturation": {
+            "input_low": 0,
+            "input_high": 0,
+            "output_low": 0,
+            "output_high": 0,
+        },
         "host_fallback": False,
     }
 

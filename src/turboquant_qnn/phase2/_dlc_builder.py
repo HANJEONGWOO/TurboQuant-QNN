@@ -126,6 +126,8 @@ def quantize_dlc(
     per_row: bool,
     param_calibration: str,
     param_schema: str,
+    act_calibration: str,
+    act_schema: str,
 ) -> None:
     if calibration.ndim == 2:
         calibration = calibration[None, ...]
@@ -155,6 +157,10 @@ def quantize_dlc(
         param_calibration,
         "--param_quantizer_schema",
         param_schema,
+        "--act_quantizer_calibration",
+        act_calibration,
+        "--act_quantizer_schema",
+        act_schema,
         "-o",
         str(out_dlc),
     ]
@@ -184,6 +190,8 @@ def main() -> None:
     parser.add_argument("--no-per-row", action="store_true")
     parser.add_argument("--param-calibration", default="min-max")
     parser.add_argument("--param-schema", default="symmetric")
+    parser.add_argument("--act-calibration", default="min-max")
+    parser.add_argument("--act-schema", default="asymmetric")
     args = parser.parse_args()
 
     payload = np.load(args.npz)
@@ -219,6 +227,8 @@ def main() -> None:
                 not args.no_per_row,
                 args.param_calibration,
                 args.param_schema,
+                args.act_calibration,
+                args.act_schema,
             )
         elif args.graph_name is not None:
             # For an explicitly named float graph, convert through a matching

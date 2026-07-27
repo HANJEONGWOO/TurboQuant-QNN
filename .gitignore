@@ -12,4 +12,5 @@ results/
 .phase2_device_layer/
 .phase2_full_model/
 .phase2_correctness/
+.phase2_host_w16a16/
 .phase2_performance/

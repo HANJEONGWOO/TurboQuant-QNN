@@ -1,9 +1,9 @@
 // Copyright (c) 2026.
 //
-// Phase-2 full-model Android runner for Qwen3-1.7B.  The process keeps every
-// offline-prepared QNN context binary and every CPU-side model constant alive,
-// creates the HTP backend/device exactly once, retrieves all graph handles, and
-// interleaves native W8A16 HTP linears with the CPU TurboQuant attention path.
+// Phase-2 full-model Android runner for Qwen3-1.7B. The process keeps every
+// offline-prepared QNN context binary file-backed and every CPU-side model
+// constant alive, creates the HTP backend/device exactly once, retrieves all
+// graph handles, and interleaves native HTP linears with CPU attention.
 //
 // The runner deliberately consumes native QNN uFxp16 tensors.  It does not use
 // qnn-net-run, temporary tensor files, a host process, or a host fallback.
@@ -59,6 +59,9 @@ constexpr uint32_t kProjectionLayoutBshd = 1;
 constexpr uint32_t kCacheLayoutLhtc = 2;
 constexpr uint32_t kCacheLayoutLhtd = 3;
 constexpr char kExpectedKvAttentionAbi[] = TQ_CUSTOM_OP_ABI_ID;
+constexpr char kExpectedActivationTransportAbi[] = "a16_per_row_absmax_v1";
+constexpr float kExpectedActivationNormalizedAbsmax = 1.0f;
+constexpr float kExpectedActivationRangeGuard = 2.0f;
 constexpr size_t kExpectedLayers = 28;
 constexpr size_t kExpectedHiddenSize = 2048;
 constexpr size_t kExpectedIntermediateSize = 6144;
@@ -1973,6 +1976,13 @@ struct QnnPerformance {
   QnnGroupPerformance lm_head;
 };
 
+struct A16Saturation {
+  uint64_t input_low = 0;
+  uint64_t input_high = 0;
+  uint64_t output_low = 0;
+  uint64_t output_high = 0;
+};
+
 QnnGroupPerformance performance_delta(const QnnGroupPerformance& after,
                                       const QnnGroupPerformance& before,
                                       const std::string& what) {
@@ -2034,9 +2044,99 @@ struct LayerGraphSpecs {
   GraphSpec down;
 };
 
-struct ResidentContext {
-  std::string path;
-  std::vector<uint8_t> bytes;
+class ResidentContext {
+ public:
+  ResidentContext() = default;
+  explicit ResidentContext(std::string path) : path_(std::move(path)) {
+    fd_ = open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd_ < 0) {
+      fail("cannot open persistent context binary " + path_ + ": " +
+           std::strerror(errno));
+    }
+    struct stat status {};
+    if (fstat(fd_, &status) != 0) {
+      const int saved_errno = errno;
+      reset();
+      fail("cannot stat persistent context binary " + path_ + ": " +
+           std::strerror(saved_errno));
+    }
+    if (!S_ISREG(status.st_mode) || status.st_size <= 0 ||
+        static_cast<uint64_t>(status.st_size) >
+            static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+      reset();
+      fail("persistent context binary is not a non-empty regular file " + path_);
+    }
+    bytes_ = static_cast<size_t>(status.st_size);
+    mapping_ = static_cast<uint8_t*>(
+        mmap(nullptr, bytes_, PROT_READ, MAP_PRIVATE, fd_, 0));
+    const int mmap_errno = errno;
+    if (mapping_ == MAP_FAILED) {
+      mapping_ = nullptr;
+      reset();
+      fail("cannot mmap persistent context binary " + path_ + ": " +
+           std::strerror(mmap_errno));
+    }
+  }
+
+  ResidentContext(const ResidentContext&) = delete;
+  ResidentContext& operator=(const ResidentContext&) = delete;
+  ResidentContext(ResidentContext&& other) noexcept { move_from(std::move(other)); }
+  ResidentContext& operator=(ResidentContext&& other) noexcept {
+    if (this != &other) {
+      reset();
+      move_from(std::move(other));
+    }
+    return *this;
+  }
+  ~ResidentContext() { reset(); }
+
+  const std::string& path() const { return path_; }
+  uint8_t* data() { return mapping_; }
+  const uint8_t* data() const { return mapping_; }
+  size_t size() const { return bytes_; }
+
+  uint64_t marker() const {
+    if (mapping_ == nullptr || bytes_ == 0) fail("persistent context mapping is empty");
+    return static_cast<uint64_t>(bytes_) +
+           static_cast<uint64_t>(mapping_[0]) +
+           (static_cast<uint64_t>(mapping_[bytes_ - 1]) << 8);
+  }
+
+  void discard_clean_pages() const {
+    if (mapping_ == nullptr || bytes_ == 0 ||
+        madvise(mapping_, bytes_, MADV_DONTNEED) != 0) {
+      fail("cannot release clean persistent context pages for " + path_ + ": " +
+           std::strerror(errno));
+    }
+  }
+
+ private:
+  void move_from(ResidentContext&& other) noexcept {
+    path_ = std::move(other.path_);
+    mapping_ = other.mapping_;
+    bytes_ = other.bytes_;
+    fd_ = other.fd_;
+    other.mapping_ = nullptr;
+    other.bytes_ = 0;
+    other.fd_ = -1;
+  }
+
+  void reset() noexcept {
+    if (mapping_ != nullptr) {
+      munmap(mapping_, bytes_);
+      mapping_ = nullptr;
+      bytes_ = 0;
+    }
+    if (fd_ >= 0) {
+      close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  std::string path_;
+  uint8_t* mapping_ = nullptr;
+  size_t bytes_ = 0;
+  int fd_ = -1;
 };
 
 struct TensorMetadata {
@@ -2278,8 +2378,8 @@ class QnnRuntime {
             &memory_limit, &persistent_binary, nullptr};
         const Qnn_ErrorHandle_t create_error =
             qnn_->QNN_INTERFACE_VER_NAME.contextCreateFromBinary(
-                backend_, device_, context_configs, context.resident.bytes.data(),
-                context.resident.bytes.size(), &context.handle, nullptr);
+                backend_, device_, context_configs, context.resident.data(),
+                context.resident.size(), &context.handle, nullptr);
         if (create_error != QNN_SUCCESS) {
           fail("contextCreateFromBinary failed for shard " + std::to_string(index) + ": " +
                qnn_error(create_error));
@@ -2292,6 +2392,13 @@ class QnnRuntime {
             fail("graphRetrieve failed for " + graph.name + ": " + qnn_error(retrieve_error));
           }
         }
+        // QAIRT's HTP graph-switching contract requires this mapping to remain
+        // alive, but explicitly recommends dropping its clean pages after
+        // deserialization so unloaded graphs do not inflate sustained RSS.
+        context.resident.discard_clean_pages();
+        std::cout << "QNN_CONTEXT_BINARY_MMAP shard=" << index
+                  << " bytes=" << context.resident.size()
+                  << " advice=dontneed pid=" << getpid() << '\n';
         contexts_.push_back(std::move(context));
         context.handle = nullptr;
         const LoadedContext& loaded = contexts_.back();
@@ -2347,12 +2454,32 @@ class QnnRuntime {
     if (performance_) prepare_started = PerformanceClock::now();
     AlignedU16 native_input(input_count);
     AlignedU16 native_output(output_count);
-    for (size_t index = 0; index < input_count; ++index) {
-      if (!std::isfinite(input[index])) fail(spec.prefix + " received a non-finite input");
-      const double transformed = static_cast<double>(input[index]) / graph.input.scale -
-                                 static_cast<double>(graph.input.offset);
-      const double bounded = std::max(0.0, std::min(65535.0, transformed));
-      native_input.data()[index] = static_cast<uint16_t>(std::round(bounded));
+    std::vector<float> row_restore(spec.input_rows, 1.0f);
+    A16Saturation local_saturation;
+    for (size_t row = 0; row < spec.input_rows; ++row) {
+      const size_t base = row * spec.input_features;
+      float absmax = 0.0f;
+      for (size_t feature = 0; feature < spec.input_features; ++feature) {
+        const float value = input[base + feature];
+        if (!std::isfinite(value)) fail(spec.prefix + " received a non-finite input");
+        absmax = std::max(absmax, std::abs(value));
+      }
+      const float restore = absmax > 0.0f ? absmax : 1.0f;
+      row_restore[row] = restore;
+      for (size_t feature = 0; feature < spec.input_features; ++feature) {
+        const size_t index = base + feature;
+        const double normalized =
+            static_cast<double>(input[index]) / static_cast<double>(restore);
+        const double transformed = normalized / graph.input.scale -
+                                   static_cast<double>(graph.input.offset);
+        if (transformed < 0.0) {
+          ++local_saturation.input_low;
+        } else if (transformed > 65535.0) {
+          ++local_saturation.input_high;
+        }
+        const double bounded = std::max(0.0, std::min(65535.0, transformed));
+        native_input.data()[index] = static_cast<uint16_t>(std::round(bounded));
+      }
     }
     Qnn_Tensor_t input_tensor = make_client_tensor(
         graph.input, native_input.data(), native_input.bytes());
@@ -2379,12 +2506,42 @@ class QnnRuntime {
     PerformanceTimePoint recover_started{};
     if (performance_) recover_started = PerformanceClock::now();
     std::vector<float> output(output_count);
-    for (size_t index = 0; index < output_count; ++index) {
-      output[index] =
-          (static_cast<float>(native_output.data()[index]) +
-           static_cast<float>(graph.output.offset)) *
-          graph.output.scale;
-      if (!std::isfinite(output[index])) fail(spec.prefix + " produced a non-finite output");
+    for (size_t row = 0; row < spec.input_rows; ++row) {
+      const size_t base = row * spec.output_features;
+      for (size_t feature = 0; feature < spec.output_features; ++feature) {
+        const size_t index = base + feature;
+        const uint16_t quantized = native_output.data()[index];
+        if (quantized == 0) {
+          ++local_saturation.output_low;
+        } else if (quantized == std::numeric_limits<uint16_t>::max()) {
+          ++local_saturation.output_high;
+        }
+        output[index] =
+            (static_cast<float>(quantized) +
+             static_cast<float>(graph.output.offset)) *
+            graph.output.scale * row_restore[row];
+        if (!std::isfinite(output[index])) {
+          fail(spec.prefix + " produced a non-finite output");
+        }
+      }
+    }
+    saturation_.input_low = checked_add_u64(
+        saturation_.input_low, local_saturation.input_low, "A16 input-low saturation");
+    saturation_.input_high = checked_add_u64(
+        saturation_.input_high, local_saturation.input_high, "A16 input-high saturation");
+    saturation_.output_low = checked_add_u64(
+        saturation_.output_low, local_saturation.output_low, "A16 output-low saturation");
+    saturation_.output_high = checked_add_u64(
+        saturation_.output_high, local_saturation.output_high, "A16 output-high saturation");
+    if (local_saturation.input_low != 0 || local_saturation.input_high != 0 ||
+        local_saturation.output_low != 0 || local_saturation.output_high != 0) {
+      std::cout << "A16_SATURATION step=" << step << " layer=" << layer
+                << " op=" << operation << " graph=" << graph.name
+                << " input_low=" << local_saturation.input_low
+                << " input_high=" << local_saturation.input_high
+                << " output_low=" << local_saturation.output_low
+                << " output_high=" << local_saturation.output_high
+                << " pid=" << getpid() << '\n';
     }
     if (performance_) {
       const PerformanceTimePoint recover_finished = PerformanceClock::now();
@@ -2417,6 +2574,7 @@ class QnnRuntime {
   size_t context_count() const { return contexts_.size(); }
   size_t graph_count() const { return graph_count_; }
   size_t execute_count() const { return execute_count_; }
+  const A16Saturation& saturation_stats() const { return saturation_; }
   const QnnPerformance& performance_stats() const { return performance_stats_; }
 
  private:
@@ -2532,11 +2690,11 @@ class QnnRuntime {
       Qnn_ErrorHandle_t info_error = QNN_SUCCESS;
       if (system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextGetMetaData != nullptr) {
         info_error = system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextGetMetaData(
-            system_context, context->resident.bytes.data(), context->resident.bytes.size(),
+            system_context, context->resident.data(), context->resident.size(),
             &binary_info);
       } else {
         info_error = system_->QNN_SYSTEM_INTERFACE_VER_NAME.systemContextGetBinaryInfo(
-            system_context, context->resident.bytes.data(), context->resident.bytes.size(),
+            system_context, context->resident.data(), context->resident.size(),
             &binary_info, &binary_info_size);
       }
       // Some Android QNN System implementations leave the deprecated
@@ -2652,6 +2810,7 @@ class QnnRuntime {
   mutable size_t graph_count_ = 0;
   size_t execute_count_ = 0;
   bool performance_ = false;
+  A16Saturation saturation_;
   QnnPerformance performance_stats_;
 };
 
@@ -2731,6 +2890,13 @@ ModelConfig read_model_config(const Plan& plan) {
   if (plan.get("kv_attention.abi") != kExpectedKvAttentionAbi) {
     fail("full_model.plan KV attention ABI must be " +
          std::string(kExpectedKvAttentionAbi));
+  }
+  if (plan.get("activation_transport.abi") != kExpectedActivationTransportAbi ||
+      plan.float_value("activation_transport.normalized_absmax") !=
+          kExpectedActivationNormalizedAbsmax ||
+      plan.float_value("activation_transport.calibration_range_guard") !=
+          kExpectedActivationRangeGuard) {
+    fail("full_model.plan A16 activation transport contract differs");
   }
   ModelConfig result;
   result.hidden_size = plan.size_value("model.hidden_size");
@@ -2884,6 +3050,11 @@ class FullModelRunner {
               << " input_ids=" << input_ids_relative_
               << " output_dir=" << output_dir_relative_
               << " cache_path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
+    std::cout << "A16_TRANSPORT_READY abi=" << kExpectedActivationTransportAbi
+              << " method=per_row_absmax normalized_absmax="
+              << kExpectedActivationNormalizedAbsmax
+              << " calibration_range_guard=" << kExpectedActivationRangeGuard
+              << " pid=" << getpid() << '\n';
     if (options_.performance) {
       std::cout << "PHASE7_MODE performance=1 clock=steady_clock unit=ns prefill_tokens="
                 << config_.prefill_tokens << " decode_steps=" << decode_steps_
@@ -2902,8 +3073,11 @@ class FullModelRunner {
     }
     size_t context_bytes = 0;
     for (const ResidentContext& context : resident_contexts_) {
-      checksum += touch_vector(context.bytes);
-      context_bytes += context.bytes.size();
+      // The stage SHA inventory already authenticates every byte. Touch only
+      // the mapping edges here; faulting all multi-GiB context pages would
+      // defeat HTP graph switching before QNN has a chance to manage them.
+      checksum += context.marker();
+      context_bytes += context.size();
     }
     const PerformanceTimePoint resident_touch_finished = PerformanceClock::now();
     log_memory("resident_vectors");
@@ -3093,6 +3267,13 @@ class FullModelRunner {
                 << " total_ns=" << run_total_ns << " pid=" << getpid() << '\n';
     }
     log_memory("complete");
+    const A16Saturation& saturation = runtime.saturation_stats();
+    std::cout << "A16_SATURATION_SUMMARY calls=" << runtime.execute_count()
+              << " input_low=" << saturation.input_low
+              << " input_high=" << saturation.input_high
+              << " output_low=" << saturation.output_low
+              << " output_high=" << saturation.output_high
+              << " pid=" << getpid() << '\n';
     std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
   }
 
@@ -3174,10 +3355,7 @@ class FullModelRunner {
     resident_contexts_.reserve(context_count);
     for (size_t index = 0; index < context_count; ++index) {
       const std::string key = "context." + std::to_string(index) + ".path";
-      ResidentContext context;
-      context.path = plan_.file(key);
-      context.bytes = read_all_bytes(context.path);
-      resident_contexts_.push_back(std::move(context));
+      resident_contexts_.emplace_back(plan_.file(key));
     }
   }
 

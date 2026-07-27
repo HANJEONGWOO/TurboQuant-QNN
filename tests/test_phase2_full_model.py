@@ -8,22 +8,34 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import numpy as np
 
 import scripts.phase2_full_model as full_model_script
 from turboquant_qnn.phase2.full_model import (
+    ACTIVATION_RANGE_GUARD,
+    CALIBRATION_POLICIES,
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
+    DEFAULT_CALIBRATION_DECODE_STEPS,
+    DEFAULT_CALIBRATION_SAMPLES,
     BUILD_RECEIPT_SCHEMA,
     CONTEXT_RECEIPT_SCHEMA,
     FULL_MODEL_KV_ATTENTION_ABI,
     FULL_MODEL_KV_READ_CONTRACT,
     FULL_MODEL_SCHEMA,
+    HTP_CONTEXT_TARGET_V81,
+    LEGACY_FULL_MODEL_SCHEMA,
     FULL_MODEL_NATIVE_SOURCE_FILES,
     LINEAR_NAMES,
     QNN_DATATYPE_FLOAT_32,
+    QNN_DATATYPE_SFIXED_POINT_16,
     QNN_DATATYPE_SFIXED_POINT_8,
     QNN_DATATYPE_UFIXED_POINT_16,
+    WEIGHT_PROFILE_ALL_W16A16,
+    WEIGHT_PROFILE_QKV_W16A16,
+    WEIGHT_PROFILE_W8A16,
+    activation_transport_contract,
     assert_minimal_stage,
     build_device_plan,
     build_receipt_id,
@@ -36,6 +48,7 @@ from turboquant_qnn.phase2.full_model import (
     full_model_native_source_sha256,
     full_model_kv_attention_contract,
     geometry_kv_interface,
+    graph_quantization_contract,
     make_build_receipt_inputs,
     parse_remote_file_inventory,
     parse_remote_file_hashes,
@@ -49,6 +62,7 @@ from turboquant_qnn.phase2.full_model import (
     verify_file_descriptor,
     verify_device_log,
     verify_remote_file_hashes,
+    weight_quantization_contract,
 )
 
 
@@ -85,6 +99,15 @@ def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path:
     (tmp_path / expected_files[-1]).unlink()
     with pytest.raises(FileNotFoundError):
         full_model_native_source_sha256(tmp_path)
+
+
+def test_full_model_persistent_contexts_are_file_backed_and_release_clean_pages():
+    source = (Path(__file__).parents[1] / "device" / "phase2_full_model.cpp").read_text()
+    assert "mmap(nullptr, bytes_, PROT_READ, MAP_PRIVATE" in source
+    assert "QNN_CONTEXT_CONFIG_PERSISTENT_BINARY" in source
+    assert "context.resident.discard_clean_pages();" in source
+    assert "madvise(mapping_, bytes_, MADV_DONTNEED)" in source
+    assert "context.bytes = read_all_bytes(context.path)" not in source
 
 
 def test_full_model_stage_validator_rejects_changed_native_source_set(
@@ -153,6 +176,7 @@ def _model():
 
 
 def _dataset(split: str, text: str, token: str):
+    sample_count = DEFAULT_CALIBRATION_SAMPLES if split == "train" else 1
     return {
         "dataset": DEFAULT_DATASET,
         "config": DEFAULT_DATASET_CONFIG,
@@ -161,16 +185,21 @@ def _dataset(split: str, text: str, token: str):
         "arrow_files": [{"filename": f"{split}.arrow", "bytes": 123, "sha256": _hash(split[0])}],
         "samples": [
             {
-                "indices": [0, 1],
-                "text_sha256": _hash(text),
-                "token_sha256": _hash(token),
-                "token_count": 18,
+                "indices": [index],
+                "text_sha256": _hash(f"{text}:{index}"),
+                "token_sha256": _hash(f"{token}:{index}"),
+                "token_count": (
+                    16 + DEFAULT_CALIBRATION_DECODE_STEPS
+                    if split == "train"
+                    else 18
+                ),
             }
+            for index in range(sample_count)
         ],
     }
 
 
-def _qnn(graph):
+def _qnn(graph, weight_bits: int = 8):
     return {
         "input": {
             "name": "x",
@@ -187,7 +216,12 @@ def _qnn(graph):
             "offset": -456,
         },
         "weight": {
-            "dtype": QNN_DATATYPE_SFIXED_POINT_8,
+            "dtype": (
+                QNN_DATATYPE_SFIXED_POINT_16
+                if weight_bits == 16
+                else QNN_DATATYPE_SFIXED_POINT_8
+            ),
+            "bitwidth": weight_bits,
             "axis": 0,
             "symmetric": True,
             "offset": 0,
@@ -198,6 +232,10 @@ def _qnn(graph):
 def _manifest():
     model = _model()
     graphs = expected_graphs(model)
+    quantization = weight_quantization_contract(WEIGHT_PROFILE_W8A16)
+    shards = context_shards()
+    for shard in shards:
+        shard["context_bytes"] = 1000 + int(shard["index"])
     embedding = {
         "path": "static/embedding.bf16",
         "dtype": "BFLOAT16_LE",
@@ -238,14 +276,22 @@ def _manifest():
         stem = key.replace("/", "__")
         graph.update(
             {
+                "quantization": dict(quantization["ops"][graph["op"]]),
                 "qnn": _qnn(graph),
                 "weight_key": weight_key,
                 "weight": weights[weight_key],
                 "calibration": {
                     "path": f"calibration/activations/{stem}.npy",
-                    "samples": 1 if graph["shape"] == "prefill" else 2,
+                    "samples": DEFAULT_CALIBRATION_SAMPLES
+                    * len(CALIBRATION_POLICIES)
+                    * (
+                        1
+                        if graph["shape"] == "prefill"
+                        else DEFAULT_CALIBRATION_DECODE_STEPS
+                    ),
                     "bytes": 123,
                     "sha256": _hash("calibration:" + key),
+                    "activation_transport": activation_transport_contract(),
                 },
                 "dlc": f"dlc/{stem}.dlc",
                 "build_receipt": f"receipts/build/{stem}.json",
@@ -273,10 +319,15 @@ def _manifest():
         "scope": "qwen3_1_7b_full_model_s26_phase5",
         "model": model,
         "policy": "tq4-lm-wht",
+        "activation_transport": activation_transport_contract(),
         "kv_attention_contract": full_model_kv_attention_contract(),
         "schedule": {"batch_size": 1, "prefill_tokens": 16, "decode_steps": 2},
         "calibration": {
             **_dataset("train", "a", "b"),
+            "policies": list(CALIBRATION_POLICIES),
+            "prefill_tokens": 16,
+            "decode_steps": DEFAULT_CALIBRATION_DECODE_STEPS,
+            "activation_transport": activation_transport_contract(),
             "kv_attention_contract": full_model_kv_attention_contract(),
         },
         "evaluation": {
@@ -284,9 +335,10 @@ def _manifest():
             "input_ids": "input_ids.i32",
         },
         "graphs": graphs,
-        "weight_quantization": "W8A16_per_row",
+        "weight_quantization": quantization,
+        "htp_context_target": dict(HTP_CONTEXT_TARGET_V81),
         "weights": weights,
-        "context_shards": context_shards(),
+        "context_shards": shards,
         "device_kv_interface": geometry_kv_interface(model, max_tokens=32),
         "cpu_static": {
             "embedding": embedding,
@@ -295,6 +347,222 @@ def _manifest():
         },
     }
     return manifest
+
+
+def _materialize_precision_source(
+    root: Path, *, profile: str = WEIGHT_PROFILE_QKV_W16A16
+) -> dict[str, object]:
+    """Create a tiny but provenance-complete 394-graph derivation source."""
+
+    root.mkdir()
+    for directory in ("weights", "static", "calibration"):
+        sentinel = root / directory / "sentinel.bin"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(directory.encode())
+    (root / "input_ids.i32").write_bytes(b"input-ids")
+
+    manifest = _manifest()
+    quantization = weight_quantization_contract(profile)
+    manifest["weight_quantization"] = quantization
+    sdk = {
+        "version": "2.48.0",
+        "converter_sha256": _hash("converter"),
+        "quantizer_sha256": _hash("quantizer"),
+    }
+    for key, graph in manifest["graphs"].items():
+        options = dict(quantization["ops"][graph["op"]])
+        graph["quantization"] = options
+        graph["qnn"] = _qnn(graph, int(options["weight_bits"]))
+        dlc_path = root / graph["dlc"]
+        dlc_path.parent.mkdir(parents=True, exist_ok=True)
+        dlc_path.write_bytes(f"dlc:{key}".encode())
+        dlc_sha256 = hashlib.sha256(dlc_path.read_bytes()).hexdigest()
+        inputs = make_build_receipt_inputs(
+            graph=graph,
+            weight_sha256=graph["weight"]["sha256"],
+            calibration_sha256=graph["calibration"]["sha256"],
+            builder_sha256=_hash(f"builder:{options['weight_bits']}"),
+            sdk=sdk,
+            options=options,
+        )
+        receipt_id = build_receipt_id(inputs)
+        receipt_path = root / graph["build_receipt"]
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": BUILD_RECEIPT_SCHEMA,
+                    "receipt_id": receipt_id,
+                    "inputs": inputs,
+                    "dlc_sha256": dlc_sha256,
+                    "qnn_contract": graph["qnn"],
+                }
+            )
+        )
+        graph["dlc_sha256"] = dlc_sha256
+        graph["build_receipt_id"] = receipt_id
+
+    for shard in manifest["context_shards"]:
+        context_path = root / shard["binary"]
+        context_path.parent.mkdir(parents=True, exist_ok=True)
+        context_path.write_bytes(f"context:{shard['index']}".encode())
+        inputs = {
+            "schema_version": CONTEXT_RECEIPT_SCHEMA,
+            "kv_attention_contract": full_model_kv_attention_contract(),
+            "shard_index": shard["index"],
+            "graph_names": [
+                manifest["graphs"][key]["context_graph_name"]
+                for key in shard["graph_keys"]
+            ],
+            "dlc_sha256": [
+                manifest["graphs"][key]["dlc_sha256"]
+                for key in shard["graph_keys"]
+            ],
+            "sdk_version": "2.48.0",
+            "generator_sha256": _hash("context-generator"),
+            "backend_sha256": _hash("htp-backend"),
+            "soc": "sm8850",
+            "io_mem_type": "raw",
+            "htp_context_target": dict(HTP_CONTEXT_TARGET_V81),
+            "backend_extension_sha256": _hash("htp-extension"),
+            "backend_extension_target_config": {
+                "devices": [
+                    {
+                        "device_id": 0,
+                        "soc_id": HTP_CONTEXT_TARGET_V81["soc_id"],
+                        "dsp_arch": f"v{HTP_CONTEXT_TARGET_V81['dsp_arch']}",
+                    }
+                ]
+            },
+        }
+        context_sha256 = hashlib.sha256(context_path.read_bytes()).hexdigest()
+        receipt_id = build_receipt_id(inputs)
+        inventory = {
+            key: {
+                "name": manifest["graphs"][key]["context_graph_name"],
+                "input": dict(manifest["graphs"][key]["qnn"]["input"]),
+                "output": dict(manifest["graphs"][key]["qnn"]["output"]),
+            }
+            for key in shard["graph_keys"]
+        }
+        receipt_path = context_path.with_suffix(
+            context_path.suffix + ".receipt.json"
+        )
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": CONTEXT_RECEIPT_SCHEMA,
+                    "receipt_id": receipt_id,
+                    "inputs": inputs,
+                    "context_sha256": context_sha256,
+                    "context_bytes": context_path.stat().st_size,
+                    "inventory": inventory,
+                }
+            )
+        )
+        shard["context_sha256"] = context_sha256
+        shard["context_bytes"] = context_path.stat().st_size
+        shard["receipt_id"] = receipt_id
+
+    (root / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+    validate_full_model_manifest(manifest)
+    return manifest
+
+
+def test_derive_precision_reuses_only_qkv_for_all_w16_and_preserves_source(
+    tmp_path: Path,
+):
+    source = tmp_path / "source"
+    target = tmp_path / "all-w16"
+    source_manifest = _materialize_precision_source(source)
+    source_manifest_bytes = (source / "manifest.json").read_bytes()
+
+    full_model_script.derive_precision_artifact(
+        SimpleNamespace(
+            source_artifact_dir=source,
+            artifact_dir=target,
+            profile=WEIGHT_PROFILE_ALL_W16A16,
+        )
+    )
+
+    derived = json.loads((target / "manifest.json").read_text())
+    validate_full_model_manifest(derived)
+    complete = {
+        key
+        for key, graph in derived["graphs"].items()
+        if all(
+            field in graph
+            for field in ("qnn", "dlc_sha256", "build_receipt_id")
+        )
+    }
+    expected_reused = {
+        key
+        for key, graph in derived["graphs"].items()
+        if graph["op"] in ("q_proj", "k_proj", "v_proj")
+    }
+    assert complete == expected_reused
+    assert len(complete) == 168
+    assert len(list((target / "dlc").glob("*.dlc"))) == 168
+    for key in complete:
+        graph = derived["graphs"][key]
+        assert (source / graph["dlc"]).samefile(target / graph["dlc"])
+        assert (source / graph["build_receipt"]).samefile(
+            target / graph["build_receipt"]
+        )
+    assert all(
+        not any(
+            field in shard
+            for field in ("context_sha256", "context_bytes", "receipt_id")
+        )
+        for shard in derived["context_shards"]
+    )
+    assert not (target / "contexts").exists()
+    assert derived["derived_from"] == {
+        "manifest_sha256": hashlib.sha256(
+            full_model_script.canonical_json(source_manifest)
+        ).hexdigest(),
+        "manifest_file_sha256": hashlib.sha256(source_manifest_bytes).hexdigest(),
+        "profile": WEIGHT_PROFILE_QKV_W16A16,
+    }
+    assert (source / "manifest.json").read_bytes() == source_manifest_bytes
+
+
+@pytest.mark.parametrize("receipt_kind", ("dlc", "context"))
+def test_derive_precision_rejects_tampered_receipt_atomically(
+    tmp_path: Path, receipt_kind: str
+):
+    source = tmp_path / "source"
+    target = tmp_path / "derived"
+    manifest = _materialize_precision_source(source)
+    if receipt_kind == "dlc":
+        graph = manifest["graphs"]["decode/layers/000/q_proj"]
+        receipt_path = source / graph["build_receipt"]
+        receipt = json.loads(receipt_path.read_text())
+        receipt["inputs"]["options"]["weight_bits"] = 8
+        receipt_path.write_text(json.dumps(receipt))
+        profile = WEIGHT_PROFILE_ALL_W16A16
+    else:
+        shard = manifest["context_shards"][0]
+        context_path = source / shard["binary"]
+        receipt_path = context_path.with_suffix(
+            context_path.suffix + ".receipt.json"
+        )
+        receipt = json.loads(receipt_path.read_text())
+        receipt["context_bytes"] += 1
+        receipt_path.write_text(json.dumps(receipt))
+        profile = WEIGHT_PROFILE_QKV_W16A16
+
+    source_manifest_bytes = (source / "manifest.json").read_bytes()
+    with pytest.raises(RuntimeError, match="receipt|build inputs"):
+        full_model_script.derive_precision_artifact(
+            SimpleNamespace(
+                source_artifact_dir=source,
+                artifact_dir=target,
+                profile=profile,
+            )
+        )
+    assert not target.exists()
+    assert (source / "manifest.json").read_bytes() == source_manifest_bytes
 
 
 def test_exact_28_layer_graph_matrix_and_context_shards():
@@ -316,9 +584,10 @@ def test_exact_28_layer_graph_matrix_and_context_shards():
 
 def test_phase5_current_packed_contract_is_bound_to_manifest_receipts_and_plan():
     contract = full_model_kv_attention_contract()
-    assert FULL_MODEL_SCHEMA == 2
-    assert BUILD_RECEIPT_SCHEMA == 2
-    assert CONTEXT_RECEIPT_SCHEMA == 2
+    assert LEGACY_FULL_MODEL_SCHEMA == 3
+    assert FULL_MODEL_SCHEMA == 4
+    assert BUILD_RECEIPT_SCHEMA == 3
+    assert CONTEXT_RECEIPT_SCHEMA == 3
     assert contract == {
         "abi": FULL_MODEL_KV_ATTENTION_ABI,
         "kv_read_contract": FULL_MODEL_KV_READ_CONTRACT,
@@ -398,10 +667,87 @@ def test_phase5_calibration_router_uses_current_packed(
         [torch.zeros((1, 18), dtype=torch.int64)],
         prefill_tokens=16,
         decode_steps=2,
-        policy="tq4-lm-wht",
+        policies=("fp16", "tq4-lm-wht"),
     )
     assert captures == {}
     assert seen["kv_read_contract"] == FULL_MODEL_KV_READ_CONTRACT == "current_packed"
+
+
+def test_a16_activation_transport_normalizes_each_row_and_applies_guard():
+    values = np.asarray(
+        [[-4.0, 2.0, 0.0], [0.0, 0.0, 0.0], [0.25, -0.5, 1.0]],
+        dtype=np.float32,
+    )
+    normalized = full_model_script._normalize_activation_rows(values)
+    np.testing.assert_allclose(
+        normalized,
+        [[-1.0, 0.5, 0.0], [0.0, 0.0, 0.0], [0.25, -0.5, 1.0]],
+    )
+    guarded = full_model_script._guard_calibration_ranges(
+        normalized, ACTIVATION_RANGE_GUARD
+    )
+    np.testing.assert_allclose(guarded, normalized * ACTIVATION_RANGE_GUARD)
+    with pytest.raises(ValueError, match="at least one"):
+        full_model_script._guard_calibration_ranges(normalized, 0.5)
+
+
+def test_weight_profiles_are_exact_and_legacy_w8_manifest_remains_accepted():
+    expected_counts = {
+        WEIGHT_PROFILE_W8A16: (394, 0),
+        WEIGHT_PROFILE_QKV_W16A16: (226, 168),
+        WEIGHT_PROFILE_ALL_W16A16: (0, 394),
+    }
+    for profile, (expected_w8, expected_w16) in expected_counts.items():
+        manifest = _manifest()
+        contract = weight_quantization_contract(profile)
+        manifest["weight_quantization"] = contract
+        for graph in manifest["graphs"].values():
+            graph["quantization"] = dict(contract["ops"][graph["op"]])
+            bits = int(graph["quantization"]["weight_bits"])
+            graph["qnn"] = _qnn(graph, bits)
+        validate_full_model_manifest(manifest)
+        bitwidths = [
+            graph["quantization"]["weight_bits"]
+            for graph in manifest["graphs"].values()
+        ]
+        assert bitwidths.count(8) == expected_w8
+        assert bitwidths.count(16) == expected_w16
+        expected_op_bits = {
+            op: (
+                16
+                if profile == WEIGHT_PROFILE_ALL_W16A16
+                or (
+                    profile == WEIGHT_PROFILE_QKV_W16A16
+                    and op in ("q_proj", "k_proj", "v_proj")
+                )
+                else 8
+            )
+            for op in (*LINEAR_NAMES, "lm_head")
+        }
+        for graph in manifest["graphs"].values():
+            assert graph["quantization"]["weight_bits"] == expected_op_bits[graph["op"]]
+        if profile == WEIGHT_PROFILE_ALL_W16A16:
+            assert manifest["graphs"]["prefill/lm_head"]["quantization"]["weight_bits"] == 16
+            assert manifest["graphs"]["decode/lm_head"]["quantization"]["weight_bits"] == 16
+            assert (
+                graph_quantization_contract(
+                    manifest, manifest["graphs"]["prefill/layers/000/down_proj"]
+                )["restrict_quantization_steps"]
+                == "-0x8000 0x7F7F"
+            )
+
+    legacy = _manifest()
+    legacy["schema_version"] = LEGACY_FULL_MODEL_SCHEMA
+    legacy["weight_quantization"] = "W8A16_per_row"
+    legacy.pop("htp_context_target")
+    for graph in legacy["graphs"].values():
+        graph.pop("quantization")
+    validate_full_model_manifest(legacy)
+
+    broken = _manifest()
+    broken["graphs"]["decode/layers/000/q_proj"]["quantization"]["weight_bits"] = 16
+    with pytest.raises(ValueError, match="quantization contract"):
+        validate_full_model_manifest(broken)
 
 
 def test_geometry_only_kv_abi_has_all_layers_and_no_active_layer():
@@ -417,7 +763,9 @@ def test_dataset_provenance_is_pinned_and_disjoint_fail_closed():
     manifest = _manifest()
     validate_dataset_provenance(manifest)
     overlapping = copy.deepcopy(manifest)
-    overlapping["evaluation"]["samples"][0]["token_sha256"] = _hash("b")
+    overlapping["evaluation"]["samples"][0]["token_sha256"] = manifest["calibration"][
+        "samples"
+    ][0]["token_sha256"]
     with pytest.raises(ValueError, match="intersection"):
         validate_dataset_provenance(overlapping)
     missing_arrow = copy.deepcopy(manifest)
@@ -521,6 +869,18 @@ def test_dlc_contract_checks_a16_io_and_symmetric_axis0_w8_static_weight():
     with pytest.raises(ValueError, match="W8"):
         validate_qnn_dlc_contract(broken, graph)
 
+    w16 = copy.deepcopy(tensors)
+    w16["W_permute"]["data_type"] = QNN_DATATYPE_SFIXED_POINT_16
+    for row in w16["W_permute"]["quant_params"]["axis_scale_offset"][
+        "scale_offsets"
+    ]:
+        row["bitwidth"] = 16
+    result = validate_qnn_dlc_contract(w16, graph, weight_bits=16)
+    assert result["weight"]["dtype"] == QNN_DATATYPE_SFIXED_POINT_16
+    assert result["weight"]["bitwidth"] == 16
+    with pytest.raises(ValueError, match="16-bit"):
+        validate_qnn_dlc_contract(tensors, graph, weight_bits=16)
+
 
 def test_device_plan_is_complete_and_contains_no_host_activation_paths():
     manifest = _manifest()
@@ -530,19 +890,49 @@ def test_device_plan_is_complete_and_contains_no_host_activation_paths():
     assert plan["input_ids.path"] == "input_ids.i32"
     assert plan["graph.prefill.layer.000.q_proj.name"] == "tq_prefill_l000_q_proj"
     assert plan["graph.decode.lm_head.input_dtype"] == str(QNN_DATATYPE_UFIXED_POINT_16)
+    assert plan["weight_quantization.profile"] == WEIGHT_PROFILE_W8A16
+    assert plan["graph.decode.layer.000.q_proj.weight_bits"] == "8"
     assert "calibration" not in "\n".join(plan.values())
     assert "hidden.raw" not in "\n".join(plan.values())
+
+    all_w16 = _manifest()
+    contract = weight_quantization_contract(WEIGHT_PROFILE_ALL_W16A16)
+    all_w16["weight_quantization"] = contract
+    for graph in all_w16["graphs"].values():
+        graph["quantization"] = dict(contract["ops"][graph["op"]])
+        graph["qnn"] = _qnn(graph, 16)
+    validate_full_model_manifest(all_w16)
+    w16_plan = parse_plan(build_device_plan(all_w16))
+    assert w16_plan["weight_quantization.profile"] == WEIGHT_PROFILE_ALL_W16A16
+    for key in (
+        "graph.prefill.layer.000.q_proj.weight_bits",
+        "graph.prefill.layer.000.o_proj.weight_bits",
+        "graph.decode.layer.027.gate_proj.weight_bits",
+        "graph.decode.layer.027.down_proj.weight_bits",
+        "graph.decode.lm_head.weight_bits",
+    ):
+        assert w16_plan[key] == "16"
 
 
 def test_device_log_requires_single_pid_591_calls_and_all_kv_layers():
     manifest = _manifest()
     pid = 4321
+    context_bytes = sum(
+        int(shard["context_bytes"]) for shard in manifest["context_shards"]
+    )
     lines = [
         f"FULL_MODEL_PID pid={pid}",
-        f"FULL_MODEL_RESIDENT_READY static_bytes=10 context_bytes=20 checksum=30 pid={pid}",
+        f"A16_TRANSPORT_READY abi=a16_per_row_absmax_v1 method=per_row_absmax "
+        f"normalized_absmax=1 calibration_range_guard={ACTIVATION_RANGE_GUARD:g} pid={pid}",
+        f"FULL_MODEL_RESIDENT_READY static_bytes=10 context_bytes={context_bytes} "
+        f"checksum=30 pid={pid}",
         f"QNN_CONTEXT_SWITCHING_READY persistent_binary=1 memory_limit_hint_mb=512 pid={pid}",
     ]
     for shard in manifest["context_shards"]:
+        lines.append(
+            f"QNN_CONTEXT_BINARY_MMAP shard={shard['index']} "
+            f"bytes={shard['context_bytes']} advice=dontneed pid={pid}"
+        )
         lines.append(
             f"QNN_CONTEXT_CONFIG shard={shard['index']} persistent_binary=1 "
             f"memory_limit_hint_mb=512 pid={pid}"
@@ -571,6 +961,8 @@ def test_device_log_requires_single_pid_591_calls_and_all_kv_layers():
             f"path=outputs/decode_000_logits.f32 pid={pid}",
             f"FULL_MODEL_LOGITS step=decode_001 rows=1 vocab=151936 finite=1 "
             f"path=outputs/decode_001_logits.f32 pid={pid}",
+            f"A16_SATURATION_SUMMARY calls=591 input_low=0 input_high=0 "
+            f"output_low=0 output_high=0 pid={pid}",
             f"FULL_MODEL_OK pid={pid}",
         )
     )
@@ -580,6 +972,12 @@ def test_device_log_requires_single_pid_591_calls_and_all_kv_layers():
     assert report["kv_commits"] == 84
     assert report["persistent_context_configs"] == 8
     assert report["host_fallback"] is False
+
+    wrong_resident_bytes = log.replace(
+        f"context_bytes={context_bytes}", f"context_bytes={context_bytes + 1}", 1
+    )
+    with pytest.raises(RuntimeError, match="resident"):
+        verify_device_log(manifest, wrong_resident_bytes)
     with pytest.raises(RuntimeError, match="591"):
         verify_device_log(manifest, log.replace("HTP_GRAPH step=decode_001", "BROKEN", 1))
     with pytest.raises(RuntimeError, match="HOST"):

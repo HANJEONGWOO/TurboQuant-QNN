@@ -12,6 +12,7 @@ linear weights.
 from __future__ import annotations
 
 import argparse
+import copy
 import contextlib
 import gc
 import json
@@ -31,8 +32,12 @@ import torch
 from turboquant_qnn.hf_cache import TurboQuantCache, cache_policy
 from turboquant_qnn.phase2.attention import CURRENT_PACKED, CustomAttentionRouter
 from turboquant_qnn.phase2.full_model import (
+    ACTIVATION_RANGE_GUARD,
     BUILD_RECEIPT_SCHEMA,
+    CALIBRATION_POLICIES,
     CONTEXT_RECEIPT_SCHEMA,
+    DEFAULT_CALIBRATION_DECODE_STEPS,
+    DEFAULT_CALIBRATION_SAMPLES,
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
@@ -45,19 +50,29 @@ from turboquant_qnn.phase2.full_model import (
     FULL_MODEL_SCHEMA,
     FULL_MODEL_KV_READ_CONTRACT,
     GRAPH_SHAPES,
+    HTP_CONTEXT_TARGET_V81,
     LINEAR_NAMES,
+    QNN_DATATYPE_SFIXED_POINT_16,
+    QNN_DATATYPE_SFIXED_POINT_8,
+    QKV_LINEAR_NAMES,
     STAGE_PROVENANCE_SCHEMA,
+    WEIGHT_PROFILE_ALL_W16A16,
+    WEIGHT_PROFILE_QKV_W16A16,
+    WEIGHT_PROFILE_W8A16,
     StageProvenance,
+    activation_transport_contract,
     assert_minimal_stage,
     build_device_plan,
     build_receipt_id,
     canonical_json,
+    checked_sha256,
     context_shards,
     decoder_graph_key,
     expected_graphs,
     full_model_native_source_sha256,
     full_model_kv_attention_contract,
     geometry_kv_interface,
+    graph_quantization_contract,
     lm_head_graph_key,
     make_build_receipt_inputs,
     parse_remote_file_inventory,
@@ -76,6 +91,7 @@ from turboquant_qnn.phase2.full_model import (
     verify_device_log,
     verify_remote_file_hashes,
     verify_pulled_outputs,
+    weight_quantization_contract,
 )
 from turboquant_qnn.phase2.qnn_env import QnnEnv
 from turboquant_qnn.quantizer import TurboQuantizer
@@ -86,6 +102,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-1.7b"
 DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-full-model"
 BUILDER = ROOT / "src" / "turboquant_qnn" / "phase2" / "_dlc_builder.py"
+W16_BUILDER = (
+    ROOT / "src" / "turboquant_qnn" / "phase2" / "_dlc_builder_w16.py"
+)
 RUNNER_SOURCE = ROOT / "device" / "phase2_full_model.cpp"
 QNN_OPTIONS = {
     "weight_bits": 8,
@@ -93,6 +112,9 @@ QNN_OPTIONS = {
     "per_row": True,
     "parameter_calibration": "min-max",
     "parameter_schema": "symmetric",
+    "activation_calibration": "min-max",
+    "activation_schema": "asymmetric",
+    "activation_range_guard": ACTIVATION_RANGE_GUARD,
 }
 
 
@@ -219,6 +241,82 @@ def _dataset_sequences(dataset, tokenizer, *, count: int, tokens: int):
     return sequences, records
 
 
+def _stratified_dataset_sequences(dataset, tokenizer, *, count: int, tokens: int):
+    """Select deterministic, corpus-spaced calibration documents.
+
+    WikiText rows near the beginning can all belong to one article. Starting
+    each sample at the midpoint of an equal corpus shard prevents a nominally
+    multi-sample calibration set from collapsing to one document.
+    """
+
+    if count < 1 or count > len(dataset):
+        raise ValueError("stratified sample count is outside the dataset")
+    sequences = []
+    records = []
+    for sample_index in range(count):
+        cursor = ((2 * sample_index + 1) * len(dataset)) // (2 * count)
+        indices: list[int] = []
+        passages: list[str] = []
+        encoded = None
+        while cursor < len(dataset):
+            index = cursor
+            cursor += 1
+            text = str(dataset[index].get("text", "")).strip()
+            if not text:
+                continue
+            indices.append(index)
+            passages.append(text)
+            encoded = tokenizer(
+                "\n".join(passages), return_tensors="pt", add_special_tokens=True
+            ).input_ids
+            if encoded.shape[1] >= tokens:
+                break
+        if encoded is None or encoded.shape[1] < tokens:
+            raise ValueError(
+                f"stratified calibration shard {sample_index} produced fewer than {tokens} tokens"
+            )
+        sequence = encoded[:, :tokens].to(torch.int64).contiguous()
+        text_payload = "\n".join(passages).encode("utf-8")
+        token_payload = sequence.to(torch.int32).numpy().astype("<i4", copy=False).tobytes()
+        records.append(
+            {
+                "indices": indices,
+                "text_sha256": sha256_bytes(text_payload),
+                "token_sha256": sha256_bytes(token_payload),
+                "token_count": tokens,
+            }
+        )
+        sequences.append(sequence)
+    return sequences, records
+
+
+def _normalize_activation_rows(values: np.ndarray) -> np.ndarray:
+    """Map every linear-input row to abs-max 1 without changing zero rows."""
+
+    values = np.asarray(values, dtype=np.float32)
+    if values.ndim != 2 or values.shape[1] == 0:
+        raise ValueError(f"activation rows must be a non-empty rank-2 array, got {values.shape}")
+    if not np.isfinite(values).all():
+        raise ValueError("activation rows contain non-finite values")
+    magnitudes = np.max(np.abs(values), axis=1, keepdims=True)
+    divisors = np.where(magnitudes > 0.0, magnitudes, np.float32(1.0))
+    normalized = values / divisors
+    if not np.isfinite(normalized).all() or np.max(np.abs(normalized), initial=0.0) > 1.0:
+        raise RuntimeError("per-row abs-max normalization failed")
+    return np.ascontiguousarray(normalized, dtype=np.float32)
+
+
+def _guard_calibration_ranges(values: np.ndarray, guard: float) -> np.ndarray:
+    """Expand normalized calibration ranges while retaining A16 resolution."""
+
+    if not np.isfinite(guard) or guard < 1.0:
+        raise ValueError("activation calibration range guard must be finite and at least one")
+    guarded = np.asarray(values, dtype=np.float32) * np.float32(guard)
+    if not np.isfinite(guarded).all():
+        raise ValueError("guarded activation calibration contains non-finite values")
+    return np.ascontiguousarray(guarded, dtype=np.float32)
+
+
 def _decoder_linears(layer) -> dict[str, torch.nn.Linear]:
     return {
         "q_proj": layer.self_attn.q_proj,
@@ -232,10 +330,18 @@ def _decoder_linears(layer) -> dict[str, torch.nn.Linear]:
 
 
 def _capture_full_model_activations(
-    model, sequences: Iterable[torch.Tensor], *, prefill_tokens: int, decode_steps: int, policy: str
+    model,
+    sequences: Iterable[torch.Tensor],
+    *,
+    prefill_tokens: int,
+    decode_steps: int,
+    policies: Iterable[str],
 ):
     if FULL_MODEL_KV_READ_CONTRACT != CURRENT_PACKED:
         raise RuntimeError("Phase-5 calibration is not bound to CURRENT_PACKED")
+    policies = tuple(policies)
+    if not policies or len(set(policies)) != len(policies):
+        raise ValueError("calibration policies must be non-empty and unique")
     captures = defaultdict(list)
     handles = []
     for layer_index, layer in enumerate(model.model.layers):
@@ -247,7 +353,9 @@ def _capture_full_model_activations(
                 if shape is None:
                     raise RuntimeError(f"unexpected calibration rows={rows} for layer {layer_index}/{op}")
                 values = activation.reshape(rows, activation.shape[-1]).cpu().contiguous().numpy()
-                captures[decoder_graph_key(shape, layer_index, op)].append(values)
+                captures[decoder_graph_key(shape, layer_index, op)].append(
+                    _normalize_activation_rows(values)
+                )
 
             handles.append(module.register_forward_pre_hook(hook))
 
@@ -257,9 +365,8 @@ def _capture_full_model_activations(
         shape = "prefill" if rows == prefill_tokens else "decode" if rows == 1 else None
         if shape is None:
             raise RuntimeError(f"unexpected LM-head calibration rows={rows}")
-        captures[lm_head_graph_key(shape)].append(
-            activation.reshape(rows, activation.shape[-1]).cpu().contiguous().numpy()
-        )
+        values = activation.reshape(rows, activation.shape[-1]).cpu().contiguous().numpy()
+        captures[lm_head_graph_key(shape)].append(_normalize_activation_rows(values))
 
     handles.append(model.lm_head.register_forward_pre_hook(lm_hook))
     try:
@@ -267,21 +374,24 @@ def _capture_full_model_activations(
             model, kv_read_contract=FULL_MODEL_KV_READ_CONTRACT
         ):
             for sequence in sequences:
-                cache = TurboQuantCache(model.config, cache_policy(policy))
-                model(
-                    input_ids=sequence[:, :prefill_tokens],
-                    past_key_values=cache,
-                    use_cache=True,
-                )
-                for index in range(decode_steps):
-                    position = prefill_tokens + index
+                for policy in policies:
+                    cache = TurboQuantCache(model.config, cache_policy(policy))
                     model(
-                        input_ids=sequence[:, position : position + 1],
+                        input_ids=sequence[:, :prefill_tokens],
                         past_key_values=cache,
                         use_cache=True,
                     )
-                if cache.get_seq_length() != prefill_tokens + decode_steps:
-                    raise RuntimeError("calibration full forward did not preserve every KV step")
+                    for index in range(decode_steps):
+                        position = prefill_tokens + index
+                        model(
+                            input_ids=sequence[:, position : position + 1],
+                            past_key_values=cache,
+                            use_cache=True,
+                        )
+                    if cache.get_seq_length() != prefill_tokens + decode_steps:
+                        raise RuntimeError(
+                            "calibration full forward did not preserve every KV step"
+                        )
     finally:
         for handle in handles:
             handle.remove()
@@ -301,7 +411,8 @@ def export_artifacts(args: argparse.Namespace) -> None:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     if args.model != DEFAULT_MODEL or (args.revision and args.revision != DEFAULT_MODEL_REVISION):
         raise ValueError("Phase 5 currently targets pinned Qwen3-1.7B only")
-    total_tokens = args.prefill_tokens + args.decode_steps
+    calibration_tokens = args.prefill_tokens + args.calibration_decode_steps
+    evaluation_tokens = args.prefill_tokens + args.decode_steps
     download = DownloadConfig(local_files_only=True)
     tokenizer = AutoTokenizer.from_pretrained(
         args.model,
@@ -322,14 +433,14 @@ def export_artifacts(args: argparse.Namespace) -> None:
         split="test",
         download_config=download,
     )
-    calibration_ids, calibration_samples = _dataset_sequences(
+    calibration_ids, calibration_samples = _stratified_dataset_sequences(
         calibration_dataset,
         tokenizer,
         count=args.calibration_samples,
-        tokens=total_tokens,
+        tokens=calibration_tokens,
     )
     evaluation_ids, evaluation_samples = _dataset_sequences(
-        evaluation_dataset, tokenizer, count=1, tokens=total_tokens
+        evaluation_dataset, tokenizer, count=1, tokens=evaluation_tokens
     )
     evaluation_input = _relative(
         _write_i32(artifact_dir / "input_ids.i32", evaluation_ids[0].flatten()), artifact_dir
@@ -389,8 +500,8 @@ def export_artifacts(args: argparse.Namespace) -> None:
         model,
         calibration_ids,
         prefill_tokens=args.prefill_tokens,
-        decode_steps=args.decode_steps,
-        policy=args.policy,
+        decode_steps=args.calibration_decode_steps,
+        policies=CALIBRATION_POLICIES,
     )
 
     static_root = artifact_dir / "static"
@@ -454,6 +565,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
     }
 
     calibration_dir = artifact_dir / "calibration" / "activations"
+    exported_quantization = weight_quantization_contract(WEIGHT_PROFILE_W8A16)
     for key, graph in graph_contracts.items():
         values = captures.get(key)
         if not values:
@@ -469,6 +581,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
             "samples": int(calibration.shape[0]),
             "bytes": path.stat().st_size,
             "sha256": sha256_file(path),
+            "activation_transport": activation_transport_contract(),
         }
         weight_key = "lm_head" if graph["kind"] == "lm_head" else (
             f"layers/{int(graph['layer']):03d}/{graph['op']}"
@@ -477,12 +590,14 @@ def export_artifacts(args: argparse.Namespace) -> None:
         graph["weight"] = weights[weight_key]
         graph["dlc"] = f"dlc/{key.replace('/', '__')}.dlc"
         graph["build_receipt"] = f"receipts/build/{key.replace('/', '__')}.json"
+        graph["quantization"] = dict(exported_quantization["ops"][graph["op"]])
 
     manifest: dict[str, object] = {
         "schema_version": FULL_MODEL_SCHEMA,
         "scope": "qwen3_1_7b_full_model_s26_phase5",
         "model": model_contract,
         "policy": args.policy,
+        "activation_transport": activation_transport_contract(),
         "kv_attention_contract": full_model_kv_attention_contract(),
         "schedule": {
             "batch_size": 1,
@@ -496,6 +611,10 @@ def export_artifacts(args: argparse.Namespace) -> None:
             "split": "train",
             "arrow_files": _arrow_provenance(calibration_dataset),
             "samples": calibration_samples,
+            "policies": list(CALIBRATION_POLICIES),
+            "prefill_tokens": args.prefill_tokens,
+            "decode_steps": args.calibration_decode_steps,
+            "activation_transport": activation_transport_contract(),
             "kv_attention_contract": full_model_kv_attention_contract(),
         },
         "evaluation": {
@@ -508,7 +627,8 @@ def export_artifacts(args: argparse.Namespace) -> None:
             "input_ids": evaluation_input["path"],
             "input_ids_sha256": evaluation_input["sha256"],
         },
-        "weight_quantization": "W8A16_per_row",
+        "weight_quantization": exported_quantization,
+        "htp_context_target": dict(HTP_CONTEXT_TARGET_V81),
         "weights": weights,
         "cpu_static": {
             "embedding": embedding,
@@ -538,7 +658,314 @@ def _load_bf16_weight(path: Path, shape: Iterable[int]) -> np.ndarray:
     return tensor.to(torch.float32).numpy()
 
 
-def _inspect_dlc(env: QnnEnv, path: Path, graph: Mapping[str, object]) -> dict[str, object]:
+def _hardlink_file(source: Path, target: Path) -> None:
+    if not source.is_file() or source.is_symlink():
+        raise FileNotFoundError(f"immutable derivation source is missing/unsafe: {source}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.link(source, target)
+
+
+def _hardlink_tree(source: Path, target: Path) -> None:
+    if not source.is_dir() or source.is_symlink():
+        raise FileNotFoundError(f"immutable derivation tree is missing/unsafe: {source}")
+    shutil.copytree(source, target, copy_function=os.link)
+
+
+def _load_reuse_receipt(path: Path, *, label: str) -> dict[str, object]:
+    if not path.is_file() or path.is_symlink():
+        raise RuntimeError(f"reusable {label} receipt is missing/unsafe: {path}")
+    try:
+        receipt = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"reusable {label} receipt is unreadable: {path}") from error
+    if not isinstance(receipt, dict):
+        raise RuntimeError(f"reusable {label} receipt is not a JSON object: {path}")
+    return receipt
+
+
+def _validate_reusable_dlc(
+    source_dir: Path,
+    key: str,
+    graph: Mapping[str, object],
+    options: Mapping[str, object],
+) -> tuple[Path, Path]:
+    """Fail closed before hardlinking one supposedly immutable DLC."""
+
+    qnn = graph.get("qnn")
+    weight = qnn.get("weight") if isinstance(qnn, Mapping) else None
+    weight_bits = int(options["weight_bits"])
+    expected_dtype = (
+        QNN_DATATYPE_SFIXED_POINT_16
+        if weight_bits == 16
+        else QNN_DATATYPE_SFIXED_POINT_8
+    )
+    reported_bits = weight.get("bitwidth") if isinstance(weight, Mapping) else None
+    if (
+        not isinstance(qnn, Mapping)
+        or not isinstance(weight, Mapping)
+        or int(weight.get("dtype", -1)) != expected_dtype
+        or (reported_bits is not None and int(reported_bits) != weight_bits)
+    ):
+        raise RuntimeError(f"source DLC QNN profile differs for {key}")
+
+    dlc_path = source_dir / str(graph["dlc"])
+    receipt_path = source_dir / str(graph["build_receipt"])
+    receipt = _load_reuse_receipt(receipt_path, label=f"DLC {key}")
+    inputs = receipt.get("inputs")
+    if not isinstance(inputs, Mapping) or not isinstance(inputs.get("sdk"), Mapping):
+        raise RuntimeError(f"source DLC build inputs are missing for {key}")
+    try:
+        expected_inputs = make_build_receipt_inputs(
+            graph=graph,
+            weight_sha256=str(graph["weight"]["sha256"]),
+            calibration_sha256=str(graph["calibration"]["sha256"]),
+            builder_sha256=str(inputs.get("builder_sha256", "")),
+            sdk=inputs["sdk"],
+            options=options,
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(f"source DLC build inputs differ for {key}") from error
+    expected_id = build_receipt_id(expected_inputs)
+    expected_dlc_sha256 = str(graph["dlc_sha256"])
+    if (
+        int(receipt.get("schema_version", -1)) != BUILD_RECEIPT_SCHEMA
+        or dict(inputs) != expected_inputs
+        or receipt.get("receipt_id") != expected_id
+        or graph.get("build_receipt_id") != expected_id
+        or receipt.get("dlc_sha256") != expected_dlc_sha256
+        or receipt.get("qnn_contract") != qnn
+    ):
+        raise RuntimeError(f"source DLC build receipt differs for {key}")
+    if (
+        not dlc_path.is_file()
+        or dlc_path.is_symlink()
+        or sha256_file(dlc_path) != expected_dlc_sha256
+    ):
+        raise RuntimeError(f"source DLC hash is stale for {key}")
+    return dlc_path, receipt_path
+
+
+def _validate_reusable_context(
+    source_dir: Path,
+    shard: Mapping[str, object],
+    graphs: Mapping[str, Mapping[str, object]],
+    target: Mapping[str, object],
+) -> tuple[Path, Path]:
+    """Validate context bytes, receipt inputs, and graph inventory before reuse."""
+
+    context_path = source_dir / str(shard["binary"])
+    receipt_path = context_path.with_suffix(context_path.suffix + ".receipt.json")
+    receipt = _load_reuse_receipt(
+        receipt_path, label=f"context shard {shard['index']}"
+    )
+    inputs = receipt.get("inputs")
+    if not isinstance(inputs, Mapping):
+        raise RuntimeError(
+            f"source context build inputs are missing for shard {shard['index']}"
+        )
+    try:
+        expected_inputs = {
+            "schema_version": CONTEXT_RECEIPT_SCHEMA,
+            "kv_attention_contract": full_model_kv_attention_contract(),
+            "shard_index": shard["index"],
+            "graph_names": [
+                graphs[key]["context_graph_name"] for key in shard["graph_keys"]
+            ],
+            "dlc_sha256": [
+                checked_sha256(
+                    graphs[key]["dlc_sha256"],
+                    field=f"graphs[{key}].dlc_sha256",
+                )
+                for key in shard["graph_keys"]
+            ],
+            "sdk_version": str(inputs["sdk_version"]),
+            "generator_sha256": checked_sha256(
+                inputs["generator_sha256"], field="generator_sha256"
+            ),
+            "backend_sha256": checked_sha256(
+                inputs["backend_sha256"], field="backend_sha256"
+            ),
+            "soc": "sm8850",
+            "io_mem_type": "raw",
+            "htp_context_target": dict(target),
+            "backend_extension_sha256": checked_sha256(
+                inputs["backend_extension_sha256"],
+                field="backend_extension_sha256",
+            ),
+            "backend_extension_target_config": {
+                "devices": [
+                    {
+                        "device_id": 0,
+                        "soc_id": int(target["soc_id"]),
+                        "dsp_arch": f"v{int(target['dsp_arch'])}",
+                    }
+                ]
+            },
+        }
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(
+            f"source context build inputs differ for shard {shard['index']}"
+        ) from error
+
+    expected_inventory = {
+        key: {
+            "name": graphs[key]["context_graph_name"],
+            "input": dict(graphs[key]["qnn"]["input"]),
+            "output": dict(graphs[key]["qnn"]["output"]),
+        }
+        for key in shard["graph_keys"]
+    }
+    expected_id = sha256_bytes(canonical_json(expected_inputs))
+    expected_sha256 = str(shard["context_sha256"])
+    expected_bytes = int(shard["context_bytes"])
+    if (
+        int(receipt.get("schema_version", -1)) != CONTEXT_RECEIPT_SCHEMA
+        or dict(inputs) != expected_inputs
+        or receipt.get("receipt_id") != expected_id
+        or shard.get("receipt_id") != expected_id
+        or receipt.get("context_sha256") != expected_sha256
+        or int(receipt.get("context_bytes", -1)) != expected_bytes
+        or receipt.get("inventory") != expected_inventory
+    ):
+        raise RuntimeError(
+            f"source context receipt differs for shard {shard['index']}"
+        )
+    if (
+        expected_bytes <= 0
+        or not context_path.is_file()
+        or context_path.is_symlink()
+        or context_path.stat().st_size != expected_bytes
+        or sha256_file(context_path) != expected_sha256
+    ):
+        raise RuntimeError(
+            f"source context bytes are stale for shard {shard['index']}"
+        )
+    return context_path, receipt_path
+
+
+def derive_precision_artifact(args: argparse.Namespace) -> None:
+    """Atomically derive a V81 precision artifact without duplicating weights."""
+
+    source_dir = args.source_artifact_dir.expanduser().resolve()
+    target_dir = args.artifact_dir.expanduser().resolve()
+    if source_dir == target_dir:
+        raise ValueError("precision derivation source and target must differ")
+    if target_dir.exists() or target_dir.is_symlink():
+        raise FileExistsError(f"precision artifact already exists: {target_dir}")
+    source = _load_manifest(source_dir)
+    profile = str(args.profile)
+    quantization = weight_quantization_contract(profile)
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(
+        dir=target_dir.parent, prefix=f".{target_dir.name}.derive-"
+    ) as temporary_name:
+        working_dir = Path(temporary_name)
+        for directory in ("weights", "static", "calibration"):
+            _hardlink_tree(source_dir / directory, working_dir / directory)
+        input_relative = Path(str(source["evaluation"]["input_ids"]))
+        _hardlink_file(source_dir / input_relative, working_dir / input_relative)
+
+        manifest = copy.deepcopy(source)
+        manifest["schema_version"] = FULL_MODEL_SCHEMA
+        manifest["weight_quantization"] = quantization
+        manifest["htp_context_target"] = dict(HTP_CONTEXT_TARGET_V81)
+        manifest["derived_from"] = {
+            "manifest_sha256": sha256_bytes(canonical_json(source)),
+            "manifest_file_sha256": sha256_file(source_dir / "manifest.json"),
+            "profile": (
+                source["weight_quantization"]
+                if isinstance(source["weight_quantization"], str)
+                else source["weight_quantization"]["profile"]
+            ),
+        }
+
+        linked_dlcs = 0
+        rebuild_dlcs = 0
+        reused_graph_keys: set[str] = set()
+        source_graphs = source["graphs"]
+        for key, graph in manifest["graphs"].items():
+            desired = dict(quantization["ops"][graph["op"]])
+            graph["quantization"] = desired
+            source_graph = source_graphs[key]
+            source_options = graph_quantization_contract(source, source_graph)
+            reusable = (
+                source_options == desired
+                and all(
+                    field in source_graph
+                    for field in ("qnn", "dlc_sha256", "build_receipt_id")
+                )
+            )
+            if reusable:
+                dlc_source, receipt_source = _validate_reusable_dlc(
+                    source_dir, key, source_graph, source_options
+                )
+                _hardlink_file(dlc_source, working_dir / str(graph["dlc"]))
+                _hardlink_file(
+                    receipt_source, working_dir / str(graph["build_receipt"])
+                )
+                reused_graph_keys.add(key)
+                linked_dlcs += 1
+            else:
+                for field in ("qnn", "dlc_sha256", "build_receipt_id"):
+                    graph.pop(field, None)
+                rebuild_dlcs += 1
+
+        source_target = source.get("htp_context_target")
+        linked_contexts = 0
+        for shard in manifest["context_shards"]:
+            source_shard = source["context_shards"][int(shard["index"])]
+            graph_keys = list(shard["graph_keys"])
+            same_graph_contracts = all(
+                graph_quantization_contract(source, source_graphs[key])
+                == graph_quantization_contract(manifest, manifest["graphs"][key])
+                for key in graph_keys
+            )
+            reusable = (
+                source_target == HTP_CONTEXT_TARGET_V81
+                and same_graph_contracts
+                and all(key in reused_graph_keys for key in graph_keys)
+                and all(
+                    field in source_shard
+                    for field in ("context_sha256", "context_bytes", "receipt_id")
+                )
+            )
+            if reusable:
+                context_source, receipt_source = _validate_reusable_context(
+                    source_dir,
+                    source_shard,
+                    source_graphs,
+                    HTP_CONTEXT_TARGET_V81,
+                )
+                _hardlink_file(context_source, working_dir / str(shard["binary"]))
+                target_context = working_dir / str(shard["binary"])
+                _hardlink_file(
+                    receipt_source,
+                    target_context.with_suffix(target_context.suffix + ".receipt.json"),
+                )
+                linked_contexts += 1
+            else:
+                for field in ("context_sha256", "context_bytes", "receipt_id"):
+                    shard.pop(field, None)
+
+        validate_full_model_manifest(manifest)
+        _atomic_json(working_dir / "manifest.json", manifest)
+        os.replace(working_dir, target_dir)
+
+    print(
+        f"derived {profile} at {target_dir}: "
+        f"linked DLCs={linked_dlcs}, rebuild DLCs={rebuild_dlcs}, "
+        f"linked contexts={linked_contexts}"
+    )
+
+
+def _inspect_dlc(
+    env: QnnEnv,
+    path: Path,
+    graph: Mapping[str, object],
+    *,
+    weight_bits: int,
+) -> dict[str, object]:
     tool = env.tool("qairt-dlc-to-json")
     with tempfile.TemporaryDirectory() as temporary:
         output = Path(temporary) / "dlc.json"
@@ -553,7 +980,21 @@ def _inspect_dlc(env: QnnEnv, path: Path, graph: Mapping[str, object]) -> dict[s
                 f"DLC inspection failed for {path}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}"
             )
         tensors = json.loads(output.read_text())["graph"]["tensors"]
-    return validate_qnn_dlc_contract(tensors, graph)
+    return validate_qnn_dlc_contract(tensors, graph, weight_bits=weight_bits)
+
+
+def _builder_identity(weight_bits: int) -> tuple[Path, str]:
+    if weight_bits == 8:
+        return BUILDER, sha256_file(BUILDER)
+    if weight_bits == 16:
+        if not W16_BUILDER.is_file():
+            raise FileNotFoundError(f"W16 DLC builder is missing: {W16_BUILDER}")
+        identity = {
+            "driver_sha256": sha256_file(W16_BUILDER),
+            "base_builder_sha256": sha256_file(BUILDER),
+        }
+        return W16_BUILDER, sha256_bytes(canonical_json(identity))
+    raise ValueError(f"unsupported graph weight bitwidth: {weight_bits}")
 
 
 def build_dlcs(args: argparse.Namespace) -> None:
@@ -565,10 +1006,12 @@ def build_dlcs(args: argparse.Namespace) -> None:
         "converter_sha256": sha256_file(env.tool("qairt-converter")),
         "quantizer_sha256": sha256_file(env.tool("qairt-quantizer")),
     }
-    builder_sha = sha256_file(BUILDER)
     graphs = manifest["graphs"]
     for number, key in enumerate(sorted(graphs), 1):
         graph = graphs[key]
+        options = graph_quantization_contract(manifest, graph)
+        weight_bits = int(options["weight_bits"])
+        builder, builder_sha = _builder_identity(weight_bits)
         target = artifact_dir / graph["dlc"]
         receipt_path = artifact_dir / graph["build_receipt"]
         weight = graph["weight"]
@@ -585,7 +1028,7 @@ def build_dlcs(args: argparse.Namespace) -> None:
             calibration_sha256=str(calibration["sha256"]),
             builder_sha256=builder_sha,
             sdk=sdk,
-            options=QNN_OPTIONS,
+            options=options,
         )
         identity = build_receipt_id(inputs)
         reusable = False
@@ -612,6 +1055,9 @@ def build_dlcs(args: argparse.Namespace) -> None:
                     f"calibration payload for {key} differs: "
                     f"shape={calibration_values.shape}, expected={expected_calibration_shape}"
                 )
+            guarded_calibration = _guard_calibration_ranges(
+                calibration_values, ACTIVATION_RANGE_GUARD
+            )
             with tempfile.TemporaryDirectory(dir=artifact_dir) as temporary:
                 payload = Path(temporary) / "linear.npz"
                 np.savez(
@@ -619,17 +1065,17 @@ def build_dlcs(args: argparse.Namespace) -> None:
                     weight=weight_values,
                     bias=np.zeros(0, np.float32),
                     m=np.int64(graph["rows"]),
-                    calib=calibration_values,
+                    calib=guarded_calibration,
                 )
                 # The QAIRT child reloads the just-written NPZ.  Releasing the
                 # float32 source arrays before spawning it avoids overlapping a
                 # ~1.24 GiB LM-head copy with converter/quantizer peak memory.
-                del weight_values, calibration_values
+                del weight_values, calibration_values, guarded_calibration
                 gc.collect()
                 temporary_dlc = Path(temporary) / "graph.dlc"
                 command = [
                     str(env.builder_python),
-                    str(BUILDER),
+                    str(builder),
                     "--npz",
                     str(payload),
                     "--out",
@@ -639,14 +1085,23 @@ def build_dlcs(args: argparse.Namespace) -> None:
                     "--graph-name",
                     str(graph["graph_name"]),
                     "--weight-bits",
-                    "8",
+                    str(weight_bits),
                     "--act-bits",
                     "16",
                     "--param-calibration",
                     "min-max",
                     "--param-schema",
                     "symmetric",
+                    "--act-calibration",
+                    "min-max",
+                    "--act-schema",
+                    "asymmetric",
                 ]
+                restriction = options.get("restrict_quantization_steps")
+                if restriction is not None:
+                    command.extend(
+                        ["--restrict-quantization-steps", str(restriction)]
+                    )
                 print(f"[{number}/394] build {key}", flush=True)
                 result = subprocess.run(command, capture_output=True, text=True)
                 if result.returncode != 0 or not temporary_dlc.exists():
@@ -654,7 +1109,7 @@ def build_dlcs(args: argparse.Namespace) -> None:
                         f"DLC build failed for {key}\n{result.stdout[-3000:]}\n{result.stderr[-3000:]}"
                     )
                 os.replace(temporary_dlc, target)
-        qnn = _inspect_dlc(env, target, graph)
+        qnn = _inspect_dlc(env, target, graph, weight_bits=weight_bits)
         receipt = {
             "schema_version": BUILD_RECEIPT_SCHEMA,
             "receipt_id": identity,
@@ -667,13 +1122,22 @@ def build_dlcs(args: argparse.Namespace) -> None:
         graph["dlc_sha256"] = receipt["dlc_sha256"]
         graph["build_receipt_id"] = identity
         _atomic_json(artifact_dir / "manifest.json", manifest)
-    print("built and inspected exactly 394 held-out-calibrated W8A16 graphs")
+    counts = defaultdict(int)
+    for graph in graphs.values():
+        counts[int(graph_quantization_contract(manifest, graph)["weight_bits"])] += 1
+    print(
+        "built and inspected exactly 394 row-normalized, range-guarded graphs: "
+        + ", ".join(f"W{bits}A16={counts[bits]}" for bits in sorted(counts))
+    )
 
 
 def _context_receipt_inputs(
-    env: QnnEnv, shard: Mapping[str, object], graphs: Mapping[str, Mapping[str, object]]
+    env: QnnEnv,
+    shard: Mapping[str, object],
+    graphs: Mapping[str, Mapping[str, object]],
+    target: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    return {
+    result = {
         "schema_version": CONTEXT_RECEIPT_SCHEMA,
         "kv_attention_contract": full_model_kv_attention_contract(),
         "shard_index": shard["index"],
@@ -685,6 +1149,24 @@ def _context_receipt_inputs(
         "soc": "sm8850",
         "io_mem_type": "raw",
     }
+    if target is not None:
+        extension = env.backend("libQnnHtpNetRunExtensions.so")
+        result.update(
+            {
+                "htp_context_target": dict(target),
+                "backend_extension_sha256": sha256_file(extension),
+                "backend_extension_target_config": {
+                    "devices": [
+                        {
+                            "device_id": 0,
+                            "soc_id": int(target["soc_id"]),
+                            "dsp_arch": f"v{int(target['dsp_arch'])}",
+                        }
+                    ]
+                },
+            }
+        )
+    return result
 
 
 def compose_contexts(args: argparse.Namespace) -> None:
@@ -692,6 +1174,9 @@ def compose_contexts(args: argparse.Namespace) -> None:
     manifest = _load_manifest(artifact_dir)
     env = QnnEnv.discover(args.sdk_root, args.builder_python)
     graphs = manifest["graphs"]
+    target_contract = manifest.get("htp_context_target")
+    if target_contract is not None and not isinstance(target_contract, Mapping):
+        raise ValueError("HTP context target contract is invalid")
     for key, graph in graphs.items():
         if "qnn" not in graph or "dlc_sha256" not in graph:
             raise ValueError(f"run build first; graph {key} is incomplete")
@@ -702,7 +1187,7 @@ def compose_contexts(args: argparse.Namespace) -> None:
     for shard in manifest["context_shards"]:
         target = artifact_dir / shard["binary"]
         receipt_path = target.with_suffix(target.suffix + ".receipt.json")
-        inputs = _context_receipt_inputs(env, shard, graphs)
+        inputs = _context_receipt_inputs(env, shard, graphs, target_contract)
         identity = sha256_bytes(canonical_json(inputs))
         reusable = False
         if target.exists() and receipt_path.exists() and not args.force:
@@ -728,11 +1213,37 @@ def compose_contexts(args: argparse.Namespace) -> None:
                     base,
                     "--output_dir",
                     str(temporary_path),
+                ]
+                if target_contract is not None:
+                    extension = env.backend("libQnnHtpNetRunExtensions.so")
+                    target_config = temporary_path / "htp_target.json"
+                    target_config.write_text(
+                        json.dumps(
+                            inputs["backend_extension_target_config"],
+                            sort_keys=True,
+                        )
+                    )
+                    wrapper_config = temporary_path / "htp_wrapper.json"
+                    wrapper_config.write_text(
+                        json.dumps(
+                            {
+                                "backend_extensions": {
+                                    "shared_library_path": str(extension),
+                                    "config_file_path": str(target_config),
+                                }
+                            },
+                            sort_keys=True,
+                        )
+                    )
+                    command.extend(["--config_file", str(wrapper_config)])
+                command.extend(
+                    [
                     "--htp_socs",
                     "sm8850",
                     "--input_output_tensor_mem_type",
                     "raw",
-                ]
+                    ]
+                )
                 print(f"compose context shard {shard['index']} ({len(shard['graph_keys'])} graphs)")
                 result = subprocess.run(command, env=env.process_env(), capture_output=True, text=True)
                 produced = temporary_path / f"{base}.SM8850.bin"
@@ -753,7 +1264,12 @@ def compose_contexts(args: argparse.Namespace) -> None:
             if result.returncode != 0 or not inventory_path.exists():
                 raise RuntimeError(f"context inventory failed for {target}")
             inventory = json.loads(inventory_path.read_text())
-        summary = validate_context_inventory(inventory, shard, graphs)
+        summary = validate_context_inventory(
+            inventory,
+            shard,
+            graphs,
+            expected_target=target_contract,
+        )
         receipt = {
             "schema_version": CONTEXT_RECEIPT_SCHEMA,
             "receipt_id": identity,
@@ -767,7 +1283,15 @@ def compose_contexts(args: argparse.Namespace) -> None:
         shard["context_bytes"] = receipt["context_bytes"]
         shard["receipt_id"] = identity
         _atomic_json(artifact_dir / "manifest.json", manifest)
-    print("generated seven 4-layer SM8850 contexts plus one LM-head context")
+    target_label = (
+        f" (soc_id={target_contract['soc_id']}, v{target_contract['dsp_arch']})"
+        if target_contract is not None
+        else ""
+    )
+    print(
+        "generated seven 4-layer SM8850 contexts plus one LM-head context"
+        + target_label
+    )
 
 
 def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
@@ -1139,10 +1663,33 @@ def parse_args() -> argparse.Namespace:
     export.add_argument("--policy", default="tq4-lm-wht")
     export.add_argument("--prefill-tokens", type=int, default=DEFAULT_PREFILL_TOKENS)
     export.add_argument("--decode-steps", type=int, default=DEFAULT_DECODE_STEPS)
+    export.add_argument(
+        "--calibration-decode-steps",
+        type=int,
+        default=DEFAULT_CALIBRATION_DECODE_STEPS,
+    )
     export.add_argument("--max-cache-tokens", type=int, default=DEFAULT_MAX_CACHE_TOKENS)
-    export.add_argument("--calibration-samples", type=int, default=4)
+    export.add_argument(
+        "--calibration-samples", type=int, default=DEFAULT_CALIBRATION_SAMPLES
+    )
     export.add_argument("--force", action="store_true")
     export.set_defaults(func=export_artifacts)
+    derive = subparsers.add_parser(
+        "derive-precision",
+        help="hardlink an existing artifact into an explicit SM8850/v81 precision profile",
+    )
+    derive.add_argument("--source-artifact-dir", type=Path, required=True)
+    derive.add_argument("--artifact-dir", type=Path, required=True)
+    derive.add_argument(
+        "--profile",
+        choices=(
+            WEIGHT_PROFILE_W8A16,
+            WEIGHT_PROFILE_QKV_W16A16,
+            WEIGHT_PROFILE_ALL_W16A16,
+        ),
+        required=True,
+    )
+    derive.set_defaults(func=derive_precision_artifact)
     build = subparsers.add_parser("build")
     build.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
     build.add_argument("--sdk-root")
@@ -1183,8 +1730,22 @@ def main() -> None:
         raise ValueError("Phase 5 fixed prefill graph requires exactly 16 tokens")
     if hasattr(args, "decode_steps") and args.decode_steps != DEFAULT_DECODE_STEPS:
         raise ValueError("Phase 5 verification requires exactly two decode steps")
-    if hasattr(args, "calibration_samples") and args.calibration_samples < 1:
-        raise ValueError("calibration-samples must be positive")
+    if (
+        hasattr(args, "calibration_decode_steps")
+        and args.calibration_decode_steps != DEFAULT_CALIBRATION_DECODE_STEPS
+    ):
+        raise ValueError(
+            f"Phase 6-aligned calibration requires exactly "
+            f"{DEFAULT_CALIBRATION_DECODE_STEPS} decode steps"
+        )
+    if (
+        hasattr(args, "calibration_samples")
+        and args.calibration_samples != DEFAULT_CALIBRATION_SAMPLES
+    ):
+        raise ValueError(
+            f"Phase 5 calibration requires exactly {DEFAULT_CALIBRATION_SAMPLES} "
+            "stratified samples"
+        )
     args.func(args)
 
 

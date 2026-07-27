@@ -2,8 +2,10 @@
 
 이 저장소는 정확성을 우선하는 CPU reference 구현부터 시작하여 TurboQuant를
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU
-reference cache를 연결할 수 있지만, 현재 프로젝트 로드맵의 1단계 구현이며 QNN
-또는 HTP kernel은 아직 포함하지 않습니다.
+reference cache를 연결합니다. Phase 2에는 QNN graph/offline context와 S26 native
+runtime도 포함되어 projection/MLP를 HTP에서 실행합니다. TurboQuant KV append와
+attention은 현재 S26 CPU native kernel이며, 이를 대체할 HTP custom-op kernel은
+아직 포함하지 않습니다.
 
 > [!NOTE]
 > 현재 primary quality result는 **Qwen3-8B BF16/CUDA + WikiText-2 1,024
@@ -11,6 +13,11 @@ reference cache를 연결할 수 있지만, 현재 프로젝트 로드맵의 1�
 > 기준을 통과했고, KV payload는 74.22–82.81% 감소했습니다. 수치와 provenance는
 > [`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
 > 저장했습니다.
+>
+> README의 실험·측정 소수는 소수점 셋째 자리에서 반올림하여 둘째 자리까지
+> 표시합니다. 아주 작은 값은 같은 표시 정밀도의 과학적 표기법을 사용합니다.
+> 모델명, 버전, bit-width, 명령 인자와 판정 기준값은 식별자·계약이므로 원문을
+> 유지하며, 판정에는 반올림 전 artifact 값을 사용합니다.
 
 CPU reference는 TurboQuant Algorithm 1을 따르며, Algorithm 2에서 제안한
 QJL residual correction의 orthogonal 변형도 제공합니다. 또한 향후 HTP custom
@@ -431,13 +438,13 @@ preset                  MSE     cosine     IP MSE     IP bias   payload/vector  
 출력 중 위에서 설명한 mode를 발췌한 예시는 다음과 같습니다.
 
 ```text
-preset                  MSE     cosine     IP MSE     IP bias   payload/vector   static KiB
--------------------------------------------------------------------------------------------
-fp16               0.000000   1.000000   0.000000  -7.162e-09        256.00 B        0.00
-tq4-lm             0.009661   0.995252   0.000077   3.706e-05         66.00 B       64.12
-tq4-lm-wht         0.009343   0.995402   0.000073  -6.725e-05         66.00 B        1.12
-tq4-uniform        0.013614   0.993292   0.000106   1.065e-05         66.00 B        1.12
-tq2-4              0.085609   0.956543   0.000674   2.433e-04         44.00 B       41.15
+preset                 MSE   cosine (%)     IP MSE     IP bias   payload/vector   static KiB
+--------------------------------------------------------------------------------------------
+fp16                   0.00        100.00       0.00  -7.16e-09        256.00 B        0.00
+tq4-lm             9.66e-03         99.53   7.70e-05   3.71e-05         66.00 B       64.12
+tq4-lm-wht         9.34e-03         99.54   7.30e-05  -6.73e-05         66.00 B        1.12
+tq4-uniform        1.36e-02         99.33   1.06e-04   1.07e-05         66.00 B        1.12
+tq2-4              8.56e-02         95.65   6.74e-04   2.43e-04         44.00 B       41.15
 ```
 
 이 고정 seed 예시에서는 `tq4-lm-wht`가 compressed preset 중 reconstruction
@@ -446,8 +453,8 @@ MSE와 IP MSE가 가장 작고, `tq2-4`가 가장 작은 payload를 제공하는
 통제 비교할 수 있고, `tq4-lm-wht`와 `tq4-uniform`의 차이는 codebook뿐이므로
 Lloyd-Max와 uniform quantization을 통제 비교할 수 있습니다.
 이 숫자는 synthetic random vector에 대한 결과이며 실제 모델의 우열을 확정하지
-않습니다. `fp16` error도 정확히 0이라기보다 출력 정밀도인 소수점 6자리에서
-0으로 반올림되어 보일 수 있습니다.
+않습니다. `fp16` error도 정확히 0이라기보다 위 표시 정밀도에서 0으로 반올림되어
+보일 수 있습니다.
 
 ### `MSE`: vector reconstruction error
 
@@ -583,11 +590,11 @@ patch하지 않습니다. 따라서 Llama 및 Qwen 계열 attention은 기존 ca
 interface를 통해 packed cache를 사용합니다.
 
 기본 정확도 평가 모델은 **[`Qwen/Qwen3-8B`](https://huggingface.co/Qwen/Qwen3-8B)를
-BF16으로 단일 CUDA GPU에서 실행**하는 구성입니다. Qwen3-8B는 약 8.2B parameter이고
-BF16 checkpoint가 약 16.4 GB여서
+BF16으로 단일 CUDA GPU에서 실행**하는 구성입니다. Qwen3-8B는 약 8.20B parameter이고
+BF16 checkpoint가 약 16.40 GB여서
 24 GB VRAM에 KV와 실행 여유를 남깁니다. 반면
-[`Qwen/Qwen3-14B`](https://huggingface.co/Qwen/Qwen3-14B)는 약 14.8B parameter이고
-BF16 checkpoint만 약 29.6 GB이므로 24 GB VRAM 단일 GPU 기본값으로는 부적합합니다.
+[`Qwen/Qwen3-14B`](https://huggingface.co/Qwen/Qwen3-14B)는 약 14.80B parameter이고
+BF16 checkpoint만 약 29.60 GB이므로 24 GB VRAM 단일 GPU 기본값으로는 부적합합니다.
 14B를 4/8-bit weight quantization이나 CPU offload로 실행하면 KV-cache 양자화만의
 정확도 영향을 분리하기 어려워 기본 quality gate에서는 사용하지 않습니다.
 
@@ -833,13 +840,13 @@ primary report로 대체되었습니다.
 
 - real K/V의 회전 후 분포와 reconstruction error는 sphere-marginal 이론과 일치해
   코드북/분포 불일치는 원인이 아니었음
-- K top-32 채널은 energy의 평균 87.0%를 차지하지만 V top-32는 34.5%뿐이어서
+- K top-32 채널은 energy의 평균 87.00%를 차지하지만 V top-32는 34.50%뿐이어서
   동일한 mixed policy를 K/V에 쓰면 V만 불필요하게 손상됨
-- 후반 query의 token-0 attention mass는 layer 평균 51.0%지만 token-0 norm은
+- 후반 query의 token-0 attention mass는 layer 평균 51.00%지만 token-0 norm은
   오히려 작아, sink는 large-norm이 아니라 Q/K 방향 정렬 현상이었음
 - 현재 chunk까지 즉시 양자화하는 기존 계약과 BF16 loss 누적이 측정을 크게
   악화시켰으며, exact-current 계약과 FP32 loss로 각각 수정함
-- Qwen2.5-1.5B/512-token 대조에서 global `tq4-lm`은 +544.6%였음.
+- Qwen2.5-1.5B/512-token 대조에서 global `tq4-lm`은 +544.60%였음.
   당시 0.6B/1.5B 범위에서는 모델 크기 하나만으로 원인을 설명할 수 없었지만,
   현재 8B에서 Phase 1 preset이 gate를 통과한 결과는 scale에 따라 robustness가
   달라질 수 있음을 보여 그 결론을 다른 크기로 일반화할 수 없음
@@ -890,7 +897,9 @@ materialize하지 않고 packed cache를 직접 사용해야 합니다.
   sliding/chunked/기타 attention이 있거나, layer type 정보 없이
   `sliding_window`/`attention_chunk_size`가 설정된 모델은 생성 시 `ValueError`로
   거부하여 full-attention mask로 조용히 실행되지 않음
-- QNN graph, HTP op package, Android runtime 및 shared buffer는 아직 미포함
+- 이 목록은 Phase 1 CPU reference library의 범위입니다. Phase 2의 QNN graph,
+  Android runtime 및 application-managed device KV buffer는 아래 배포 런북에
+  별도로 구현되어 있으며, HTP TurboQuant custom-op package는 아직 미포함
 - Dense QR rotation은 논문 reference이며 signed WHT는 구현 변형
 - `crop()`으로 recent window보다 깊게 speculative rollback하면 이미 middle에서
   양자화된 token의 원본 FP16 값을 복구할 수 없습니다. 순서와 cache 길이는
@@ -925,10 +934,22 @@ persistent runtime에 적용됩니다.
 ### Phase 5 — Qwen3-1.7B 전체 28-layer persistent runtime
 
 단일 layer가 통과한 다음 경로는 Qwen3-1.7B 전체 모델을 대상으로 합니다. 28개
-decoder layer의 `q/k/v/o/gate/up/down`과 LM head를 prefill/decode shape별 W8A16으로
-변환하여 총 394개 graph를 만들고, decoder 4개 layer씩 7개 context와 LM-head context
-하나로 구성합니다. embedding, norm, RoPE, TurboQuant attention/KV와 elementwise 연산은
-S26 CPU, linear graph는 S26 HTP에서 실행됩니다.
+decoder layer의 `q/k/v/o/gate/up/down`과 LM head를 prefill/decode shape별 QNN
+A16 graph로 변환하여 총 394개 graph를 만들고, decoder 4개 layer씩 7개 context와
+LM-head context 하나로 구성합니다. embedding, norm, RoPE, TurboQuant
+attention/KV와 elementwise 연산은 S26 CPU, linear graph는 S26 HTP에서 실행됩니다.
+
+HTP weight 정밀도와 KV-cache 정책은 서로 독립적인 축입니다.
+
+| HTP weight profile | Q/K/V | O projection · MLP · LM head | 용도 |
+| --- | --- | --- | --- |
+| `all_w8a16_per_row_v1` | W8A16 | W8A16 | 기존 대조군 |
+| `qkv_w16a16_rest_w8a16_per_row_v1` | W16A16 | W8A16 | mixed-precision 원인 분리 |
+| `all_w16a16_per_row_v1` | W16A16 | W16A16 | 현재 Phase 2 S26 primary baseline |
+
+세 profile 모두 FP16 KV와 `tq4-lm-wht` KV 양쪽으로 실행할 수 있습니다. 여기서
+held-out WikiText `train` activation은 QNN A16 input/output scale·offset을 정하는
+용도입니다. TurboQuant KV quantizer 자체의 calibration을 뜻하지 않습니다.
 
 KV 경로는 공개 C-compatible API로 분리되어 현재
 `tq_kv_append_cpu → tq_decode_attention_cpu`를 호출합니다. `packed_K`, `packed_V`,
@@ -945,30 +966,60 @@ export PYTHONPATH="$PWD/src"
 python scripts/phase2_full_model.py export
 python scripts/phase2_full_model.py build
 python scripts/phase2_full_model.py context
-python scripts/phase2_full_model.py stage --stage-dir /mnt/c/tq-full-model-stage
+python scripts/phase2_full_model.py derive-precision \
+  --source-artifact-dir .phase2_full_model/qwen3-1.7b \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81 \
+  --profile qkv_w16a16_rest_w8a16_per_row_v1
+python scripts/phase2_full_model.py build \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81
+python scripts/phase2_full_model.py context \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81
+python scripts/phase2_full_model.py derive-precision \
+  --source-artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81 \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --profile all_w16a16_per_row_v1
+python scripts/phase2_full_model.py build \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81
+python scripts/phase2_full_model.py context \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81
+python scripts/phase2_full_model.py stage \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
+  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81
 python scripts/phase2_full_model.py run \
-  --stage-dir /mnt/c/tq-full-model-stage \
-  --adb /mnt/c/adb/adb.exe
+  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
+  --adb /mnt/c/adb/adb.exe \
+  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81 \
+  --resume-remote
 ```
 
-대용량 push가 중간에 끊겼다면 같은 `run` 명령에 `--resume-remote`를 추가합니다.
-기기에 남은 파일 중 stage SHA-256과 일치하는 것만 재사용하고, 누락되거나 달라진
-부모 디렉터리 그룹만 다시 전송한 뒤 전체 원격 hash를 검증합니다.
+위 `--resume-remote`는 첫 실행과 중단 뒤 재개에 모두 사용할 수 있습니다. 기기에
+남은 파일 중 stage SHA-256과 일치하는 것만 재사용하고, 누락되거나 달라진 부모
+디렉터리 그룹만 다시 전송한 뒤 전체 원격 hash를 검증합니다.
 
-native runner 한 PID가 8개 persistent context binary의 모든 bytes와 CPU static tensor,
-28-layer KV cache를 S26 프로세스에 먼저 상주시킵니다. HTP는 512 MiB memory-limit hint를
-사용해 필요한 graph로 lazy switching하며, 실행 검증기는 context config marker 8개,
-정확히 591개 HTP 호출, 84개 KV commit과 CPU/HTP event interleaving을 확인합니다.
-calibration은 pinned WikiText `train`, 평가는 `test`로 분리되고 raw weight/calibration,
-context, stage와 push된 기기 파일까지 SHA-256으로 fail-closed 검증합니다.
+native runner 한 PID가 8개 persistent context binary를 read-only file-backed
+`mmap`으로 열고 QNN handle과 함께 유지하되, 역직렬화된 clean page에는
+`MADV_DONTNEED`를 적용합니다. CPU static tensor와 28-layer KV cache도 graph 실행 전에
+준비합니다. HTP는 512 MiB memory-limit hint를 사용해 필요한 graph로 lazy
+switching하며, 실행 검증기는 context mmap/config marker 8개, 정확히 591개 HTP 호출,
+84개 KV commit과 CPU/HTP event interleaving을 확인합니다. QNN A16 calibration은
+pinned WikiText `train` 16개 표본, 평가는 `test`로 분리되고 raw
+weight/calibration, context, stage와 push된 기기 파일까지 SHA-256으로 fail-closed
+검증합니다.
 Phase 5 calibration forward 자체도 native runner와 같은 `CURRENT_PACKED`
-(`tq_custom_op_current_packed_v1`) 계약을 사용합니다. 이 계약을 포함하지 않는 기존
-schema 1 export/DLC/context/stage는 재사용할 수 없으므로 `export --force`부터 다시
-생성해야 합니다.
+(`tq_custom_op_current_packed_v1`) 계약을 사용합니다. 현재 legacy W8 manifest는
+schema 3, structured precision-profile manifest는 schema 4이고 build/context
+receipt는 schema 3입니다. 이 계약보다 오래된 artifact/stage는 재사용하지 않습니다.
+
+`all_w16a16_per_row_v1` 실기기 smoke는 graph 394개, HTP 호출 591회, context
+binary mmap 8개, `host_fallback=false`, native A16 saturation counter 0을 확인했고
+process high-water mark는 5.25 GiB였습니다. 이는 배포·실행 측정 완료를 뜻하지만,
+아래 Phase 6 strict correctness gate 통과를 뜻하지는 않습니다.
 
 자세한 준비 조건, artifact 구성과 성공 조건은
-[Phase 5 전체 모델 배포 런북](docs/phase2_full_model.md)을 참고하세요. 이 구현의 존재는
-실기기 end-to-end 정확도나 성능 수치가 이미 측정되었다는 뜻은 아닙니다.
+[Phase 5 전체 모델 배포 런북](docs/phase2_full_model.md)을 참고하세요. Phase 5 smoke
+통과와 Phase 6 strict correctness 및 Phase 7 성능 자격 판정은 각각 별도입니다.
 
 ### Phase 6 — S26 end-to-end correctness
 
@@ -976,16 +1027,73 @@ Phase 5의 finite/shape smoke를 통과한 전체 모델을 pinned BF16 referenc
 FP16 KV와 `tq4-lm-wht` KV 각각에 대해 prefill 16 token과 M=1 decode 8회를 실행하며,
 teacher-forced layer/logits 비교와 greedy token feedback을 별도 검증합니다.
 
+현재 primary 비교는 **host BF16 원본 가중치 + custom CPU attention + 동일 KV
+policy**를 reference로 합니다. 여기서 `FP16`과 `TurboQuant`는 서로 다른 모델명이
+아니라 KV-cache policy 이름입니다.
+
+- FP16 case: S26 `all_w16a16_per_row_v1` + FP16 KV ↔ host BF16 + FP16 KV
+- TurboQuant case: S26 `all_w16a16_per_row_v1` + native `tq4-lm-wht` KV ↔
+  같은 host BF16 + CPU-reference `tq4-lm-wht` KV
+
+따라서 TurboQuant device 결과를 host FP16 결과에 직접 gate하지 않습니다. 두 case
+모두 동일 policy끼리 비교합니다. 측정은 완료됐지만 최상위 `passed=false`이므로
+아직 baseline이 strict gate를 통과했다고 기록하지 않습니다.
+
+strict gate의 과학적 비교 순서는 `host BF16 reference → S26
+all-W16A16+FP16 KV → S26 all-W16A16+TurboQuant KV →
+qkv-W16/rest-W8 → all-W8A16`입니다. 원인 분리용 진단에서는 이 gate를 바꾸지
+않고 `host BF16 → host W16A16 graph-boundary emulator → S26`를 추가로 봅니다.
+마지막 두 profile은 반드시 같은 KV policy끼리 비교합니다. 저장 공간을 아끼는
+artifact 생성 순서는 hardlink 재사용 때문에 W8→mixed→all-W16일 수 있지만,
+결과 해석 순서와는 반대일 수 있습니다.
+
 ```bash
 source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
-python scripts/phase2_correctness.py reference --force
+python scripts/phase2_correctness.py reference \
+  --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
+  --threads 8 --force
 python scripts/phase2_correctness.py run \
-  --stage-dir /mnt/c/tq-full-model-stage \
-  --adb /mnt/c/adb/adb.exe
-python scripts/phase2_correctness.py verify
+  --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
+  --adb /mnt/c/adb/adb.exe \
+  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81 \
+  --resume-remote
+python scripts/phase2_correctness.py verify \
+  --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81
 ```
+
+#### Host W16A16 graph-boundary emulation (진단 전용)
+
+다음 보조 실험은 Phase 5 artifact에 고정된 BF16 source weight, QAIRT per-row
+W16 scale/hash, prefill/decode별 A16 scale·offset과 per-row absmax transport를
+호스트에서 재현합니다. 이를 통해 (1) host BF16↔host W16A16의 graph-boundary
+수치 영향과 (2) matching `device_index.json`이 있을 때 host W16A16↔S26의
+남은 차이를 분리합니다.
+
+```bash
+python scripts/phase2_w16a16_reference.py generate \
+  --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
+  --artifact-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81 \
+  --threads 8 --force
+python scripts/phase2_w16a16_reference.py verify \
+  --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
+  --artifact-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81
+```
+
+Linear 누산은 dequantized FP32 matmul로 계산합니다. 공개되지 않은 HTP
+accumulator 분할, fixed-point requantization, 내부 rounding/scheduling은
+재현하지 않으므로 **HTP bit-exact simulator가 아닙니다**. 이 artifact는 진단
+전용이며 기존 host BF16 oracle, Phase 6 threshold와
+`phase6_metrics.json.passed`를 변경하지 않습니다. `--include-device`는
+기본값이며 matching device index가 없으면 host-only 결과를 만듭니다.
 
 각 decoder layer와 logits의 row별 cosine 0.99 이상, relative RMS 0.15 이하,
 teacher argmax 95% 이상, greedy token 90% 이상이 고정 gate입니다. 모든 decode/layer의
@@ -997,6 +1105,64 @@ decode policy 효과, 네 policy/mode case가 모두 확인되어야 최종
 FP16↔TurboQuant 상호 수치는 압축 영향 진단으로 별도 기록합니다.
 `CURRENT_PACKED`에서는 prefill의 현재 K/V도 policy별 cache encoding을 거치므로
 FP16/TurboQuant prefill의 byte-identical 결과를 요구하지 않습니다.
+
+현재 all-W16A16 결과는 다음과 같습니다.
+
+| case | 핵심 결과 | 판정 |
+| --- | --- | --- |
+| FP16 teacher hidden | cosine 평균/최소 `99.99% / 98.69%`, relative RMS 평균/최대 `1.31% / 21.68%` | 실패 |
+| FP16 teacher logits | cosine 평균/최소 `99.99% / 99.73%`, relative RMS 평균/최대 `1.63% / 19.13%` | 실패 |
+| FP16 teacher / greedy token | argmax `23/24` (`95.83%`), greedy `9/9` (`100.00%`) | 각각 통과 |
+| TurboQuant teacher | hidden cosine 평균/최소 `94.71% / 22.94%`<br>hidden relative RMS 평균/최대 `30.74% / 182.43%`<br>logits cosine 평균/최소 `95.27% / 86.89%`<br>logits relative RMS 평균/최대 `35.10% / 80.54%`<br>argmax `15/24` (`62.50%`) | 실패 |
+| TurboQuant greedy | `1/9` (`11.11%`) | 실패 |
+
+동일 입력으로 실행한 host W16A16 진단 결과는 다음과 같습니다. 아래 값은
+teacher tensor의 row별 최소 cosine/최대 relative RMS이며, strict gate 판정이
+아닙니다.
+
+| 비교 | KV | hidden 최소 cosine / 최대 relative RMS | logits 최소 cosine / 최대 relative RMS | teacher argmax | greedy |
+| --- | --- | --- | --- | ---: | ---: |
+| host BF16 ↔ host W16A16 emulator | FP16 | `99.12% / 17.49%` | `99.85% / 14.99%` | `23/24` (`95.83%`) | `9/9` (`100.00%`) |
+| host BF16 ↔ host W16A16 emulator | TurboQuant | `23.71% / 191.91%` | `89.58% / 50.65%` | `19/24` (`79.17%`) | `4/9` (`44.44%`) |
+| host W16A16 emulator ↔ S26 | FP16 | `99.93% / 4.41%` | `99.94% / 5.69%` | `24/24` (`100.00%`) | `9/9` (`100.00%`) |
+| host W16A16 emulator ↔ S26 | TurboQuant | `66.58% / 79.99%` | `90.37% / 61.41%` | `19/24` (`79.17%`) | `1/9` (`11.11%`) |
+
+네 host W16A16 case 모두 A16 input/output saturation은 0입니다. FP16 KV에서
+host W16A16↔S26가 매우 가까워진 것은 emulator가 현재 graph-boundary W16A16
+수치 조건의 지배적인 부분을 재현한다는 근거입니다. 반면 같은 BF16→W16A16
+변화가 FP16 KV보다 TurboQuant KV에서 훨씬 크게 증폭되므로, **작은 linear 수치
+차이를 4-bit KV와 attention이 증폭한다는 가설은 실험적으로 지지됩니다.**
+
+다만 host W16A16↔S26 TurboQuant에도 큰 잔차가 남으므로 W16A16 차이 하나만으로
+현재 device 결과 전체를 설명할 수는 없습니다. 이 잔차에는 bit-exact가 아닌 host
+emulator와 HTP 내부 requantization의 차이, 그리고 lossy KV/softmax가 그 작은
+차이를 다시 증폭하는 효과가 함께 포함될 수 있습니다. 이번 단계에서는 요청대로
+Native C++ 추가 검증을 진행하지 않았으며, 필요 시 동일 Q/K/V에서 packed bytes,
+norm, 복원 K/V와 QK logits를 비교하는 별도 후속 진단으로 남깁니다.
+
+TurboQuant 수치가 나쁜 데에는 두 효과가 함께 포함되어 있습니다. 먼저 host
+reference끼리 비교해도 이 짧은 `CURRENT_PACKED` 표본에서 TurboQuant KV는 FP16
+KV보다 logits cosine 평균/최소가 `94.69% / 85.49%`, relative RMS 평균/최대가
+`32.73% / 81.62%`, argmax 일치가 `16/24` (`66.67%`)입니다. 즉 현재 K/V까지 즉시
+4-bit로 압축하는 policy 자체가 이 표본의 출력을 크게 바꿉니다. 그와 별개로 위
+표의 S26 TurboQuant는 **동일한 TurboQuant policy의 host reference와 비교해도**
+strict gate를 통과하지 못했습니다.
+
+따라서 현 결과만으로 “정상적인 손실 압축 결과” 또는 “native 구현 버그” 중 하나로
+단정할 수 없습니다. BF16 host와 W16A16 device의 작은 Q/K/V 차이가 불연속적인
+4-bit code 선택과 softmax에서 증폭됐거나, 실모델 크기의 native C++와 Python
+pack/dequant/attention 사이에 미세한 불일치가 남았을 수 있습니다. 또한 greedy
+`1/9`은 첫 분기 뒤 서로 다른 token history가 이어지는 연쇄 결과이지 독립적인
+아홉 번의 오류율이 아닙니다. 이 correctness 표본 하나를 PPL 또는 일반 생성 품질
+판정으로 해석해서도 안 됩니다. 다음 원인 분리는 동일한 Q/K/V 입력으로 packed
+bytes, norm, 복원 K/V, QK logits를 단계별 비교해야 합니다.
+
+FP16 hidden의 두 극값은 prefill row 0의 layer 27에 집중됩니다. 별도 scratch
+분해에서는 reference의 한 채널에서 down-projection `-8640`과 residual `+10176`이
+상쇄되어 최종 `1536`이 되는 outlier 경로가 확인됐습니다. 큰 두 항의 상쇄가 작은
+경로 오차를 최종 상대 지표에서 확대할 수 있다는 진단 근거이지만, 아직 특정
+구현 버그나 정확한 원인으로 확정한 것은 아닙니다. 따라서 token 결과가 좋아도
+고정 row gate는 그대로 유지하며 Phase 6 상태는 미통과입니다.
 
 자세한 명령, artifact 계약과 실패 해석은
 [Phase 6 S26 end-to-end correctness 런북](docs/phase2_correctness.md)을 참고하세요.
@@ -1014,13 +1180,13 @@ source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
 python scripts/phase2_full_model.py stage \
-  --stage-dir /mnt/c/tq-full-model-stage --force
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage --force
 python scripts/phase2_performance.py run \
-  --stage-dir /mnt/c/tq-full-model-stage \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage \
   --adb /mnt/c/adb/adb.exe \
   --measured-runs 3 --decode-steps 8 --force
 python scripts/phase2_performance.py verify \
-  --stage-dir /mnt/c/tq-full-model-stage
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage
 ```
 
 QNN `graphExecute()` 내부의 DMA/FastRPC와 실제 bus traffic은 현재 API로 분리할 수 없으므로

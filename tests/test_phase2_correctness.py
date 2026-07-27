@@ -42,14 +42,19 @@ from turboquant_qnn.phase2.correctness import (
     verify_device_case_log,
 )
 from turboquant_qnn.phase2.full_model import (
+    ACTIVATION_RANGE_GUARD,
+    CALIBRATION_POLICIES,
+    DEFAULT_CALIBRATION_DECODE_STEPS,
+    DEFAULT_CALIBRATION_SAMPLES,
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
     FULL_MODEL_KV_READ_CONTRACT,
-    FULL_MODEL_SCHEMA,
+    LEGACY_FULL_MODEL_SCHEMA,
     LINEAR_NAMES,
     QNN_DATATYPE_SFIXED_POINT_8,
     QNN_DATATYPE_UFIXED_POINT_16,
+    activation_transport_contract,
     assert_minimal_stage,
     canonical_json,
     context_shards,
@@ -83,6 +88,7 @@ def _model() -> dict[str, object]:
 
 
 def _dataset(split: str, marker: str, *, tokens: int) -> dict[str, object]:
+    sample_count = DEFAULT_CALIBRATION_SAMPLES if split == "train" else 1
     return {
         "dataset": DEFAULT_DATASET,
         "config": DEFAULT_DATASET_CONFIG,
@@ -97,11 +103,12 @@ def _dataset(split: str, marker: str, *, tokens: int) -> dict[str, object]:
         ],
         "samples": [
             {
-                "indices": [0, 1],
-                "text_sha256": _hash(f"text:{marker}"),
-                "token_sha256": _hash(f"tokens:{marker}"),
+                "indices": [index],
+                "text_sha256": _hash(f"text:{marker}:{index}"),
+                "token_sha256": _hash(f"tokens:{marker}:{index}"),
                 "token_count": tokens,
             }
+            for index in range(sample_count)
         ],
     }
 
@@ -134,6 +141,9 @@ def _qnn(graph: dict[str, object]) -> dict[str, object]:
 def _phase5_manifest() -> dict[str, object]:
     model = _model()
     graphs = expected_graphs(model)
+    shards = context_shards()
+    for shard in shards:
+        shard["context_bytes"] = 1000 + int(shard["index"])
     embedding = {
         "path": "static/embedding.bf16",
         "dtype": "BFLOAT16_LE",
@@ -179,9 +189,16 @@ def _phase5_manifest() -> dict[str, object]:
                 "weight": weights[weight_key],
                 "calibration": {
                     "path": f"calibration/activations/{stem}.npy",
-                    "samples": 1 if graph["shape"] == "prefill" else 2,
+                    "samples": DEFAULT_CALIBRATION_SAMPLES
+                    * len(CALIBRATION_POLICIES)
+                    * (
+                        1
+                        if graph["shape"] == "prefill"
+                        else DEFAULT_CALIBRATION_DECODE_STEPS
+                    ),
                     "bytes": 123,
                     "sha256": _hash("calibration:" + key),
+                    "activation_transport": activation_transport_contract(),
                 },
                 "dlc": f"dlc/{stem}.dlc",
                 "build_receipt": f"receipts/build/{stem}.json",
@@ -204,13 +221,26 @@ def _phase5_manifest() -> dict[str, object]:
         for name in static_names:
             layer[name] = {"path": f"static/layers/{index:03d}/{name}.f32"}
         layers.append(layer)
-    calibration = _dataset("train", "calibration", tokens=18)
+    calibration = _dataset(
+        "train",
+        "calibration",
+        tokens=16 + DEFAULT_CALIBRATION_DECODE_STEPS,
+    )
     calibration["kv_attention_contract"] = full_model_kv_attention_contract()
+    calibration.update(
+        {
+            "policies": list(CALIBRATION_POLICIES),
+            "prefill_tokens": 16,
+            "decode_steps": DEFAULT_CALIBRATION_DECODE_STEPS,
+            "activation_transport": activation_transport_contract(),
+        }
+    )
     return {
-        "schema_version": FULL_MODEL_SCHEMA,
+        "schema_version": LEGACY_FULL_MODEL_SCHEMA,
         "scope": "qwen3_1_7b_full_model_s26_phase5",
         "model": model,
         "policy": "tq4-lm-wht",
+        "activation_transport": activation_transport_contract(),
         "kv_attention_contract": full_model_kv_attention_contract(),
         "schedule": {"batch_size": 1, "prefill_tokens": 16, "decode_steps": 2},
         "calibration": calibration,
@@ -221,7 +251,7 @@ def _phase5_manifest() -> dict[str, object]:
         "graphs": graphs,
         "weight_quantization": "W8A16_per_row",
         "weights": weights,
-        "context_shards": context_shards(),
+        "context_shards": shards,
         "device_kv_interface": geometry_kv_interface(model, max_tokens=32),
         "cpu_static": {
             "embedding": embedding,
@@ -316,6 +346,9 @@ def _case_log(
     output_dir = output_dir or f"outputs/{policy}/{token_mode}"
     cache_path = cache_path or f"cache/{policy}_{token_mode}.bin"
     cache_bytes = 121_112_576 if policy == "tq4-lm-wht" else 2_754_560
+    context_bytes = sum(
+        int(shard["context_bytes"]) for shard in phase5["context_shards"]
+    )
     predictions = list(range(100, 109))
     teacher_ids = list(range(1000, 1008))
     lines = [
@@ -324,10 +357,15 @@ def _case_log(
         f"decode_steps=8 dump_intermediates=1 input_ids=phase6_input_ids.i32 "
         f"output_dir={output_dir} "
         f"cache_path={cache_path} pid={pid}",
-        f"FULL_MODEL_RESIDENT_READY static_bytes=10 context_bytes=20 checksum=30 pid={pid}",
+        f"FULL_MODEL_RESIDENT_READY static_bytes=10 context_bytes={context_bytes} "
+        f"checksum=30 pid={pid}",
         f"QNN_CONTEXT_SWITCHING_READY persistent_binary=1 memory_limit_hint_mb=512 pid={pid}",
     ]
     for shard in phase5["context_shards"]:
+        lines.append(
+            f"QNN_CONTEXT_BINARY_MMAP shard={shard['index']} "
+            f"bytes={shard['context_bytes']} advice=dontneed pid={pid}"
+        )
         lines.append(
             f"QNN_CONTEXT_CONFIG shard={shard['index']} persistent_binary=1 "
             f"memory_limit_hint_mb=512 pid={pid}"
@@ -338,7 +376,10 @@ def _case_log(
         )
     lines.extend(
         (
-            f"FULL_MODEL_CONTEXTS_READY count=8 graphs=394 pid={pid}",
+        f"FULL_MODEL_CONTEXTS_READY count=8 graphs=394 pid={pid}",
+        f"A16_TRANSPORT_READY abi=a16_per_row_absmax_v1 method=per_row_absmax "
+        f"normalized_absmax=1 calibration_range_guard={ACTIVATION_RANGE_GUARD:g} "
+        f"pid={pid}",
         f"KV_MODE_READY mode={policy} token_mode={token_mode} layers=28 capacity=32 "
         f"bytes={cache_bytes} inode=99 path={cache_path} pid={pid}",
         )
@@ -426,6 +467,8 @@ def _case_log(
             f"prior_key_bytes={total_vectors * (256 if policy == 'fp16' else 66)} "
             f"prior_value_bytes={total_vectors * (256 if policy == 'fp16' else 66)} "
             f"path={cache_path} pid={pid}",
+            f"A16_SATURATION_SUMMARY calls={197 * 9} input_low=0 input_high=0 "
+            f"output_low=0 output_high=0 pid={pid}",
             f"FULL_MODEL_OK pid={pid}",
         )
     )
@@ -612,6 +655,29 @@ def test_device_log_requires_exact_htp_kv_reads_layers_and_greedy_recurrence():
     assert summary["prior_value_vectors"] == 69_888
     assert summary["layer_checkpoints"] == 28 * 9 == 252
     assert summary["predicted_tokens"] == predictions
+
+    resident = next(
+        line for line in log.splitlines() if line.startswith("FULL_MODEL_RESIDENT_READY ")
+    )
+    context_bytes = sum(
+        int(shard["context_bytes"]) for shard in phase5["context_shards"]
+    )
+    with pytest.raises(RuntimeError, match="resident"):
+        verify_device_case_log(
+            phase5,
+            log.replace(
+                resident,
+                resident.replace(
+                    f"context_bytes={context_bytes}",
+                    f"context_bytes={context_bytes + 1}",
+                ),
+                1,
+            ),
+            policy="tq4-lm-wht",
+            token_mode="greedy",
+            output_dir="outputs/tq4-lm-wht/greedy",
+            cache_path="cache/tq4-lm-wht_greedy.bin",
+        )
 
     first_read = next(line for line in log.splitlines() if line.startswith("KV_PRIOR_READ "))
     with pytest.raises(RuntimeError, match="prior KV"):

@@ -35,15 +35,15 @@ source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
 python scripts/phase2_full_model.py stage \
-  --stage-dir /mnt/c/tq-full-model-stage --force
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage --force
 
 python scripts/phase2_performance.py run \
-  --stage-dir /mnt/c/tq-full-model-stage \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage \
   --adb /mnt/c/adb/adb.exe \
   --measured-runs 3 --decode-steps 8 --force
 
 python scripts/phase2_performance.py verify \
-  --stage-dir /mnt/c/tq-full-model-stage
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage
 ```
 
 배포는 stage SHA-256이 같은 4 GiB context/static 파일을 재사용하고 바뀐 runner만 다시

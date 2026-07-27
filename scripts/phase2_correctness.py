@@ -71,7 +71,7 @@ from turboquant_qnn.phase2.full_model import (
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARTIFACT_DIR = ROOT / ".phase2_correctness" / "qwen3-1.7b"
 DEFAULT_PHASE5_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-1.7b"
-DEFAULT_STAGE_DIR = Path("/mnt/c/tq-full-model-stage")
+DEFAULT_STAGE_DIR = Path("/mnt/d/TurboQuant-QNN/stages/tq-full-model-stage")
 DEFAULT_ADB = Path("/mnt/c/adb/adb.exe")
 DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-full-model"
 REFERENCE_SOURCES = (

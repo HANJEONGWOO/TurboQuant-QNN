@@ -17,11 +17,13 @@ from typing import Iterable, Mapping, Sequence
 import numpy as np
 
 from .full_model import (
+    ACTIVATION_RANGE_GUARD,
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
     DEFAULT_PREFILL_TOKENS,
     EXPECTED_NUM_LAYERS,
+    FULL_MODEL_ACTIVATION_TRANSPORT_ABI,
     FULL_MODEL_KV_ATTENTION_ABI,
     canonical_json,
     checked_sha256,
@@ -113,9 +115,16 @@ _CONTEXT_CONFIG_RE = re.compile(
     r"memory_limit_hint_mb=512 pid=(\d+)$"
 )
 _CONTEXT_READY_RE = re.compile(r"^QNN_CONTEXT_READY shard=(\d+) graphs=(\d+) pid=(\d+)$")
+_CONTEXT_MMAP_RE = re.compile(
+    r"^QNN_CONTEXT_BINARY_MMAP shard=(\d+) bytes=(\d+) advice=dontneed pid=(\d+)$"
+)
 _RESIDENT_RE = re.compile(
     r"^FULL_MODEL_RESIDENT_READY static_bytes=(\d+) context_bytes=(\d+) "
     r"checksum=(\d+) pid=(\d+)$"
+)
+_A16_SUMMARY_RE = re.compile(
+    r"^A16_SATURATION_SUMMARY calls=(\d+) input_low=(\d+) input_high=(\d+) "
+    r"output_low=(\d+) output_high=(\d+) pid=(\d+)$"
 )
 
 _FP16_HEADER = struct.Struct("<8s16I11Q32s64s")
@@ -639,6 +648,9 @@ def verify_device_case_log(
     context_matches = [
         match for line in lines if (match := _CONTEXT_READY_RE.fullmatch(line))
     ]
+    mmap_matches = [
+        match for line in lines if (match := _CONTEXT_MMAP_RE.fullmatch(line))
+    ]
     expected_contexts = [
         (int(shard["index"]), len(shard["graph_keys"]), pid)
         for shard in phase5_manifest["context_shards"]
@@ -649,14 +661,27 @@ def verify_device_case_log(
     ]
     if actual_contexts != expected_contexts:
         raise RuntimeError("resident QNN context inventory differs")
+    expected_mmaps = [
+        (int(shard["index"]), int(shard["context_bytes"]), pid)
+        for shard in phase5_manifest["context_shards"]
+    ]
+    actual_mmaps = [
+        tuple(int(match.group(index)) for index in range(1, 4))
+        for match in mmap_matches
+    ]
+    if actual_mmaps != expected_mmaps:
+        raise RuntimeError("file-backed QNN context mmap inventory differs")
     all_ready = f"FULL_MODEL_CONTEXTS_READY count=8 graphs=394 pid={pid}"
     if lines.count(all_ready) != 1:
         raise RuntimeError("394 graphs were not resident in eight contexts")
     resident_matches = [match for line in lines if (match := _RESIDENT_RE.fullmatch(line))]
+    expected_context_bytes = sum(
+        int(shard["context_bytes"]) for shard in phase5_manifest["context_shards"]
+    )
     if (
         len(resident_matches) != 1
         or int(resident_matches[0].group(1)) <= 0
-        or int(resident_matches[0].group(2)) <= 0
+        or int(resident_matches[0].group(2)) != expected_context_bytes
         or int(resident_matches[0].group(4)) != pid
     ):
         raise RuntimeError("full-model resident weight/context marker differs")
@@ -682,10 +707,18 @@ def verify_device_case_log(
     expected_htp = _expected_htp_events(phase5_manifest, decode_steps)
     if htp_events != expected_htp or any(int(match.group(5)) != pid for match in htp_matches):
         raise RuntimeError("Phase-6 HTP graph execution sequence differs")
+    transport_ready = (
+        f"A16_TRANSPORT_READY abi={FULL_MODEL_ACTIVATION_TRANSPORT_ABI} "
+        "method=per_row_absmax normalized_absmax=1 "
+        f"calibration_range_guard={ACTIVATION_RANGE_GUARD:g} pid={pid}"
+    )
+    if lines.count(transport_ready) != 1:
+        raise RuntimeError("Phase-6 A16 row transport readiness marker is missing")
     first_htp = next(index for index, line in enumerate(lines) if line.startswith("HTP_GRAPH "))
     readiness = [switching, all_ready, resident_matches[0].group(0)]
     readiness.extend(match.group(0) for match in config_matches)
     readiness.extend(match.group(0) for match in context_matches)
+    readiness.extend(match.group(0) for match in mmap_matches)
     if any(lines.index(marker) >= first_htp for marker in readiness):
         raise RuntimeError("HTP execution began before all contexts and weights were resident")
 
@@ -709,6 +742,16 @@ def verify_device_case_log(
     ]
     if actual_commits != expected_commits:
         raise RuntimeError("Phase-6 KV commit state/order differs")
+
+    saturation_matches = [
+        match for line in lines if (match := _A16_SUMMARY_RE.fullmatch(line))
+    ]
+    if len(saturation_matches) != 1:
+        raise RuntimeError("expected exactly one Phase-6 A16 saturation summary")
+    expected_htp_calls = len(expected_htp)
+    saturation = tuple(int(saturation_matches[0].group(index)) for index in range(1, 7))
+    if saturation != (expected_htp_calls, 0, 0, 0, 0, pid):
+        raise RuntimeError(f"Phase-6 A16 activation saturation gate failed: {saturation}")
 
     read_matches = [match for line in lines if (match := _KV_READ_RE.fullmatch(line))]
     expected_reads = []
@@ -894,6 +937,7 @@ def verify_device_case_log(
         "token_mode": token_mode,
         "decode_calls": decode_steps,
         "htp_calls": len(htp_matches),
+        "file_backed_context_mmaps": len(mmap_matches),
         "kv_commits": len(commit_matches),
         "prior_read_markers": len(read_matches),
         "prior_key_vectors": total_vectors,
@@ -910,6 +954,12 @@ def verify_device_case_log(
         "cache_storage_dtype": (
             "IEEE_FLOAT16_LE" if policy == "fp16" else "UINT4_PACKED_WITH_IEEE_FLOAT16_NORM"
         ),
+        "a16_saturation": {
+            "input_low": 0,
+            "input_high": 0,
+            "output_low": 0,
+            "output_high": 0,
+        },
         "host_fallback": False,
     }
 
