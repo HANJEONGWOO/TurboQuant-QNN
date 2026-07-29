@@ -14,9 +14,11 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TypeVar
 
+from .deployment_correctness import DEPLOYMENT_QUALIFICATION_SCOPE
+
 
 PHASE7_LOG_SCHEMA = 2
-PHASE7_METRICS_SCHEMA = 2
+PHASE7_METRICS_SCHEMA = 3
 PHASE7_SCOPE = "qwen3_1_7b_s26_cold_process_performance"
 PHASE7_RUN_SCOPE = PHASE7_SCOPE + "_run"
 PHASE7_POLICIES = ("fp16", "tq4-lm-wht")
@@ -50,10 +52,11 @@ PHASE7_PROVENANCE_FIELDS = frozenset(
 )
 PHASE7_QUALIFICATION_FIELDS = frozenset(
     {
-        "phase6_metrics_sha256",
-        "phase6_passed",
+        "phase6_deployment_metrics_sha256",
+        "phase6_deployment_passed",
+        "deployment_phase5_manifest_sha256",
         "accuracy_qualified",
-        "correctness_scope",
+        "deployment_qualification_scope",
         "benchmark_blocked",
     }
 )
@@ -64,7 +67,6 @@ PHASE7_SCHEMA_CONTRACT = {
     "qualification_fields": tuple(sorted(PHASE7_QUALIFICATION_FIELDS)),
 }
 
-_PHASE6_SCOPE = "qwen3_1_7b_s26_end_to_end_correctness"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _STEP_RE = re.compile(r"prefill|decode_\d{3}\Z")
 _FULL_PID_RE = re.compile(r"^FULL_MODEL_PID pid=(\d+)$")
@@ -1002,20 +1004,45 @@ def _validate_provenance(value: object, *, measured_runs: int) -> dict[str, obje
     return copy.deepcopy(dict(provenance))
 
 
-def _validate_qualification(value: object) -> dict[str, object]:
+def _validate_qualification(
+    value: object,
+    *,
+    expected_phase5_manifest_sha256: str,
+) -> dict[str, object]:
     qualification = _mapping(value, label="qualification")
     _exact_fields(qualification, PHASE7_QUALIFICATION_FIELDS, label="qualification")
-    _sha256(qualification.get("phase6_metrics_sha256"), label="phase6_metrics_sha256")
-    phase6_passed = _boolean(qualification.get("phase6_passed"), label="phase6_passed")
+    _sha256(
+        qualification.get("phase6_deployment_metrics_sha256"),
+        label="phase6_deployment_metrics_sha256",
+    )
+    deployment_phase5_manifest_sha256 = _sha256(
+        qualification.get("deployment_phase5_manifest_sha256"),
+        label="deployment_phase5_manifest_sha256",
+    )
+    if deployment_phase5_manifest_sha256 != expected_phase5_manifest_sha256:
+        raise ValueError(
+            "deployment qualification Phase-5 manifest binding differs"
+        )
+    phase6_deployment_passed = _boolean(
+        qualification.get("phase6_deployment_passed"),
+        label="phase6_deployment_passed",
+    )
     accuracy_qualified = _boolean(
         qualification.get("accuracy_qualified"), label="accuracy_qualified"
     )
-    if accuracy_qualified != phase6_passed:
-        raise ValueError("accuracy_qualified must equal phase6_passed")
-    if qualification.get("correctness_scope") != _PHASE6_SCOPE:
-        raise ValueError("qualification correctness scope differs")
+    if accuracy_qualified != phase6_deployment_passed:
+        raise ValueError(
+            "accuracy_qualified must equal phase6_deployment_passed"
+        )
+    if (
+        qualification.get("deployment_qualification_scope")
+        != DEPLOYMENT_QUALIFICATION_SCOPE
+    ):
+        raise ValueError("qualification deployment scope differs")
     if _boolean(qualification.get("benchmark_blocked"), label="benchmark_blocked"):
-        raise ValueError("Phase-6 result must not block baseline collection")
+        raise ValueError(
+            "Phase-6 deployment result must not block baseline collection"
+        )
     return copy.deepcopy(dict(qualification))
 
 
@@ -1146,11 +1173,20 @@ def aggregate_performance_runs(
         raise ValueError("all Phase-7 runs must use one protocol")
     if len({int(run["pid"]) for run in checked}) != len(checked):
         raise ValueError("cold-process runs must have distinct PIDs")
+    checked_provenance = _validate_provenance(
+        provenance, measured_runs=len(checked)
+    )
+    checked_qualification = _validate_qualification(
+        qualification,
+        expected_phase5_manifest_sha256=str(
+            checked_provenance["phase5_manifest_canonical_sha256"]
+        ),
+    )
     result = {
         "schema_version": PHASE7_METRICS_SCHEMA,
         "scope": PHASE7_SCOPE,
-        "provenance": _validate_provenance(provenance, measured_runs=len(checked)),
-        "qualification": _validate_qualification(qualification),
+        "provenance": checked_provenance,
+        "qualification": checked_qualification,
         "policy": next(iter(protocol_sets[0])),
         "token_mode": next(iter(protocol_sets[1])),
         "prefill_tokens": next(iter(protocol_sets[2])),
@@ -1181,8 +1217,15 @@ def validate_performance_metrics(metrics: Mapping[str, object]) -> None:
         checked.append(run)
     if len({int(run["pid"]) for run in checked}) != len(checked):
         raise ValueError("cold-process runs must have distinct PIDs")
-    _validate_provenance(value.get("provenance"), measured_runs=len(checked))
-    _validate_qualification(value.get("qualification"))
+    checked_provenance = _validate_provenance(
+        value.get("provenance"), measured_runs=len(checked)
+    )
+    _validate_qualification(
+        value.get("qualification"),
+        expected_phase5_manifest_sha256=str(
+            checked_provenance["phase5_manifest_canonical_sha256"]
+        ),
+    )
     protocol = (
         {str(run["policy"]) for run in checked},
         {str(run["token_mode"]) for run in checked},

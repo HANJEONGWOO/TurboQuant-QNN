@@ -28,10 +28,12 @@ from types import ModuleType
 from typing import Mapping, Sequence
 
 from turboquant_qnn.phase2.correctness import (
-    PHASE6_SCOPE,
     file_descriptor,
-    validate_correctness_metrics,
     verify_descriptor,
+)
+from turboquant_qnn.phase2.deployment_correctness import (
+    DEPLOYMENT_QUALIFICATION_SCOPE,
+    validate_deployment_qualification,
 )
 from turboquant_qnn.phase2.full_model import (
     canonical_json,
@@ -49,15 +51,36 @@ from turboquant_qnn.phase2.performance import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ARTIFACT_DIR = ROOT / ".phase2_performance" / "qwen3-1.7b"
-DEFAULT_PHASE5_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-1.7b"
-DEFAULT_PHASE6_ARTIFACT_DIR = ROOT / ".phase2_correctness" / "qwen3-1.7b"
-DEFAULT_STAGE_DIR = Path("/mnt/d/TurboQuant-QNN/stages/tq-full-model-stage")
+DEFAULT_ARTIFACT_DIR = (
+    ROOT / ".phase2_performance" / "qwen3-1.7b-all-w16a16-v81"
+)
+DEFAULT_PHASE5_ARTIFACT_DIR = (
+    ROOT / ".phase2_full_model" / "qwen3-1.7b-all-w16a16-v81"
+)
+DEFAULT_PHASE6_DEPLOYMENT_ARTIFACT_DIR = (
+    ROOT / ".phase2_correctness" / "qwen3-1.7b-all-w16a16-v81"
+)
+DEFAULT_STAGE_DIR = Path(
+    "/mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81"
+)
 DEFAULT_ADB = Path("/mnt/c/adb/adb.exe")
-DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-full-model"
+DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-all-w16a16-v81"
 PARSER_SOURCE = ROOT / "src" / "turboquant_qnn" / "phase2" / "performance.py"
+DEPLOYMENT_QUALIFICATION_SOURCES = (
+    ROOT / "scripts" / "phase2_deployment_correctness.py",
+    ROOT / "scripts" / "phase2_correctness.py",
+    ROOT / "scripts" / "phase2_w16a16_reference.py",
+    ROOT
+    / "src"
+    / "turboquant_qnn"
+    / "phase2"
+    / "deployment_correctness.py",
+    ROOT / "src" / "turboquant_qnn" / "phase2" / "correctness.py",
+    ROOT / "src" / "turboquant_qnn" / "phase2" / "w16a16_emulation.py",
+)
 
-PHASE7_SCHEMA = 1
+PHASE7_INDEX_SCHEMA = 2
+PHASE7_TELEMETRY_SCHEMA = 1
 PHASE7_SCOPE = "qwen3_1_7b_s26_cold_process_performance"
 DEFAULT_DECODE_STEPS = 8
 DEFAULT_MEASURED_RUNS = 3
@@ -143,26 +166,67 @@ def _load_phase5(path: Path) -> tuple[dict[str, object], Path]:
     return manifest, manifest_path
 
 
-def _qualification(path: Path) -> tuple[dict[str, object], dict[str, object]]:
-    metrics_path = path.expanduser().resolve() / "phase6_metrics.json"
+def _deployment_evaluator_source_sha256() -> str:
+    sources = {
+        str(source.relative_to(ROOT)): sha256_file(source)
+        for source in DEPLOYMENT_QUALIFICATION_SOURCES
+    }
+    return sha256_bytes(canonical_json(sources))
+
+
+def _qualification(
+    path: Path,
+    *,
+    phase5_manifest_sha256: str,
+) -> tuple[dict[str, object], dict[str, object]]:
+    metrics_path = (
+        path.expanduser().resolve() / "phase6_deployment_metrics.json"
+    )
     if not metrics_path.is_file() or metrics_path.is_symlink():
-        raise FileNotFoundError(f"Phase-6 metrics are missing: {metrics_path}")
+        raise FileNotFoundError(
+            f"Phase-6 deployment metrics are missing: {metrics_path}"
+        )
     metrics = json.loads(metrics_path.read_text())
-    validate_correctness_metrics(metrics)
-    passed = bool(metrics.get("passed"))
+    validate_deployment_qualification(metrics)
+    bindings = metrics.get("bindings")
+    if (
+        not isinstance(bindings, Mapping)
+        or bindings.get("phase5_manifest_sha256")
+        != phase5_manifest_sha256
+    ):
+        raise RuntimeError(
+            "Phase-6 deployment qualification uses another Phase-5 manifest"
+        )
+    if (
+        bindings.get("evaluator_source_sha256")
+        != _deployment_evaluator_source_sha256()
+    ):
+        raise RuntimeError(
+            "Phase-6 deployment evaluator source changed; regenerate the qualification"
+        )
+    passed_value = metrics.get("passed")
+    if type(passed_value) is not bool:
+        raise TypeError("Phase-6 deployment passed must be a boolean")
+    passed = passed_value
     qualification = {
-        "phase6_metrics_sha256": sha256_file(metrics_path),
-        "phase6_passed": passed,
-        "correctness_scope": str(metrics.get("scope")),
+        "phase6_deployment_metrics_sha256": sha256_file(metrics_path),
+        "phase6_deployment_passed": passed,
+        "deployment_phase5_manifest_sha256": phase5_manifest_sha256,
+        "deployment_qualification_scope": str(metrics.get("scope")),
         "benchmark_blocked": False,
         "accuracy_qualified": passed,
     }
-    if qualification["correctness_scope"] != PHASE6_SCOPE:
-        raise ValueError("Phase-6 correctness scope differs from the pinned contract")
+    if (
+        qualification["deployment_qualification_scope"]
+        != DEPLOYMENT_QUALIFICATION_SCOPE
+    ):
+        raise ValueError(
+            "Phase-6 deployment qualification scope differs from the pinned contract"
+        )
     source = {
         "path": str(metrics_path),
         "bytes": metrics_path.stat().st_size,
-        "sha256": qualification["phase6_metrics_sha256"],
+        "sha256": qualification["phase6_deployment_metrics_sha256"],
     }
     return qualification, source
 
@@ -338,7 +402,7 @@ def _validate_telemetry_sample(
     value = _exact_mapping(sample, _TELEMETRY_SAMPLE_FIELDS, label="telemetry sample")
     if (
         _strict_integer(value.get("schema_version"), label="sample.schema_version")
-        != PHASE7_SCHEMA
+        != PHASE7_TELEMETRY_SCHEMA
         or value.get("kind") != "sample"
         or _strict_integer(value.get("run_index"), label="sample.run_index") != run_index
         or _strict_integer(value.get("sequence"), label="sample.sequence") != sequence
@@ -549,7 +613,7 @@ def _parse_sample(text: str, *, run_index: int, sequence: int, pid: int) -> dict
         frequencies[fields[0]] = _parse_int(fields[1], "scaling_cur_freq")
 
     return {
-        "schema_version": PHASE7_SCHEMA,
+        "schema_version": PHASE7_TELEMETRY_SCHEMA,
         "kind": "sample",
         "run_index": run_index,
         "sequence": sequence,
@@ -667,7 +731,7 @@ def _read_telemetry(
     )
     if (
         _strict_integer(start.get("schema_version"), label="telemetry start schema")
-        != PHASE7_SCHEMA
+        != PHASE7_TELEMETRY_SCHEMA
         or start.get("kind") != "metadata"
         or _strict_integer(start.get("run_index"), label="telemetry start run") != run_index
         or _strict_integer(start.get("runner_pid"), label="telemetry start PID", minimum=1)
@@ -709,7 +773,7 @@ def _read_telemetry(
     )
     if (
         _strict_integer(end.get("schema_version"), label="telemetry end schema")
-        != PHASE7_SCHEMA
+        != PHASE7_TELEMETRY_SCHEMA
         or end.get("kind") != "end"
         or _strict_integer(end.get("run_index"), label="telemetry end run") != run_index
         or _strict_integer(end.get("runner_pid"), label="telemetry end PID", minimum=1)
@@ -782,7 +846,7 @@ def _run_once(
             _write_jsonl_line(
                 telemetry_stream,
                 {
-                    "schema_version": PHASE7_SCHEMA,
+                    "schema_version": PHASE7_TELEMETRY_SCHEMA,
                     "kind": "metadata",
                     "run_index": run_index,
                     "runner_pid": pid,
@@ -812,7 +876,7 @@ def _run_once(
             _write_jsonl_line(
                 telemetry_stream,
                 {
-                    "schema_version": PHASE7_SCHEMA,
+                    "schema_version": PHASE7_TELEMETRY_SCHEMA,
                     "kind": "end",
                     "run_index": run_index,
                     "runner_pid": pid,
@@ -891,9 +955,14 @@ def _provenance(
 
 
 def _source_hashes() -> dict[str, str]:
+    sources = {
+        Path(__file__).resolve(),
+        PARSER_SOURCE,
+        *DEPLOYMENT_QUALIFICATION_SOURCES,
+    }
     return {
-        str(Path(__file__).resolve().relative_to(ROOT)): sha256_file(Path(__file__).resolve()),
-        str(PARSER_SOURCE.relative_to(ROOT)): sha256_file(PARSER_SOURCE),
+        str(source.relative_to(ROOT)): sha256_file(source)
+        for source in sorted(sources)
     }
 
 
@@ -911,7 +980,7 @@ def _build_metrics(index: Mapping[str, object]) -> dict[str, object]:
 def _verify_index(
     artifact_dir: Path,
     phase5_dir: Path,
-    phase6_dir: Path,
+    phase6_deployment_dir: Path,
     stage_dir: Path,
     remote_dir: str,
 ) -> tuple[dict[str, object], dict[str, object]]:
@@ -924,7 +993,7 @@ def _verify_index(
         "scope",
         "schedule",
         "source_sha256",
-        "phase6_metrics_source",
+        "phase6_deployment_metrics_source",
         "provenance",
         "qualification",
         "runs",
@@ -932,16 +1001,23 @@ def _verify_index(
         raise ValueError("Phase-7 index fields differ")
     if (
         _strict_integer(index["schema_version"], label="index.schema_version")
-        != PHASE7_SCHEMA
+        != PHASE7_INDEX_SCHEMA
         or index["scope"] != PHASE7_SCOPE
     ):
         raise ValueError("Phase-7 index schema/scope differs")
     manifest, manifest_path = _load_phase5(phase5_dir)
     phase6 = _phase6_script()
     stage = phase6._verify_stage(stage_dir, manifest_path, remote_dir)
-    qualification, qualification_source = _qualification(phase6_dir)
-    if index["qualification"] != qualification or index["phase6_metrics_source"] != qualification_source:
-        raise RuntimeError("Phase-7 correctness qualification is stale")
+    qualification, qualification_source = _qualification(
+        phase6_deployment_dir,
+        phase5_manifest_sha256=sha256_bytes(canonical_json(manifest)),
+    )
+    if (
+        index["qualification"] != qualification
+        or index["phase6_deployment_metrics_source"]
+        != qualification_source
+    ):
+        raise RuntimeError("Phase-7 deployment qualification is stale")
     if index["source_sha256"] != _source_hashes():
         raise RuntimeError("Phase-7 orchestrator/parser source changed")
     schedule = index["schedule"]
@@ -1081,7 +1157,10 @@ def run_benchmark(args: argparse.Namespace) -> None:
         _safe_replace_root(artifact_dir)
     artifact_dir.mkdir(parents=True)
     manifest, manifest_path = _load_phase5(args.phase5_artifact_dir)
-    qualification, qualification_source = _qualification(args.phase6_artifact_dir)
+    qualification, qualification_source = _qualification(
+        args.phase6_deployment_artifact_dir,
+        phase5_manifest_sha256=sha256_bytes(canonical_json(manifest)),
+    )
     remote_dir = validate_remote_dir(args.remote_dir)
     stage_dir = args.stage_dir.expanduser().resolve()
     phase6 = _phase6_script()
@@ -1133,11 +1212,11 @@ def run_benchmark(args: argparse.Namespace) -> None:
         telemetry_period_seconds=args.telemetry_period_seconds,
     )
     index = {
-        "schema_version": PHASE7_SCHEMA,
+        "schema_version": PHASE7_INDEX_SCHEMA,
         "scope": PHASE7_SCOPE,
         "schedule": schedule,
         "source_sha256": _source_hashes(),
-        "phase6_metrics_source": qualification_source,
+        "phase6_deployment_metrics_source": qualification_source,
         "provenance": provenance,
         "qualification": qualification,
         "runs": runs,
@@ -1157,7 +1236,7 @@ def verify_existing(args: argparse.Namespace) -> None:
     index, metrics = _verify_index(
         artifact_dir,
         args.phase5_artifact_dir,
-        args.phase6_artifact_dir,
+        args.phase6_deployment_artifact_dir,
         args.stage_dir.expanduser().resolve(),
         validate_remote_dir(args.remote_dir),
     )
@@ -1181,7 +1260,9 @@ def _common(parser: argparse.ArgumentParser) -> None:
         "--phase5-artifact-dir", type=Path, default=DEFAULT_PHASE5_ARTIFACT_DIR
     )
     parser.add_argument(
-        "--phase6-artifact-dir", type=Path, default=DEFAULT_PHASE6_ARTIFACT_DIR
+        "--phase6-deployment-artifact-dir",
+        type=Path,
+        default=DEFAULT_PHASE6_DEPLOYMENT_ARTIFACT_DIR,
     )
     parser.add_argument("--stage-dir", type=Path, default=DEFAULT_STAGE_DIR)
     parser.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)

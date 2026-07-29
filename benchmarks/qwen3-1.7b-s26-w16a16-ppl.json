@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "scope": "qwen3_1_7b_s26_w16a16_teacher_ppl",
+  "report_updated": "2026-07-29",
+  "model": "Qwen/Qwen3-1.7B",
+  "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "device": { "product_model": "SM-S948N", "soc_model": "SM8850" },
+  "qairt": "2.48.0.260626",
+  "weight_profile": "all_w16a16_per_row_v1",
+  "attention": "CPU TurboQuant custom op; projections/MLP on S26 HTP (W16A16)",
+  "evaluation": {
+    "dataset": "Salesforce/wikitext",
+    "config": "wikitext-2-raw-v1",
+    "split": "test",
+    "dataset_revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+    "max_tokens": 1024,
+    "tokens": 1024,
+    "targets": 1023,
+    "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f",
+    "schedule": "16-token prefill + 1007 single-token teacher-forced decode",
+    "scoring": {
+      "s26": "Per-position S26 logits recovered to host",
+      "host_emulator": "Per-position host graph-boundary-emulator logits",
+      "common": "FP32 summed cross-entropy; PPL = exp(NLL/1023)"
+    }
+  },
+  "results": {
+    "s26_w16a16_fp16_kv": { "perplexity": 10.696863938588953 },
+    "s26_w16a16_tq4_lm_wht_kv": { "perplexity": 18.45714745090064 },
+    "host_w16a16_emulator_fp16_kv": { "perplexity": 10.7182 },
+    "host_w16a16_emulator_tq4_lm_wht_kv": { "perplexity": 20.168995967083667 }
+  },
+  "comparisons": {
+    "s26_tq4_vs_fp16": {
+      "absolute_delta": 7.760283512311687,
+      "relative_delta": 0.72547277004398
+    },
+    "host_emulator_tq4_vs_fp16": {
+      "absolute_delta": 9.450795967083668,
+      "relative_delta": 0.8817521568065223
+    },
+    "host_emulator_vs_s26_tq4": {
+      "relative_delta": 0.09274718754546751
+    }
+  },
+  "reproducibility": {
+    "method": "identical fp16 rerun on device",
+    "perplexity_run1": 10.696863938588953,
+    "perplexity_rerun": 10.696863938588953,
+    "bit_identical_logits": true,
+    "note": "S26 execution is deterministic; prefill/decode logit files byte-identical across runs"
+  },
+  "host_measurement": {
+    "kind": "QNN-metadata-matched graph-boundary diagnostic",
+    "htp_bit_exact": false,
+    "linear_accumulator": "FP32 dequantized matmul",
+    "kv_attention": "Python CPU TurboQuant reference path",
+    "dequantization": "Identity-memoized deterministic dequantization",
+    "memoization_validation": "Non-memoized partial PPL agrees to the displayed three decimals through 516 targets; full-run byte identity was not established",
+    "provenance_limit": "The retained Host FP16 value is available only as 10.7182. Raw summed NLL and full-run Host logit hashes were not preserved in this committed report, so that row is not independently byte-level reproducible from this JSON alone."
+  },
+  "references": {
+    "host_bf16_fp16_kv_chunk128": 10.739330957008807,
+    "host_bf16_tq4_lm_wht_kv_chunk128": 11.775175582015377,
+    "host_w16a16_emulator_note": "Protocol-matched diagnostic: 1024 tokens, 1023 targets, SHA ae46131c, 16-token prefill + 1007 single-token teacher-forced decode. The graph-boundary emulator is not an HTP bit-exact simulator."
+  },
+  "verdict": {
+    "fp16_sanity_check": "PASSED (device 10.697 vs host BF16 10.739, -0.4%)",
+    "matched_host_control": "The full host W16A16 graph-boundary emulation reproduces the dominant tq4 degradation: host 20.169 (+88.18% vs its FP16 KV control) and S26 18.457 (+72.55% vs its FP16 KV control).",
+    "interpretation": "The result strongly supports W16A16 graph-boundary perturbation combined with discrete 4-bit KV/attention sensitivity as the dominant mechanism for this profile. It provides no aggregate-PPL evidence of an additional S26-only quality collapse, but it does not establish bit-exact parity or exclude smaller or canceling device-specific differences.",
+    "host_device_gap": "Host tq4 PPL is 9.27% higher than S26. The cause of this observed gap is not isolated and is not assigned to HTP accumulator/requantization internals.",
+    "strict_correctness": "This PPL diagnostic does not replace the fixed Phase 6 tensor/token gate. The official same-policy Host-W16A16 versus S26 result is phase6_deployment_metrics.json.passed=false; the legacy BF16 comparison is non-gating.",
+    "decision": "Record as a known quality limitation of the current Qwen3-1.7B all-W16A16 plus tq4-lm-wht profile and use S26 PPL 18.457 as the Phase 3 differential regression baseline. Proceed without relaxing the strict correctness threshold."
+  }
+}

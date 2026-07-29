@@ -10,6 +10,10 @@ from types import ModuleType
 
 import pytest
 
+from turboquant_qnn.phase2.deployment_correctness import (
+    DEPLOYMENT_QUALIFICATION_SCOPE,
+    validate_deployment_qualification,
+)
 from turboquant_qnn.phase2.performance import (
     PHASE7_ATTENTION_CALLS_PER_STEP,
     PHASE7_HTP_CALLS_PER_STEP,
@@ -281,10 +285,11 @@ def _provenance(run_count: int) -> dict[str, object]:
 
 def _qualification(passed: bool = False) -> dict[str, object]:
     return {
-        "phase6_metrics_sha256": _hash("phase6"),
-        "phase6_passed": passed,
+        "phase6_deployment_metrics_sha256": _hash("phase6-deployment"),
+        "phase6_deployment_passed": passed,
+        "deployment_phase5_manifest_sha256": _hash("phase5-canonical"),
         "accuracy_qualified": passed,
-        "correctness_scope": "qwen3_1_7b_s26_end_to_end_correctness",
+        "deployment_qualification_scope": DEPLOYMENT_QUALIFICATION_SCOPE,
         "benchmark_blocked": False,
     }
 
@@ -302,7 +307,7 @@ def _telemetry_rows(module: ModuleType) -> list[dict[str, object]]:
     pid = 4321
     start_ns = 100
     sample = {
-        "schema_version": 1,
+        "schema_version": module.PHASE7_TELEMETRY_SCHEMA,
         "kind": "sample",
         "run_index": 0,
         "sequence": 0,
@@ -348,7 +353,7 @@ def _telemetry_rows(module: ModuleType) -> list[dict[str, object]]:
     }
     return [
         {
-            "schema_version": 1,
+            "schema_version": module.PHASE7_TELEMETRY_SCHEMA,
             "kind": "metadata",
             "run_index": 0,
             "runner_pid": pid,
@@ -358,7 +363,7 @@ def _telemetry_rows(module: ModuleType) -> list[dict[str, object]]:
         },
         sample,
         {
-            "schema_version": 1,
+            "schema_version": module.PHASE7_TELEMETRY_SCHEMA,
             "kind": "end",
             "run_index": 0,
             "runner_pid": pid,
@@ -521,11 +526,173 @@ def test_bool_as_int_extra_schema_and_qualification_disagreement_are_rejected():
             qualification=qualification,
         )
 
+    legacy = _qualification(False)
+    legacy["phase6_passed"] = legacy.pop("phase6_deployment_passed")
+    with pytest.raises(ValueError, match="fields differ"):
+        aggregate_performance_runs(
+            [run, {**copy.deepcopy(run), "pid": 4322}],
+            provenance=_provenance(2),
+            qualification=legacy,
+        )
+
 
 def test_schema_contract_explicitly_contains_provenance_and_qualification():
-    assert PHASE7_SCHEMA_CONTRACT["schema_version"] == 2
+    assert PHASE7_SCHEMA_CONTRACT["schema_version"] == 3
     assert "runner_binary_sha256" in PHASE7_SCHEMA_CONTRACT["provenance_fields"]
     assert "accuracy_qualified" in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
+    assert (
+        "phase6_deployment_metrics_sha256"
+        in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
+    )
+    assert (
+        "deployment_qualification_scope"
+        in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
+    )
+    assert (
+        "deployment_phase5_manifest_sha256"
+        in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
+    )
+    assert (
+        "phase6_metrics_sha256"
+        not in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
+    )
+
+
+def test_orchestrator_qualification_uses_only_validated_deployment_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    module = _orchestrator()
+    assert module.validate_deployment_qualification is validate_deployment_qualification
+    metrics_path = tmp_path / "phase6_deployment_metrics.json"
+    phase5_sha256 = _hash("phase5")
+    deployment = {
+        "scope": DEPLOYMENT_QUALIFICATION_SCOPE,
+        "bindings": {
+            "phase5_manifest_sha256": phase5_sha256,
+            "evaluator_source_sha256": (
+                module._deployment_evaluator_source_sha256()
+            ),
+        },
+        "passed": False,
+    }
+    metrics_path.write_text(json.dumps(deployment))
+    validated: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        module,
+        "validate_deployment_qualification",
+        lambda value: validated.append(value),
+    )
+
+    qualification, source = module._qualification(
+        tmp_path, phase5_manifest_sha256=phase5_sha256
+    )
+
+    assert validated == [deployment]
+    assert qualification == {
+        "phase6_deployment_metrics_sha256": module.sha256_file(metrics_path),
+        "phase6_deployment_passed": False,
+        "deployment_phase5_manifest_sha256": phase5_sha256,
+        "deployment_qualification_scope": DEPLOYMENT_QUALIFICATION_SCOPE,
+        "benchmark_blocked": False,
+        "accuracy_qualified": False,
+    }
+    assert source["path"] == str(metrics_path.resolve())
+    assert source["sha256"] == qualification["phase6_deployment_metrics_sha256"]
+
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "phase6_metrics.json").write_text("{}")
+    with pytest.raises(FileNotFoundError, match="deployment metrics"):
+        module._qualification(
+            legacy_dir, phase5_manifest_sha256=phase5_sha256
+        )
+
+    with pytest.raises(RuntimeError, match="another Phase-5 manifest"):
+        module._qualification(
+            tmp_path, phase5_manifest_sha256=_hash("other-phase5")
+        )
+
+    deployment["passed"] = 0
+    metrics_path.write_text(json.dumps(deployment))
+    with pytest.raises(TypeError, match="must be a boolean"):
+        module._qualification(
+            tmp_path, phase5_manifest_sha256=phase5_sha256
+        )
+
+    deployment["passed"] = False
+    deployment["bindings"]["evaluator_source_sha256"] = _hash("stale")
+    metrics_path.write_text(json.dumps(deployment))
+    with pytest.raises(RuntimeError, match="evaluator source changed"):
+        module._qualification(
+            tmp_path, phase5_manifest_sha256=phase5_sha256
+        )
+
+
+def test_orchestrator_rejects_bf16_metrics_as_deployment_qualification(
+    tmp_path: Path,
+):
+    module = _orchestrator()
+    (tmp_path / "phase6_deployment_metrics.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "scope": "qwen3_1_7b_s26_end_to_end_correctness",
+                "passed": False,
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="deployment qualification contract"):
+        module._qualification(
+            tmp_path, phase5_manifest_sha256=_hash("phase5")
+        )
+
+
+def test_orchestrator_index_rejects_legacy_field_and_schema(
+    tmp_path: Path,
+):
+    module = _orchestrator()
+    assert module.PHASE7_INDEX_SCHEMA == 2
+    assert module.PHASE7_TELEMETRY_SCHEMA == 1
+    assert (
+        "src/turboquant_qnn/phase2/deployment_correctness.py"
+        in module._source_hashes()
+    )
+    index = {
+        "schema_version": module.PHASE7_INDEX_SCHEMA,
+        "scope": module.PHASE7_SCOPE,
+        "schedule": {},
+        "source_sha256": {},
+        "phase6_metrics_source": {},
+        "provenance": {},
+        "qualification": {},
+        "runs": [],
+    }
+    index_path = tmp_path / "performance_index.json"
+    index_path.write_text(json.dumps(index))
+
+    with pytest.raises(ValueError, match="index fields differ"):
+        module._verify_index(
+            tmp_path,
+            tmp_path / "phase5",
+            tmp_path / "phase6",
+            tmp_path / "stage",
+            "/data/local/tmp/turboquant-phase2-full-model",
+        )
+
+    index["phase6_deployment_metrics_source"] = index.pop(
+        "phase6_metrics_source"
+    )
+    index["schema_version"] = module.PHASE7_INDEX_SCHEMA - 1
+    index_path.write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="index schema/scope differs"):
+        module._verify_index(
+            tmp_path,
+            tmp_path / "phase5",
+            tmp_path / "phase6",
+            tmp_path / "stage",
+            "/data/local/tmp/turboquant-phase2-full-model",
+        )
 
 
 def test_orchestrator_provenance_uses_canonical_native_source_set(
