@@ -686,14 +686,15 @@ library version, source fingerprint는
 [`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
 보존했습니다. RTX 3090에서 peak CUDA reservation은 15.55 GiB였습니다.
 
-| Mode | Rotation | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
-| --- | :---: | ---: | ---: | ---: | ---: |
-| `fp16` | — | 7.13 | 0.00% | 143.86 | 0.00% |
-| `tq4-lm` | R.R. | 7.11 | -0.22% | 37.09 | 74.22% |
-| `tq4-lm-wht` (Phase 2 후보) | WHT | 7.16 | +0.37% | 37.09 | 74.22% |
-| `tq2-4` | R.R. | 7.13 | -0.02% | 24.73 | **82.81%** |
+| Mode | Rotation | QJL | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: |
+| `fp16` | — | X | 7.13 | 0.00% | 143.86 | 0.00% |
+| `tq4-lm` | R.R. | X | 7.11 | -0.22% | 37.09 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 7.16 | +0.37% | 37.09 | 74.22% |
+| `tq2-4` | R.R. | X | 7.13 | -0.02% | 24.73 | **82.81%** |
+| `tq4-lm-qjl` | R.R. | O (K only) | 7.39 | +3.71% | 37.65 | 73.83% |
 
-표에 표시한 세 compressed mode는 fp16 대비 상대 PPL delta 10% 기준을
+표에 표시한 네 compressed mode는 fp16 대비 상대 PPL delta 10% 기준을
 통과했습니다. `tq4-lm-wht`의 관측값은 PPL 7.16, fp16 대비
 +0.37%였습니다. 후보의 payload는 37.09 MiB로 fp16보다 74.22%
 작았고 static data는 0.08 MiB였습니다. 이는 dense `tq4-lm`의 static data
@@ -726,7 +727,7 @@ PYTHONPATH=src python scripts/evaluate_hf.py \
   --max-tokens 1024 \
   --chunk-size 128 \
   --threads 8 \
-  --modes fp16,tq4-lm,tq4-lm-wht,tq4-uniform,tq2-4
+  --modes fp16,tq4-lm,tq4-lm-wht,tq4-uniform,tq2-4,tq4-lm-qjl
 ```
 
 이 전체 측정 명령에는 main table 밖의 `tq4-uniform` ablation도 포함되므로
@@ -751,12 +752,13 @@ non-TurboQuant ablation이므로 이 주 결과표들에는 포함하지 않습�
 
 **Qwen3-4B** (revision `1cfa9a7208912126459214e8b04321603b3df60c`, fp16 PPL 9.99)
 
-| Mode | Rotation | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
-| --- | :---: | ---: | ---: | ---: | ---: |
-| `fp16` | — | 9.99 | 0.00% | 143.86 | 0.00% |
-| `tq4-lm` | R.R. | 10.64 | +6.50% | 37.09 | 74.22% |
-| `tq4-lm-wht` (Phase 2 후보) | WHT | 10.43 | +4.41% | 37.09 | 74.22% |
-| `tq2-4` | R.R. | 11.28 | +12.92% | 24.73 | **82.81%** |
+| Mode | Rotation | QJL | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: |
+| `fp16` | — | X | 9.99 | 0.00% | 143.86 | 0.00% |
+| `tq4-lm` | R.R. | X | 10.64 | +6.50% | 37.09 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 10.43 | +4.41% | 37.09 | 74.22% |
+| `tq2-4` | R.R. | X | 11.28 | +12.92% | 24.73 | **82.81%** |
+| `tq4-lm-qjl` | R.R. | O (K only) | 10.51 | +5.25% | 37.65 | 73.83% |
 
 **Qwen3-1.7B** (revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`, fp16 PPL 10.74)
 
@@ -768,11 +770,14 @@ non-TurboQuant ablation이므로 이 주 결과표들에는 포함하지 않습�
 | `tq2-4` | R.R. | X | 11.96 | +11.35% | 19.23 | **82.81%** |
 | `tq4-lm-qjl` | R.R. | O (K only) | 33.56 | +212.52% | 29.28 | 73.83% |
 
-QJL 행은 token SHA-256
-`ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f`,
-평가 source SHA-256
-`095cd83771764aa447386ff534e95a1a4986ec59820488ebaaeb1b6a3b0cd3da`에서
-측정한 현재 구현 결과입니다.
+8B·4B·1.7B 세 표는 각 모델당 한 번의 실행에서 나온 값이며, 세 benchmark JSON과
+동일합니다. 모든 행이 token SHA-256
+`ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f`와 평가
+source SHA-256
+`095cd83771764aa447386ff534e95a1a4986ec59820488ebaaeb1b6a3b0cd3da`를 공유하므로
+한 파일 안에 서로 다른 구현의 수치가 섞여 있지 않습니다. `tq4-lm-qjl` 행은
+현재의 **orthogonal K-only QJL**(`qjl_projection = orthogonal`) 구현 값이고,
+나머지 mode는 이전 저장값을 bit 단위로 재현했습니다.
 
 위 `tq4-lm-wht` PPL 11.78은 **BF16/CUDA, `chunk_size=128`** 결과입니다.
 Phase 2의 W16A16, 16-token prefill + M=1 decode 조건에서 측정한 Host/S26
@@ -787,10 +792,11 @@ PPL은 [별도의 deployment baseline](#phase-2-대표-ppl-baseline)으로 구�
   4B에서는 `tq2-4`(+12.92%)가,
   1.7B에서는 `tq4-lm`(+18.39%), `tq2-4`(+11.35%) 및
   `tq4-lm-qjl`(+212.52%)이 기준을 넘습니다. `tq4-lm-wht`는 4B와
-  1.7B에서 모두 10% 이내입니다.
-- **현재 QJL 구현은 품질 기준을 통과하지 못합니다.** K에만 orthogonal QJL을
-  적용하고 V를 4-bit MSE-only로 유지한 결과도 1.7B PPL이 33.56이므로,
-  현재는 배포 후보가 아니라 QJL 실험·검증 mode로 봐야 합니다.
+  1.7B에서 모두 10% 이내이고, `tq4-lm-qjl`은 8B(+3.71%)와 4B(+5.25%)에서만
+  10% 이내입니다.
+- **orthogonal K-only QJL은 8B/4B에서 10% 기준을 통과하고 1.7B에서는 통과하지
+  못합니다.** 8B +3.71%, 4B +5.25%, 1.7B +212.52%입니다.
+
 - **codebook 효과가 배포 크기에서 극적입니다.** 주 결과표 밖의 non-TurboQuant
   ablation과 비교하면, 1.7B에서 동일 WHT rotation 위의
   `tq4-lm-wht`(Lloyd-Max, +9.65%)와 `tq4-uniform`(uniform, +73.68%) 차이가 큽니다.
@@ -808,8 +814,10 @@ PPL은 [별도의 deployment baseline](#phase-2-대표-ppl-baseline)으로 구�
 정리하면 8B 결과는 알고리즘 정확성의 상한 검증이고, 실제 배포 타깃(1.7B/3–4B)에서
 near-lossless를 얻으려면 비대칭 K/V 정책(K bit 상향 + token-0 sink + outlier 채널
 보호)과 WHT + Lloyd-Max codebook 조합이 필요합니다. 위 표의 대칭 preset run은 그
-조합을 포함하지 않습니다. QJL 행은 K-only QJL/V MSE-only 비대칭 정책이지만,
-이 측정에서는 near-lossless 품질을 달성하지 못했습니다.
+조합을 포함하지 않습니다. QJL 행은 K-only QJL/V MSE-only 비대칭 정책으로 8B와
+4B에서는 10% 기준을 통과했지만, 어느 크기에서도 near-lossless는 아니고 배포
+타깃인 1.7B에서는 통과하지 못했습니다. QJL residual 자체는 3-bit 기반 control을
+모든 크기에서 개선하므로, 1.7B의 병목은 residual이 아니라 저비트 MSE stage입니다.
 
 ### Qwen3-8B CUDA smoke
 
