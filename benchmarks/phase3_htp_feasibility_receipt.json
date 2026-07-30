@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "scope": "phase3_htp_custom_op_feasibility",
+  "report_updated": "2026-07-30",
+  "summary": "Both Phase-3 feasibility gates pass on real S26 hardware: (3A-execute) a custom QHPI op-package executes on the V81 HTP with byte-exact output and no non-HTP fallback; (3A-probe) that HTP custom op writes into an application-owned rpcmem/ION allocation which the CPU reads back with zero staging copies, write bounded to the tensor extent.",
+  "device": { "product_model": "SM-S948N", "soc_model": "SM8850", "dsp_arch": "hexagon-v81", "serial": "R5KYB0654BW" },
+  "toolchain": {
+    "qairt": "2.48.0.260626",
+    "hexagon_sdk": "6.6.0.0",
+    "hexagon_tools": "19.0.07",
+    "hexagon_clang": "QuIC LLVM Hexagon Clang version 19.0.07",
+    "android_ndk": "r26c",
+    "ndk_clang": "17.0.2 (android r487747e)",
+    "op_package_interface": "QHPI (QNN Hexagon Prepare Interface); qhpi_init registration entry"
+  },
+  "op_package": {
+    "name": "examples.OpPackage",
+    "interface_provider": "exampleInterfaceProvider",
+    "source": "QAIRT examples/QNN/OpPackage/HTP/QHPI (Relu/Softmax/MaxPool)",
+    "ops_registered": ["Relu", "Softmax", "Softmax_Crouton", "MaxPool2d"],
+    "note": "Placeholder feasibility op-package. The real tq_kv_append_htp op is Phase-3B and reuses this proven QHPI build recipe.",
+    "artifacts": {
+      "v81_skel": { "file": "libOpPkgExample_v81skel.so", "sha256": "dd3b831f9f226955ffa88547867f6458732ad518755c100b8521857129a5aa10", "target": "hexagon-v81 :HTP (execute kernel)" },
+      "arm_prepare": { "file": "libOpPkgExample_arm.so", "sha256": "97f3a17275e59cbf1f3b170424b0c293f42d743651ece390fe31b202d38fa661", "target": "aarch64-android :CPU (prepare/validation registration, NOT a CPU execution fallback)" },
+      "canary_model": { "file": "libqnn_canary_model.so", "sha256": "c5ac2e6bb8a2d1ded23fbeb6cf4a3784d4cc92147cee70b2b76a8362f52d7087", "source": "device/tq_htp_canary_model.cpp" },
+      "probe_binary": { "file": "tq_htp_shared_probe", "sha256": "8b58be906db18dab344e56496cfa03e129134adf5332c03c908b3f4cac546b25", "source": "device/tq_htp_shared_probe.cpp" }
+    }
+  },
+  "gate_3a_execute": {
+    "status": "PASS",
+    "harness": "qnn-net-run --backend libQnnHtp.so --model libqnn_canary_model.so --op_packages <arm>:exampleInterfaceProvider:CPU,libOpPkgExample_v81skel.so:exampleInterfaceProvider:HTP",
+    "input": [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0],
+    "output": [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 2.0, 3.0],
+    "exact_relu_match": true,
+    "dsp_evidence": "qhpi_registry.cc:360 Matched kernel 'examples.OpPackage::reluImplFp16<Flat4<Float16>>', creating PluginOp! -> Graph canary_graph execution finished with result 0",
+    "negative_controls": {
+      "no_op_packages": "EXIT=14, MODEL_GRAPH_OP_VALIDATION_ERROR (op cannot validate without the package)",
+      "arm_cpu_only_no_v81_htp": "EXIT=17, Graph Execution failure, no output (execution requires the V81 HTP skel; there is no silent fallback)"
+    },
+    "root_causes_fixed": [
+      "classic macro op-package interface -> DSP 'Undefined symbol qhpi_init'; fixed by building the QHPI-interface op-package that exports qhpi_init",
+      "absolute-path V81 skel in --op_packages -> DSP path mangling / skel not found; fixed by referencing the V81 skel by basename so the DSP resolves it on ADSP_LIBRARY_PATH/CWD",
+      "SDK/tools version pins (SDK 6.4.0 / tools 19.0.04) mismatched installed 6.6.0.0 / 19.0.07; fixed by overriding HEXAGON_SDK_ROOT_V*/HEXAGON_TOOLS_VERSION_* on the make command line (no SDK downgrade needed)"
+    ]
+  },
+  "gate_3a_probe": {
+    "status": "PASS",
+    "harness": "device/tq_htp_shared_probe.cpp (composes canary graph, backs I/O tensors with app-owned rpcmem ION memhandles, poisons output allocation, executes on HTP, CPU reads same allocation)",
+    "trials": ["nonalias", "nonalias_offset_a", "nonalias_offset_b", "alias_inplace", "nonalias_repeat", "alias_repeat"],
+    "passes": "6/6",
+    "sentinel_written_by_htp": true,
+    "guard_bytes_intact": true,
+    "total_staging_copies": 0,
+    "mechanism": "rpcmem_alloc -> rpcmem_to_fd -> Qnn_MemDescriptor{QNN_MEM_TYPE_ION,fd} -> QnnMem_register -> tensor memType=MEMHANDLE; graphExecute is synchronous (its return is the completion barrier); CPU reads the identical rpcmem pointer.",
+    "note": "Intra-allocation slot-offset addressing (token N -> offset N*stride in ONE persistent KV allocation) is internal to the append op and is validated in Phase-3B, not here."
+  },
+  "gate_3b_fp16_rounding": {
+    "status": "PARTIAL (numerical core verified; full op not yet built)",
+    "claim": "The S26 HTP fp16 conversion is byte-identical to the CPU float_to_half (round-to-nearest-even) that tq_kv_append_cpu uses for TQ_KV_ENCODING_FLOAT16.",
+    "harness": "device/tq_htp_cast_fp16_model.cpp (Cast fp32->fp16 on HTP) + scripts/phase3_fp16_rounding_parity.py; stress set = round-to-even ties, fp16 denormals, negatives, near/over fp16-max (7672 values)",
+    "cast_model_sha256": "1cbfeb37b35d8a421391ca24c7e989bf73039c1d01a6aa102554a329bd3474a4",
+    "in_range_byte_exact": "7669/7669",
+    "clamp_finding": "The 2 out-of-range values (|x|>65504) diverge: raw Cast -> +/-inf, CPU clamps -> +/-65504. TqKvAppendFp16 must apply the +/-65504 clamp BEFORE the fp16 store to be byte-exact (real head-normalized/RoPE'd K/V never reach this).",
+    "remaining": "Author the TqKvAppendFp16 QHPI op (clamp+convert kernel), write into the KV-slot memhandle at packed_offset + layer*layer_stride + head*head_stride + (position+row)*token_bytes, and a full-buffer byte parity harness vs tq_kv_append_cpu."
+  },
+  "scope_boundary": {
+    "done": "Feasibility gates 3A-execute + 3A-probe (custom HTP op executes; HTP writes app-managed shared memory with CPU zero-copy readback). 3B numerical core (HTP fp16 rounding == CPU float_to_half, in-range byte-exact).",
+    "not_yet_done": "3B full tq_kv_append_htp FP16 op (clamp+convert kernel writing KV slots) + full-buffer byte-exact parity, 3C (tq4-lm-wht append parity: signed WHT + Lloyd-Max codebook + 4-bit nibble packing on HVX), 3D (phase2_full_model integration, --kv-append-backend cpu|htp, fail-closed completion-fence verifier, gates).",
+    "risk_retired": "The previously-unknown hard blockers (whether a custom op-package can load+execute on the production S26 CDSP; whether an HTP op can write app-managed KV with CPU zero-copy readback; whether HTP fp16 rounding matches the CPU reference) are all resolved with hardware evidence."
+  }
+}
