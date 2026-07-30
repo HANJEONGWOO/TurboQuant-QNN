@@ -32,7 +32,7 @@ tq4-lm-wht = 18.4571 (`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`).
 |---|---|---|
 | **3A-execute** — custom op-package executes on V81 HTP, no fallback | **PASS (hardware)** | exact relu output; DSP `qhpi_registry` kernel match; 2 negative controls fail |
 | **3A-probe** — HTP op writes app-owned shared allocation, CPU zero-copy readback | **PASS (hardware)** | `tq_htp_shared_probe`: passes 6/6, guards intact, copies 0 |
-| **3B numerical core** — HTP fp16 rounding == CPU `float_to_half` | **PASS (hardware)** | Cast fp32→fp16: in-range byte-exact 7669/7669 (ties/denormals/negatives) |
+| **3B conversion primitive** — HTP fp16 conversion (built-in Cast) == CPU `float_to_half` | **PASS (hardware)** | Cast fp32→fp16: in-range byte-exact 7669/7669 (ties/denormals/negatives). Scope: the Cast primitive, **not** the custom-op store path |
 | **3B full** — `tq_kv_append_htp` FP16 op (clamp+convert kernel, KV-slot write) + full-buffer parity | not built | — |
 | **3C** — tq4-lm-wht append parity | not started | — |
 | **3D** — `phase2_full_model` integration, `--kv-append-backend cpu\|htp`, fail-closed completion-fence verifier, gates | not started | — |
@@ -110,9 +110,12 @@ Result — `passes=6/6, total_staging_copies=0` across `nonalias`,
 `nonalias_offset_a/b` (allocation-size / address variation), `alias_inplace`
 (input and output the same allocation), and repeated runs. Every trial:
 `sentinel_ok=1` (HTP wrote the correct relu output into the app allocation),
-`guard_ok=1` (bytes past the tensor extent stayed `0xA5` — the write did not
-overrun into the rest of the app allocation), `copies=0` (the app buffer **is**
-the tensor memory; nothing is copied on the HTP→CPU path).
+`guard_ok=1` (**trailing** bytes past the tensor extent stayed `0xA5` — the
+write did not overrun; a leading guard is not testable since the memhandle maps
+from the allocation base), `copies=0` **by construction** (not a runtime-measured
+counter: the CPU reads the same rpcmem pointer that backs the tensor memhandle,
+so the HTP→CPU readback path contains no memcpy). The `*_offset_a/b` trials vary
+the **allocation size** (address/layout), not a KV token-slot offset.
 
 This proves the physical premise of HTP KV append: a custom HTP op can write
 into an application-managed shared allocation that the CPU reads with no copy,
@@ -122,18 +125,25 @@ offset `N*stride` within one persistent KV allocation).
 
 ---
 
-## 3B — FP16 append: numerical core verified, full op remaining
+## 3B — FP16 append: conversion primitive verified, full op remaining
 
 The FP16 KV store is exactly `float_to_half(clamp(x, ±65504))` per head/token
 (`tq_store_vector_cpu`, `TQ_KV_ENCODING_FLOAT16`) — no transform, no metadata.
-The one non-trivial numeric step is the fp16 conversion. `Cast(fp32→fp16)` on
-the HTP over a 7672-value stress set (round-to-even ties, fp16 denormals,
-negatives, near/over fp16-max) is **byte-identical to the CPU `float_to_half`
-for all 7669 in-range values** (`device/tq_htp_cast_fp16_model.cpp`,
-`scripts/phase3_fp16_rounding_parity.py`). The only divergence is `|x|>65504`,
-where raw Cast yields `±inf` while the CPU clamps to `±65504` — so
-`TqKvAppendFp16` must apply the `±65504` clamp **before** conversion to be
-byte-exact (head-normalized / RoPE'd K/V never actually reach this range).
+The one non-trivial numeric step is the fp16 conversion. The built-in
+`Cast(fp32→fp16)` op on the HTP over a 7672-value stress set (round-to-even
+ties, fp16 denormals, negatives, near/over fp16-max) is **byte-identical to the
+CPU `float_to_half` for all 7669 in-range values**
+(`device/tq_htp_cast_fp16_model.cpp`, `scripts/phase3_fp16_rounding_parity.py`;
+qnn-net-run widens the fp16 output to fp32 losslessly, so the compare runs in
+fp32 space). The only divergence is `|x|>65504`, where raw Cast yields `±inf`
+while the CPU clamps to `±65504` — so `TqKvAppendFp16` must apply the `±65504`
+clamp **before** conversion to be byte-exact (head-normalized / RoPE'd K/V never
+actually reach this range).
+
+**Scope caveat:** this validates the fp16 rounding **primitive** (the built-in
+Cast), not the `TqKvAppendFp16` custom-op store path. The custom op's own fp16
+store must be re-verified byte-for-byte when it is built; this result makes that
+likely but does not prove it.
 
 **Remaining for full 3B:** author the `TqKvAppendFp16` QHPI op (clamp+convert
 kernel), have it write each head's `head_dim` fp16 values into the KV-cache
