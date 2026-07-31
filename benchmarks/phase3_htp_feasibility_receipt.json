@@ -94,9 +94,37 @@
     },
     "not_in_scope_here": "Batched multi-slot execution (one execute per slot here), and integration into phase2_full_model with a persistent KV memhandle + --kv-append-backend switch (that is 3D). The per-slot offset-memhandle write mechanism and the CPU-parity contract are proven."
   },
+  "gate_3c_tq4": {
+    "status": "PASS",
+    "claim": "The examples.OpPackage::TqKvAppendTq4 HTP custom op is byte-identical to the ACTUAL production kernel tq_kv_append_cpu (TQ_KV_ENCODING_TURBOQUANT4) over the WHOLE KV allocation -- both the packed 4-bit indices AND the FP16 norm metadata -- for M=1 decode and M=16 prefill.",
+    "reference_kernel": "Real tq_kv_append_cpu + MappedKvCache factory linked from device/phase2_full_model.cpp (-DTQ_KV_APPEND_NO_MAIN -DTQ_KV_APPEND_TEST_SUPPORT). No re-implemented reference.",
+    "op_source": "device/tq_kv_append_tq4_op.cpp",
+    "model_source": "device/tq_htp_kv_append_tq4_model.cpp (4 in: values/signs_in/signs_out/codebook; 2 out: packed ufixed8 + norm fp16)",
+    "harness_source": "device/tq_htp_kv_append_tq4_probe.cpp",
+    "build_repro": "scripts/phase3_kv_append_tq4.sh all  (fail-closed; logs under stage evidence/)",
+    "exact_pipeline": "per head-vector, replicating the CPU FP32 order: (1) non-finite check; (2) norm^2 sequential sum, norm=sqrtf; (3-6) if norm>1e-12: r=v/norm*signs_in, fwht (butterfly then *1/sqrtf(D)), *signs_out (else r=0); (7) boundaries[j]=(cb[j]+cb[j+1])*0.5f, code=lower_bound(boundaries,r[ch]); (8) even->low nibble/odd->high nibble; (9) norm meta = Float16(min(norm,65504)).",
+    "result": "every config: FULL-BUFFER PARITY total=135552 bytes mismatches=0 memcmp=0; guard (4096B each) corrupted=0; executes=16. Byte-exact on the first hardware run (no tolerance).",
+    "configs_verified": {
+      "decode_M1": ["L1/pos5 x {random,zero,impulse,outlier,boundary}", "random L0/pos0", "random L1/pos63"],
+      "prefill_M16": ["L1/pos0 x {random,boundary,outlier}", "random L0/pos48 (capacity boundary)"]
+    },
+    "nan_inf_contract": "non-finite -> tq_kv_append_cpu returns TQ_STATUS_EXECUTION_ERROR ('TurboQuant KV append received a non-finite value'); HTP dispatch path pre-checks finiteness and refuses to execute -> both fail closed, no commit/attention.",
+    "negative_control": "qnn-net-run ARM :CPU only (no V81 :HTP) -> EXIT=17 Graph Execution failure, no Result output.",
+    "kernel_match": "qhpi_registry.cc:360: Matched kernel 'examples.OpPackage::tqKvAppendTq4Impl', creating PluginOp!",
+    "boundary_and_tie_note": "The 'boundary' category is a near-boundary stress (drives rotated channels close to the Lloyd-Max midpoints). The exact center tie is covered by the 'zero' input: norm~0 -> every rotated[ch]=0.0f, which lands on the codebook's central boundary (~0) and exercises the lower_bound tie identically on CPU and HTP.",
+    "staging_copy_accounting": "no KV-output staging, no full-cache copy, no HTP->CPU copy. Per run input_copies=22 (16 per-head FP32 value gathers + 6 one-time FP32 transform copies: signs_in/out/codebook x K/V). input_copy_bytes = 10368 for M=1 decode (16*512 values + 2176 transform) and 133248 for M=16 prefill (16*8192 values + 2176 transform); the harness prints the exact count each run. Input path only.",
+    "artifacts": {
+      "v81_skel": "libOpPkgExample_v81skel.so sha256 1198b039530f3aef5b68ef789ae0ec192662cfc13e906d69e5e37cf6aadab0f7 (fp16 + tq4 ops)",
+      "arm_prepare": "libOpPkgExample_arm.so sha256 1c5ebe26a9ece9e0c6c0aeb1feb9c1de36fcd928e1ec7745bc9323de5971fb42",
+      "decode_model": "libqnn_tq4_decode.so sha256 050427d46ff4b29da41999d8b3b093025e9132be48f4f725d237d1ec52171138",
+      "prefill_model": "libqnn_tq4_prefill.so sha256 71b8fdab3d46463a447e28024ace8e64af648d7362a26f8eef889911d46fe8de",
+      "harness": "tq_htp_kv_append_tq4_probe sha256 8299002d1b741e231cca5e747acd8cf8d3ac78b217be9e148b62c048403b718b"
+    },
+    "not_in_scope_here": "Integration into phase2_full_model with a persistent KV memhandle + --kv-append-backend switch + fail-closed completion-fence verifier + PPL gates (that is 3D). The transforms here are deterministic valid test transforms; the deployed per-layer signs/codebook are supplied by the manifest at 3D integration."
+  },
   "scope_boundary": {
-    "done": "3A-execute + 3A-probe (custom HTP op executes; HTP writes app-managed shared memory with CPU zero-copy readback). 3B: HTP fp16 rounding == CPU float_to_half AND the TqKvAppendFp16 custom op is full-buffer byte-exact vs tq_kv_append_cpu FP16.",
-    "not_yet_done": "3C (tq4-lm-wht append parity: signed WHT + Lloyd-Max codebook + 4-bit nibble packing + fp16 norm metadata on HVX), 3D (phase2_full_model integration, persistent KV memhandle, --kv-append-backend cpu|htp, fail-closed completion-fence verifier, PPL gates).",
-    "risk_retired": "The previously-unknown hard blockers (custom op-package load+execute on the production S26 CDSP; HTP op writing app-managed KV with CPU zero-copy readback; HTP fp16 rounding matching CPU; a custom op byte-exactly reproducing the CPU FP16 packing into the strided KV layout) are all resolved with hardware evidence."
+    "done": "3A-execute + 3A-probe; 3B (fp16 rounding + TqKvAppendFp16 full-buffer byte-exact vs tq_kv_append_cpu); 3C (TqKvAppendTq4 full-buffer byte-exact -- packed 4-bit indices + FP16 norm metadata -- vs tq_kv_append_cpu, M=1 decode + M=16 prefill, all input categories).",
+    "not_yet_done": "3D (phase2_full_model integration, persistent KV memhandle, --kv-append-backend cpu|htp, fail-closed completion-fence verifier, PPL gates).",
+    "risk_retired": "All previously-unknown blockers resolved with hardware evidence: custom op-package load+execute on production S26 CDSP; HTP op writing app-managed KV with CPU zero-copy readback; HTP fp16 rounding == CPU; and a custom HTP op byte-exactly reproducing BOTH the FP16 and the full tq4-lm-wht (norm+WHT+Lloyd-Max+nibble+fp16-norm) CPU packing into the strided KV layout."
   }
 }

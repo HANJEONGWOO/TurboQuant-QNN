@@ -34,16 +34,18 @@ tq4-lm-wht = 18.4571 (`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`).
 | **3A-probe** — HTP op writes app-owned shared allocation, CPU zero-copy readback | **PASS (hardware)** | `tq_htp_shared_probe`: passes 6/6, guards intact, copies 0 |
 | **3B conversion primitive** — HTP fp16 conversion (built-in Cast) == CPU `float_to_half` | **PASS (hardware)** | Cast fp32→fp16: in-range byte-exact 7669/7669 (ties/denormals/negatives) |
 | **3B full op** — `TqKvAppendFp16` custom op + full-buffer parity vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0` over 524672 bytes; M=1 decode + M=16 prefill incl. capacity boundary; guards intact; NaN/Inf fail-closed; negative control + kernel match |
-| **3C** — tq4-lm-wht append parity | not started | — |
+| **3C** — `TqKvAppendTq4` custom op + full-buffer parity (packed + FP16 norm) vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0`; M=1 decode + M=16 prefill; random/zero/impulse/outlier/boundary; guards; NaN/Inf; negative control + kernel match |
 | **3D** — `phase2_full_model` integration, `--kv-append-backend cpu\|htp`, fail-closed completion-fence verifier, gates | not started | — |
 
 The 3A gates answered the genuine unknowns — **can a custom op-package load and
 execute on a production S26 CDSP, and can an HTP op write into
 application-managed KV memory that the CPU then reads without a copy?** — both
-**yes** on hardware. **3B is now complete**: the `TqKvAppendFp16` custom op is
-full-buffer byte-exact vs the CPU FP16 reference, writing the correct strided KV
-slots in one shared allocation. **3C and 3D remain**, so Phase 3 as a whole is
-**substantially in progress, not complete.**
+**yes** on hardware. **3B and 3C are now complete**: the `TqKvAppendFp16` and
+`TqKvAppendTq4` custom ops are full-buffer byte-exact vs the real
+`tq_kv_append_cpu` (FP16, and the full tq4-lm-wht packed indices + FP16 norm
+metadata), writing the correct strided KV slots in one shared allocation. **3D
+remains** (integration + gates), so Phase 3 as a whole is **substantially in
+progress, not complete.**
 
 Full machine-readable receipt (SHA256s, toolchain versions, exact commands):
 `benchmarks/phase3_htp_feasibility_receipt.json`.
@@ -195,13 +197,58 @@ Not covered here (→ 3D): batched multi-slot execution (one `graphExecute` per
 slot in the harness) and wiring the op into `phase2_full_model` with a persistent
 KV memhandle and the `--kv-append-backend cpu|htp` switch.
 
-**Remaining for full 3B:** author the `TqKvAppendFp16` QHPI op (clamp+convert
-kernel), have it write each head's `head_dim` fp16 values into the KV-cache
-memhandle at `packed_{k,v}_offset + layer*layer_stride + head*head_stride +
-(position+row)*token_bytes`, and a harness that compares the whole packed buffer
-byte-for-byte against `tq_kv_append_cpu`. The op-package build recipe (3A),
-shared-memhandle KV mechanism (3A-probe), and fp16 rounding (above) are all
-proven; what remains is assembling them into the op and its parity test.
+## 3C — tq4-lm-wht append: `TqKvAppendTq4` + full-buffer byte parity
+
+The tq4 store is the full TurboQuant path: per head-vector — non-finite check →
+L2 norm → normalize → `signs_in` → **signed WHT** (butterfly then `×1/sqrt(D)`) →
+`signs_out` → Lloyd-Max midpoint boundaries + `lower_bound` → 4-bit codes (even
+channel → low nibble, odd → high nibble) → and the **FP16 norm** stored to the
+separate metadata plane. Byte-exactness demands the HTP kernel reproduce the
+CPU's exact FP32 arithmetic *order*; `device/tq_kv_append_tq4_op.cpp` does
+(sequential norm sum, the same butterfly + `1/sqrtf(D)` scale, `v/norm*signs_in`
+left-to-right, `lower_bound` = first boundary `≥ r[ch]`, `Float16(min(norm,
+65504))`).
+
+The op has 4 inputs (`values`, `signs_in`, `signs_out`, `codebook`) and 2
+outputs (`packed` ufixed8, `norm` fp16); the harness
+(`device/tq_htp_kv_append_tq4_probe.cpp`) writes the packed slot **and** the
+FP16-norm slot in place via two `QnnMemHtp` offset memhandles, and compares the
+whole allocation against the **real** `tq_kv_append_cpu` (encoding
+`TQ_KV_ENCODING_TURBOQUANT4`, cache built by the production `MappedKvCache`
+factory). Reproduce: `scripts/phase3_kv_append_tq4.sh all`.
+
+Verified on S26 (fail-closed script, exit 0) — every config
+`mismatches=0, memcmp=0` over the whole 135552-byte allocation (packed **and**
+norm metadata), guards `corrupted=0`, **byte-exact on the first hardware run, no
+tolerance**:
+
+- **M=1 decode**: layer 1/pos 5 × {random, zero, impulse, outlier, boundary};
+  random at layer 0/pos 0 and layer 1/pos 63.
+- **M=16 prefill**: layer 1/pos 0 × {random, boundary, outlier}; random at layer
+  0/pos 48 (capacity boundary).
+- The **boundary** category is a *near*-boundary stress (it drives many `rotated`
+  channels close to the Lloyd-Max midpoints); the **exact center tie** is covered
+  by the **zero** input — with norm ≈ 0 every `rotated[ch]` is exactly `0.0f`,
+  which lands on the codebook's central boundary (`≈ 0`) and exercises the
+  `lower_bound` tie identically on CPU and HTP.
+- **NaN/Inf fail-closed**: `tq_kv_append_cpu` returns `TQ_STATUS_EXECUTION_ERROR`
+  ("TurboQuant KV append received a non-finite value") and the HTP dispatch
+  refuses to execute — both fail closed, no commit/attention.
+- **Negative control**: no V81 `:HTP` → `EXIT=17 Graph Execution failure`, no
+  output. **Kernel match**: `Matched kernel
+  'examples.OpPackage::tqKvAppendTq4Impl', creating PluginOp!`.
+
+**Staging-copy accounting:** no KV-output staging, no full-cache copy, no
+HTP→CPU copy. Per run `input_copies=22` (16 per-head FP32 `values` gathers + 6
+one-time FP32 transform copies — `signs_in`/`signs_out`/`codebook` × K/V), all on
+the input path. `input_copy_bytes` = **10,368 for M=1 decode** (16×512 values +
+2,176 transform) and **133,248 for M=16 prefill** (16×8,192 values + 2,176
+transform); the harness prints the exact count each run.
+
+Not covered here (→ 3D): the deployed per-layer signs/codebook come from the
+manifest (the harness uses deterministic valid test transforms), and integration
+into `phase2_full_model` with a persistent KV memhandle + `--kv-append-backend`
++ completion-fence verifier + PPL gates.
 
 ## Contracts to preserve in 3B–3D (unchanged)
 
@@ -211,6 +258,6 @@ packed K/V + metadata physical layout; nibble order; head/layer/token order;
 application commit of position/sequence_length/generation; **CPU and HTP share
 the same KV allocation** (no separate CPU/HTP cache, no full-cache copy, no
 per-append HTP→CPU copy). `tq_kv_append_cpu` stays as the differential
-reference. 3B adds `extern "C" uint32_t tq_kv_append_htp(const
+reference. 3D must add `extern "C" uint32_t tq_kv_append_htp(const
 TqKvAppendInvocation*)` and a `--kv-append-backend cpu|htp` switch;
 HTP-mode failure must **fail closed**, never auto-fall back to CPU.

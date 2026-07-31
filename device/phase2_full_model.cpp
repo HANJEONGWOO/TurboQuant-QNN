@@ -3878,6 +3878,27 @@ extern "C" void tq_test_fp16_set_committed(const TqKvBufferDescriptor* desc,
 extern "C" void tq_test_fp16_free(void* handle) {
   delete reinterpret_cast<MappedFp16KvCache*>(handle);
 }
+
+// tq4-lm-wht counterpart: build a real TurboQuant4 KV cache via MappedKvCache
+// (magic TQKVDV2, packed 4-bit indices + FP16 norm metadata). tq_test_fp16_set_committed
+// works for this descriptor too (it writes the shared LayerState layout).
+extern "C" void* tq_test_make_tq4_cache(const char* path, uint32_t layers,
+                                        uint32_t heads, uint32_t head_dim,
+                                        uint32_t max_tokens, const char* abi_hex,
+                                        TqKvBufferDescriptor* out_desc) {
+  try {
+    const std::array<uint8_t, 32> abi = parse_abi_id(abi_hex);
+    auto* cache = new MappedKvCache(path, layers, heads, head_dim, max_tokens, abi);
+    *out_desc = cache->descriptor();
+    return cache;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" void tq_test_tq4_free(void* handle) {
+  delete reinterpret_cast<MappedKvCache*>(handle);
+}
 #endif  // TQ_KV_APPEND_TEST_SUPPORT
 
 #ifndef TQ_KV_APPEND_NO_MAIN
