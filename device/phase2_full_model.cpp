@@ -3846,6 +3846,41 @@ extern "C" uint32_t tq_decode_attention_cpu(
   }
 }
 
+#ifdef TQ_KV_APPEND_TEST_SUPPORT
+// Test-only factory: build a real FP16 KV cache via the production
+// MappedFp16KvCache so header/geometry/validation are byte-identical to the
+// deployed path (no re-implementation, no drift). The returned descriptor's
+// allocation_base is the CPU-side buffer that tq_kv_append_cpu writes.
+// These anonymous-namespace types are reachable here (same translation unit),
+// exactly as tq_kv_append_cpu reaches tq_kv_append_cpu_impl.
+extern "C" void* tq_test_make_fp16_cache(const char* path, uint32_t layers,
+                                         uint32_t heads, uint32_t head_dim,
+                                         uint32_t max_tokens, const char* abi_hex,
+                                         TqKvBufferDescriptor* out_desc) {
+  try {
+    const std::array<uint8_t, 32> abi = parse_abi_id(abi_hex);
+    auto* cache = new MappedFp16KvCache(path, layers, heads, head_dim, max_tokens, abi);
+    *out_desc = cache->descriptor();
+    return cache;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+// Set a layer's committed_tokens so tq_kv_append_cpu's position check passes.
+extern "C" void tq_test_fp16_set_committed(const TqKvBufferDescriptor* desc,
+                                           uint32_t layer, uint32_t tokens) {
+  auto* st = reinterpret_cast<LayerState*>(
+      desc->sequence_metadata + static_cast<uint64_t>(layer) * kLayerStateBytes);
+  st->committed_tokens = tokens;
+}
+
+extern "C" void tq_test_fp16_free(void* handle) {
+  delete reinterpret_cast<MappedFp16KvCache*>(handle);
+}
+#endif  // TQ_KV_APPEND_TEST_SUPPORT
+
+#ifndef TQ_KV_APPEND_NO_MAIN
 int main(int argc, char** argv) {
   const PerformanceTimePoint main_started = PerformanceClock::now();
   try {
@@ -3877,3 +3912,4 @@ int main(int argc, char** argv) {
     return 1;
   }
 }
+#endif  // TQ_KV_APPEND_NO_MAIN

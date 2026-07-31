@@ -65,9 +65,38 @@
     "clamp_finding": "The 2 out-of-range values (|x|>65504) diverge: raw Cast -> +/-inf, CPU clamps -> +/-65504. TqKvAppendFp16 must apply the +/-65504 clamp BEFORE the fp16 store to be byte-exact (real head-normalized/RoPE'd K/V never reach this).",
     "remaining": "Author the TqKvAppendFp16 QHPI op (clamp+convert kernel), write into the KV-slot memhandle at packed_offset + layer*layer_stride + head*head_stride + (position+row)*token_bytes, and a full-buffer byte parity harness vs tq_kv_append_cpu."
   },
+  "gate_3b_full_op": {
+    "status": "PASS",
+    "claim": "The examples.OpPackage::TqKvAppendFp16 HTP custom op is byte-identical to the ACTUAL production kernel tq_kv_append_cpu over the WHOLE KV allocation, for M=1 decode and M=16 prefill, writing each head's slot in place via a QnnMemHtp shared-buffer memhandle at the slot offset.",
+    "reference_kernel": "The real tq_kv_append_cpu (and a MappedFp16KvCache factory) are LINKED IN from device/phase2_full_model.cpp built with -DTQ_KV_APPEND_NO_MAIN -DTQ_KV_APPEND_TEST_SUPPORT. No re-implemented reference; header/geometry/validation are the deployed code.",
+    "op_source": "device/tq_kv_append_fp16_op.cpp (Flat4 get_raw + Float16(clamp(v)) IEEE RNE; NOT operator()= which quantizes)",
+    "model_sources": "device/tq_htp_kv_append_model.cpp (TQ_MODEL_ROWS=1 decode, =16 prefill)",
+    "harness_source": "device/tq_htp_kv_append_probe.cpp",
+    "build_repro": "scripts/phase3_kv_append_fp16.sh all  (fail-closed: exit code + mismatches=0 + memcmp=0 + guard corrupted=0 + execute count asserted; logs under stage evidence/)",
+    "geometry": "heads=8 head_dim=128 max_tokens=64 layers=2 (FP16 [layer][head][token][channel]); slot = k/v_offset + layer*layer_stride + head*head_stride + token*(head_dim*2)",
+    "mechanism": "one graphExecute per (head,K|V); output tensor backed by QnnMemHtp_Descriptor_t{QNN_HTP_MEM_SHARED_BUFFER,alloc,{fd,guard+slot_offset}} via QNN_MEM_TYPE_CUSTOM; decode writes 1 token, prefill writes 16 contiguous tokens per execute; write in place.",
+    "result": "every config: FULL-BUFFER PARITY total=524672 bytes, mismatches=0, memcmp=0; leading+trailing guard (4096B each) corrupted=0; executes=16 (heads*2)",
+    "configs_verified": {
+      "decode_M1": ["layer0/pos0", "layer1/pos5", "layer1/pos63"],
+      "prefill_M16": ["layer0/pos0 (tokens 0..15)", "layer1/pos0", "layer0/pos48 (capacity boundary, tokens 48..63)"]
+    },
+    "clamp_covered": "test vectors include +/-70000 and 90000 -> clamped to +/-65504, byte-exact vs CPU",
+    "nan_inf_contract": "non-finite input: tq_kv_append_cpu returns TQ_STATUS_EXECUTION_ERROR ('FP16 KV append received a non-finite value'); the HTP dispatch path applies the same finiteness pre-check and refuses to execute -> both fail closed, no commit / attention.",
+    "negative_control": "qnn-net-run with ARM :CPU only (no V81 :HTP) -> EXIT=17 Graph Execution failure, no Result output (V81 HTP kernel is required, no fallback).",
+    "kernel_match": "qhpi_registry.cc:360: Matched kernel 'examples.OpPackage::tqKvAppendFp16Impl', creating PluginOp! -> tqkv_graph execution finished with result 0",
+    "staging_copy_accounting": "NO KV-output staging, NO full-cache copy, NO HTP->CPU copy (the CPU reads the KV slots straight from the rpcmem the op wrote). There IS a small per-head FP32 INPUT copy (gather k_new/v_new into the op's input rpcmem buffer) -- on the input path, not the KV read path.",
+    "artifacts": {
+      "v81_skel": "libOpPkgExample_v81skel.so sha256 cde1108ee66263aba5b0321cd5de1b72ec9dbf2f6c665af8eae0e35c90173b04",
+      "arm_prepare": "libOpPkgExample_arm.so sha256 a1f243f4cbd6a05cf283334f9104ca9dab7411acf360e868293b74165834cf44",
+      "decode_model": "libqnn_tqkv_decode.so sha256 f54b18efc6511f20da1e29958f4dc5494b263760a19d861b4f97902be11957c5",
+      "prefill_model": "libqnn_tqkv_prefill.so sha256 fb5fd186dfc746b22a1a7ace65da3a4b3b9e503d49dddf6e873e03380a4ca1c1",
+      "harness": "tq_htp_kv_append_probe sha256 7bb4e3e01b7e657ffd3cc9269a8acff3bb42f5df81d678860faa964b242934ac"
+    },
+    "not_in_scope_here": "Batched multi-slot execution (one execute per slot here), and integration into phase2_full_model with a persistent KV memhandle + --kv-append-backend switch (that is 3D). The per-slot offset-memhandle write mechanism and the CPU-parity contract are proven."
+  },
   "scope_boundary": {
-    "done": "Feasibility gates 3A-execute + 3A-probe (custom HTP op executes; HTP writes app-managed shared memory with CPU zero-copy readback). 3B numerical core (HTP fp16 rounding == CPU float_to_half, in-range byte-exact).",
-    "not_yet_done": "3B full tq_kv_append_htp FP16 op (clamp+convert kernel writing KV slots) + full-buffer byte-exact parity, 3C (tq4-lm-wht append parity: signed WHT + Lloyd-Max codebook + 4-bit nibble packing on HVX), 3D (phase2_full_model integration, --kv-append-backend cpu|htp, fail-closed completion-fence verifier, gates).",
-    "risk_retired": "The previously-unknown hard blockers (whether a custom op-package can load+execute on the production S26 CDSP; whether an HTP op can write app-managed KV with CPU zero-copy readback; whether HTP fp16 rounding matches the CPU reference) are all resolved with hardware evidence."
+    "done": "3A-execute + 3A-probe (custom HTP op executes; HTP writes app-managed shared memory with CPU zero-copy readback). 3B: HTP fp16 rounding == CPU float_to_half AND the TqKvAppendFp16 custom op is full-buffer byte-exact vs tq_kv_append_cpu FP16.",
+    "not_yet_done": "3C (tq4-lm-wht append parity: signed WHT + Lloyd-Max codebook + 4-bit nibble packing + fp16 norm metadata on HVX), 3D (phase2_full_model integration, persistent KV memhandle, --kv-append-backend cpu|htp, fail-closed completion-fence verifier, PPL gates).",
+    "risk_retired": "The previously-unknown hard blockers (custom op-package load+execute on the production S26 CDSP; HTP op writing app-managed KV with CPU zero-copy readback; HTP fp16 rounding matching CPU; a custom op byte-exactly reproducing the CPU FP16 packing into the strided KV layout) are all resolved with hardware evidence."
   }
 }

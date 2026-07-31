@@ -32,17 +32,18 @@ tq4-lm-wht = 18.4571 (`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`).
 |---|---|---|
 | **3A-execute** — custom op-package executes on V81 HTP, no fallback | **PASS (hardware)** | exact relu output; DSP `qhpi_registry` kernel match; 2 negative controls fail |
 | **3A-probe** — HTP op writes app-owned shared allocation, CPU zero-copy readback | **PASS (hardware)** | `tq_htp_shared_probe`: passes 6/6, guards intact, copies 0 |
-| **3B conversion primitive** — HTP fp16 conversion (built-in Cast) == CPU `float_to_half` | **PASS (hardware)** | Cast fp32→fp16: in-range byte-exact 7669/7669 (ties/denormals/negatives). Scope: the Cast primitive, **not** the custom-op store path |
-| **3B full** — `tq_kv_append_htp` FP16 op (clamp+convert kernel, KV-slot write) + full-buffer parity | not built | — |
+| **3B conversion primitive** — HTP fp16 conversion (built-in Cast) == CPU `float_to_half` | **PASS (hardware)** | Cast fp32→fp16: in-range byte-exact 7669/7669 (ties/denormals/negatives) |
+| **3B full op** — `TqKvAppendFp16` custom op + full-buffer parity vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0` over 524672 bytes; M=1 decode + M=16 prefill incl. capacity boundary; guards intact; NaN/Inf fail-closed; negative control + kernel match |
 | **3C** — tq4-lm-wht append parity | not started | — |
 | **3D** — `phase2_full_model` integration, `--kv-append-backend cpu\|htp`, fail-closed completion-fence verifier, gates | not started | — |
 
-The two 3A gates were the genuine unknowns: **can a custom op-package load and
-execute on a production S26 CDSP at all, and can an HTP op write into
-application-managed KV memory that the CPU then reads without a copy?** Both are
-now answered **yes** on real hardware. 3B–3D are implementation work on top of a
-de-risked foundation; they are **not** yet done, and Phase 3 as a whole is
-therefore **substantially in progress, not complete.**
+The 3A gates answered the genuine unknowns — **can a custom op-package load and
+execute on a production S26 CDSP, and can an HTP op write into
+application-managed KV memory that the CPU then reads without a copy?** — both
+**yes** on hardware. **3B is now complete**: the `TqKvAppendFp16` custom op is
+full-buffer byte-exact vs the CPU FP16 reference, writing the correct strided KV
+slots in one shared allocation. **3C and 3D remain**, so Phase 3 as a whole is
+**substantially in progress, not complete.**
 
 Full machine-readable receipt (SHA256s, toolchain versions, exact commands):
 `benchmarks/phase3_htp_feasibility_receipt.json`.
@@ -141,9 +142,58 @@ clamp **before** conversion to be byte-exact (head-normalized / RoPE'd K/V never
 actually reach this range).
 
 **Scope caveat:** this validates the fp16 rounding **primitive** (the built-in
-Cast), not the `TqKvAppendFp16` custom-op store path. The custom op's own fp16
-store must be re-verified byte-for-byte when it is built; this result makes that
-likely but does not prove it.
+Cast), not the `TqKvAppendFp16` custom-op store path — which is proven next.
+
+## 3B full op — `TqKvAppendFp16` + full-buffer byte parity
+
+The custom op `examples.OpPackage::TqKvAppendFp16`
+(`device/tq_kv_append_fp16_op.cpp`) is a dense fp32→fp16 kernel:
+`out = Float16(clamp(in, ±65504))`. The one authoring subtlety: the fp16 store
+must use raw access (`Flat4<Float16>::get_raw` + `Float16(v)` IEEE round-to-even),
+**not** `operator()=`, which applies `round(v/stepsize)` and quantizes an
+IEEE-fp16 tensor to integers (an early build did exactly this — every
+non-integer channel was wrong; caught by the parity harness).
+
+The reference is the **actual production kernel** `tq_kv_append_cpu`, linked in
+from `device/phase2_full_model.cpp` built with `-DTQ_KV_APPEND_NO_MAIN
+-DTQ_KV_APPEND_TEST_SUPPORT` (a guarded test factory builds the cache via the
+production `MappedFp16KvCache` — no re-implemented reference, no drift). The
+harness (`device/tq_htp_kv_append_probe.cpp`) appends the same K/V two ways —
+`tq_kv_append_cpu(&invocation)` and the HTP op writing each head's slot **in
+place** via a `QnnMemHtp` shared-buffer memhandle at
+`slot = {k,v}_offset + layer*layer_stride + head*head_stride + token*token_bytes`
+(`QnnMemHtp_Descriptor_t.sharedBufferConfig.offset`, `QNN_MEM_TYPE_CUSTOM`) — and
+byte-compares the whole allocation.
+
+Verified on S26 (`scripts/phase3_kv_append_fp16.sh all`, fail-closed — asserts
+exit code, `mismatches=0`, `memcmp=0`, guard `corrupted=0`, and execute count;
+logs preserved under the stage `evidence/`):
+
+- **M=1 decode** graph (`[1,1,1,128]`): layer 0/1, pos 0/5/63.
+- **M=16 prefill** graph (`[1,1,16,128]`, 16 contiguous tokens/head/execute): pos
+  0 (tokens 0–15) at layer 0/1, and **capacity boundary** pos 48 (tokens 48–63).
+- Every config: **`mismatches=0` over 524672 bytes**; test vectors include
+  `±70000`/`90000` to exercise the `±65504` clamp.
+- **Leading + trailing guard** (4096 B each, *outside* the KV buffer):
+  `corrupted=0` — the HTP writes stay in bounds.
+- **NaN/Inf fail-closed:** a non-finite input makes `tq_kv_append_cpu` return
+  `TQ_STATUS_EXECUTION_ERROR` ("FP16 KV append received a non-finite value"); the
+  HTP dispatch path applies the same finiteness pre-check and refuses to execute
+  — **both fail closed, no commit / attention.**
+- **Negative control:** `qnn-net-run` with ARM `:CPU` only (no V81 `:HTP`) →
+  `EXIT=17 Graph Execution failure`, no output. **Kernel match:**
+  `qhpi_registry.cc:360: Matched kernel 'examples.OpPackage::tqKvAppendFp16Impl',
+  creating PluginOp!`.
+
+**Staging-copy accounting:** there is **no KV-output staging, no full-cache copy,
+and no HTP→CPU copy** — the CPU reads the KV slots straight from the rpcmem the
+HTP op wrote. There **is** a small per-head **FP32 input copy** (gathering
+`k_new`/`v_new` into the op's input rpcmem buffer); that is on the input path,
+not the KV read path.
+
+Not covered here (→ 3D): batched multi-slot execution (one `graphExecute` per
+slot in the harness) and wiring the op into `phase2_full_model` with a persistent
+KV memhandle and the `--kv-append-backend cpu|htp` switch.
 
 **Remaining for full 3B:** author the `TqKvAppendFp16` QHPI op (clamp+convert
 kernel), have it write each head's `head_dim` fp16 values into the KV-cache
