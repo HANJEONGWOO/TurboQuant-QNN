@@ -297,15 +297,15 @@ threshold를 낮추거나, 실패 case를 제외해서 완료로 기록하면 �
 Qwen3-1.7B, WikiText-2 raw test의 동일한 1,024 token
 (`ae46131c…`)을 `CURRENT_PACKED`, `chunk_size=128`의 8개 causal chunk로
 실행했습니다. scored row는 `[128, 128, 128, 128, 128, 128, 128, 127]`이며
-1,023개 target을 채점했습니다. `FP16`은 linear 정밀도가 아니라 KV-cache
-policy이며 PPL은 낮을수록 좋습니다.
+1,023개 target을 채점했습니다. KV-cache·Attention 열의 `fp16`과
+`tq4-lm-wht`는 KV-cache policy이며 PPL은 낮을수록 좋습니다.
 
-| 실행 환경 | Linear 수치 경로 | KV policy | PPL | 같은 환경의 FP16 KV 대비 |
+| 실행 환경 | Projection·MLP | KV-cache·Attention | PPL | 같은 환경의 FP16 KV 대비 |
 | --- | --- | --- | ---: | ---: |
-| Host | W16A16 graph-boundary emulator | `fp16` | 10.70 | 0.00% |
-| Host | W16A16 graph-boundary emulator + CPU TurboQuant | `tq4-lm-wht` | 17.48 | +63.31% |
-| S26 | HTP `all_w16a16_per_row_v1` | `fp16` | 10.71 | 0.00% |
-| S26 | HTP `all_w16a16_per_row_v1` + native CPU TurboQuant | `tq4-lm-wht` | 22.96 | +114.35% |
+| Host | Host W16A16 graph-boundary emulator | Host CPU (`fp16`) | 10.70 | 0.00% |
+| Host | Host W16A16 graph-boundary emulator | Host CPU (`tq4-lm-wht`) | 17.48 | +63.31% |
+| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`fp16`) | 10.71 | 0.00% |
+| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`tq4-lm-wht`) | 22.96 | +114.35% |
 
 Matching Host emulator도 큰 TQ4 열화를 재현하므로 W16A16 수치 변화와 4-bit
 KV/attention 민감도의 결합이 공통 원인이라는 설명은 지지됩니다. 다만 S26 TQ4

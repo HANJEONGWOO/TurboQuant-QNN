@@ -1070,14 +1070,14 @@ WikiText-2 raw test revision `b08601e04326c79dfdd32d625aee71d232d685c3`의
 각 chunk의 scored row는 `[128, 128, 128, 128, 128, 128, 128, 127]`이며,
 총 1,023개 target의 FP32 cross-entropy를 누적했습니다. S26의 마지막 fixed-M128
 graph가 만든 마지막 미사용 row는 점수에서 제외했습니다. PPL은 낮을수록 좋고,
-아래 `FP16`은 linear 정밀도가 아니라 **KV-cache policy**입니다.
+KV-cache·Attention 열의 `fp16`과 `tq4-lm-wht`는 **KV-cache policy**입니다.
 
-| 실행 환경 | Linear 수치 경로 | KV policy | PPL | 같은 환경의 FP16 KV 대비 |
+| 실행 환경 | Projection·MLP | KV-cache·Attention | PPL | 같은 환경의 FP16 KV 대비 |
 | --- | --- | --- | ---: | ---: |
-| Host | W16A16 graph-boundary emulator | `fp16` | 10.70 | 0.00% |
-| Host | W16A16 graph-boundary emulator + CPU TurboQuant | `tq4-lm-wht` | 17.48 | +63.31% |
-| S26 | HTP `all_w16a16_per_row_v1` | `fp16` | 10.71 | 0.00% |
-| S26 | HTP `all_w16a16_per_row_v1` + S26 CPU TurboQuant | `tq4-lm-wht` | 22.96 | +114.35% |
+| Host | Host W16A16 graph-boundary emulator | Host CPU (`fp16`) | 10.70 | 0.00% |
+| Host | Host W16A16 graph-boundary emulator | Host CPU (`tq4-lm-wht`) | 17.48 | +63.31% |
+| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`fp16`) | 10.71 | 0.00% |
+| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`tq4-lm-wht`) | 22.96 | +114.35% |
 
 local artifact clean rebuild와 네 case의 측정·회수·검증에는 총 53분 54초가
 걸렸습니다. artifact 준비가 27분 0초, Host 두 policy가 1분 16초, S26 FP16이
