@@ -687,6 +687,8 @@ library version, source fingerprint는
 [`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
 보존했습니다. RTX 3090에서 peak CUDA reservation은 15.55 GiB였습니다.
 
+**Qwen3-8B** (revision `b968826d9c46dd6066d109eabc6255188de91218`, fp16 PPL 7.13)
+
 | Mode | Rotation | QJL | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
 | --- | :---: | :---: | ---: | ---: | ---: | ---: |
 | `fp16` | — | X | 7.13 | 0.00% | 143.86 | 0.00% |
