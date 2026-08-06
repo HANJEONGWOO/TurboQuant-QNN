@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -52,6 +54,14 @@ def _dense_reference(query, past_keys, past_values, current_key, current_value, 
     )
     probabilities = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
     return torch.matmul(probabilities, values)
+
+
+def _boolean_keep_mask(query_length: int, past_length: int) -> torch.Tensor:
+    queries = torch.arange(query_length).unsqueeze(-1)
+    keys = torch.arange(past_length + query_length).unsqueeze(0)
+    return (keys <= past_length + queries).reshape(
+        1, 1, query_length, past_length + query_length
+    )
 
 
 # --- operator ---------------------------------------------------------------
@@ -154,6 +164,91 @@ def test_cache_only_attention_rejects_short_key_or_value_cache():
         )
 
 
+def test_cache_only_attention_applies_hf_boolean_keep_mask_with_past() -> None:
+    torch.manual_seed(13)
+    query = torch.randn(1, 4, 3, 8)
+    keys = [torch.randn(1, 2, 4, 8), torch.randn(1, 2, 3, 8)]
+    values = [torch.randn(1, 2, 4, 8), torch.randn(1, 2, 3, 8)]
+    arguments = {
+        "scaling": 8**-0.5,
+        "num_key_value_groups": 2,
+        "sequence_length": 7,
+    }
+    expected = turboquant_cache_only_attention(
+        query,
+        lambda: iter(keys),
+        lambda: iter(values),
+        **arguments,
+    )
+    keep = _boolean_keep_mask(query_length=3, past_length=4)
+    actual = turboquant_cache_only_attention(
+        query,
+        lambda: iter(keys),
+        lambda: iter(values),
+        attention_mask=keep,
+        **arguments,
+    )
+
+    assert torch.allclose(actual, expected, atol=1e-6)
+
+
+def test_cache_only_attention_keeps_floating_additive_mask_support() -> None:
+    torch.manual_seed(14)
+    query = torch.randn(1, 2, 3, 4)
+    keys = [torch.randn(1, 2, 2, 4), torch.randn(1, 2, 3, 4)]
+    values = [torch.randn(1, 2, 2, 4), torch.randn(1, 2, 3, 4)]
+    keep = _boolean_keep_mask(query_length=3, past_length=2)
+    additive = torch.zeros_like(keep, dtype=torch.float32).masked_fill(
+        ~keep, torch.finfo(torch.float32).min
+    )
+    expected = turboquant_cache_only_attention(
+        query,
+        lambda: iter(keys),
+        lambda: iter(values),
+        scaling=0.5,
+        num_key_value_groups=1,
+        sequence_length=5,
+    )
+    actual = turboquant_cache_only_attention(
+        query,
+        lambda: iter(keys),
+        lambda: iter(values),
+        scaling=0.5,
+        num_key_value_groups=1,
+        sequence_length=5,
+        attention_mask=additive,
+    )
+
+    assert torch.allclose(actual, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("mask", "message"),
+    (
+        (torch.ones(1, 1, 3, 4, dtype=torch.bool), "key length"),
+        (torch.ones(2, 3, 3, 5, dtype=torch.bool), "broadcast"),
+        (torch.ones(1, 1, 3, 5, dtype=torch.int32), "boolean keep-mask"),
+        (
+            torch.full((1, 1, 3, 5), float("nan"), dtype=torch.float32),
+            "NaN or Inf",
+        ),
+    ),
+)
+def test_cache_only_attention_rejects_invalid_masks(mask, message) -> None:
+    query = torch.randn(1, 2, 3, 4)
+    values = [torch.randn(1, 2, 5, 4)]
+    with pytest.raises(ValueError, match=message):
+        turboquant_cache_only_attention(
+            query,
+            lambda: iter(values),
+            lambda: iter(values),
+            scaling=0.5,
+            num_key_value_groups=1,
+            sequence_length=5,
+            attention_mask=mask,
+        )
+
+
 # --- end to end -------------------------------------------------------------
 
 
@@ -171,6 +266,44 @@ def test_custom_attention_matches_stock_attention():
     )
     # Same compressed cache on both sides; only the attention implementation differs.
     assert torch.allclose(result.logits, reference, atol=1e-4)
+
+
+def test_current_packed_router_matches_stock_across_two_prefill_chunks() -> None:
+    model = _tiny_model()
+    tokens = _tokens(length=12)
+
+    def run(*, custom: bool, second_rows: int = 6) -> list[torch.Tensor]:
+        cache = TurboQuantCache(model.config, cache_policy("fp16"))
+        context = (
+            CustomAttentionRouter(model, kv_read_contract=CURRENT_PACKED)
+            if custom
+            else nullcontext()
+        )
+        outputs = []
+        with torch.inference_mode(), context:
+            outputs.append(
+                model(
+                    input_ids=tokens[:, :6],
+                    past_key_values=cache,
+                    use_cache=True,
+                ).logits
+            )
+            outputs.append(
+                model(
+                    input_ids=tokens[:, 6 : 6 + second_rows],
+                    past_key_values=cache,
+                    use_cache=True,
+                ).logits
+            )
+        return outputs
+
+    stock = run(custom=False)
+    custom = run(custom=True)
+    custom_prefix = run(custom=True, second_rows=5)
+
+    assert torch.allclose(custom[0], stock[0], atol=5e-4)
+    assert torch.allclose(custom[1], stock[1], atol=5e-4)
+    assert torch.allclose(custom[1][:, :5], custom_prefix[1], atol=5e-4)
 
 
 def test_custom_attention_never_materializes_the_cache(monkeypatch):

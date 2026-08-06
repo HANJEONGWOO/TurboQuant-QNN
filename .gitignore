@@ -14,3 +14,4 @@ results/
 .phase2_correctness/
 .phase2_host_w16a16/
 .phase2_performance/
+.phase2_chunk128_ppl/

@@ -1,13 +1,21 @@
 {
-  "schema": 1,
+  "schema": 2,
   "scope": "qwen3_1_7b_s26_w16a16_teacher_ppl",
-  "report_updated": "2026-07-29",
+  "report_updated": "2026-08-05",
   "model": "Qwen/Qwen3-1.7B",
   "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
-  "device": { "product_model": "SM-S948N", "soc_model": "SM8850" },
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850"
+  },
   "qairt": "2.48.0.260626",
   "weight_profile": "all_w16a16_per_row_v1",
-  "attention": "CPU TurboQuant custom op; projections/MLP on S26 HTP (W16A16)",
+  "execution_split": {
+    "s26_linear": "Projection, MLP, and LM head on HTP W16A16",
+    "s26_fp16_kv": "FP16 KV cache and attention on the S26 CPU",
+    "s26_tq4_kv": "Native CPU TurboQuant tq4-lm-wht KV cache and attention on the S26 CPU",
+    "host": "W16A16 graph-boundary emulator with the matching CPU KV policy"
+  },
   "evaluation": {
     "dataset": "Salesforce/wikitext",
     "config": "wikitext-2-raw-v1",
@@ -17,59 +25,116 @@
     "tokens": 1024,
     "targets": 1023,
     "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f",
-    "schedule": "16-token prefill + 1007 single-token teacher-forced decode",
-    "scoring": {
-      "s26": "Per-position S26 logits recovered to host",
-      "host_emulator": "Per-position host graph-boundary-emulator logits",
-      "common": "FP32 summed cross-entropy; PPL = exp(NLL/1023)"
-    }
+    "schedule": "chunk_size=128 causal teacher-forced evaluation",
+    "chunk_size": 128,
+    "chunk_count": 8,
+    "scored_rows": [128, 128, 128, 128, 128, 128, 128, 127],
+    "last_chunk": "The S26 fixed-M128 graph executes one final unscored row; Host executes the 127 scored rows. Causality and row-wise W16A16 transport make the scored prefix invariant to that unused S26 row.",
+    "scoring": "FP32 summed cross-entropy; PPL = exp(NLL/1023)"
   },
   "results": {
-    "s26_w16a16_fp16_kv": { "perplexity": 10.696863938588953 },
-    "s26_w16a16_tq4_lm_wht_kv": { "perplexity": 18.45714745090064 },
-    "host_w16a16_emulator_fp16_kv": { "perplexity": 10.7182 },
-    "host_w16a16_emulator_tq4_lm_wht_kv": { "perplexity": 20.168995967083667 }
-  },
-  "comparisons": {
-    "s26_tq4_vs_fp16": {
-      "absolute_delta": 7.760283512311687,
-      "relative_delta": 0.72547277004398
+    "host_w16a16_emulator_fp16_kv": {
+      "perplexity": 10.700969906890299,
+      "summed_nll_fp32": 2424.8520736694336,
+      "target_count": 1023
     },
-    "host_emulator_tq4_vs_fp16": {
-      "absolute_delta": 9.450795967083668,
-      "relative_delta": 0.8817521568065223
+    "host_w16a16_emulator_tq4_lm_wht_kv": {
+      "perplexity": 17.47522004346031,
+      "summed_nll_fp32": 2926.5819091796875,
+      "target_count": 1023
     },
-    "host_emulator_vs_s26_tq4": {
-      "relative_delta": 0.09274718754546751
+    "s26_w16a16_fp16_kv": {
+      "perplexity": 10.709991109391739,
+      "summed_nll_fp32": 2425.714126586914,
+      "target_count": 1023
+    },
+    "s26_w16a16_tq4_lm_wht_kv": {
+      "perplexity": 22.95641327949997,
+      "summed_nll_fp32": 3205.670082092285,
+      "target_count": 1023
     }
   },
-  "reproducibility": {
-    "method": "identical fp16 rerun on device",
-    "perplexity_run1": 10.696863938588953,
-    "perplexity_rerun": 10.696863938588953,
-    "bit_identical_logits": true,
-    "note": "S26 execution is deterministic; prefill/decode logit files byte-identical across runs"
+  "comparisons": {
+    "host_emulator_tq4_vs_fp16": {
+      "absolute_delta": 6.7742501365700125,
+      "relative_delta": 0.6330501062532761
+    },
+    "s26_tq4_vs_fp16": {
+      "absolute_delta": 12.24642217010823,
+      "relative_delta": 1.1434577344671344
+    },
+    "s26_vs_host_fp16": {
+      "relative_delta": 0.0008430266209449311
+    },
+    "s26_vs_host_tq4": {
+      "relative_delta": 0.3136551770111109
+    }
   },
-  "host_measurement": {
-    "kind": "QNN-metadata-matched graph-boundary diagnostic",
-    "htp_bit_exact": false,
-    "linear_accumulator": "FP32 dequantized matmul",
-    "kv_attention": "Python CPU TurboQuant reference path",
-    "dequantization": "Identity-memoized deterministic dequantization",
-    "memoization_validation": "Non-memoized partial PPL agrees to the displayed three decimals through 516 targets; full-run byte identity was not established",
-    "provenance_limit": "The retained Host FP16 value is available only as 10.7182. Raw summed NLL and full-run Host logit hashes were not preserved in this committed report, so that row is not independently byte-level reproducible from this JSON alone."
+  "timing_seconds": {
+    "artifact_preparation": {
+      "export_and_calibration": 301.4,
+      "dlc_build": 1222.31,
+      "context_generation": 45.83,
+      "stage_generation": 50.68,
+      "total": 1620.22
+    },
+    "measurement": {
+      "host_both_policies_wall": 75.83,
+      "host_fp16_compute": 22.620366242015734,
+      "host_tq4_compute": 28.616254360997118,
+      "s26_fp16_deploy_check_execute_pull_verify_wall": 593.79,
+      "s26_tq4_deploy_check_execute_pull_verify_wall": 925.75,
+      "s26_fp16_score_and_hash": 9.26,
+      "s26_tq4_score_and_hash": 8.85
+    },
+    "local_clean_rebuild_and_measurement_with_resident_device_stage_total": 3233.7,
+    "resident_artifact_and_device_stage_four_case_rerun_total": 1613.48,
+    "note": "The local clean total includes artifact preparation, both Host policies, both S26 policies, result pull/verification, and S26 scoring. The final S26 runs reused the approximately 4 GB stage already resident on the phone, so an empty-device upload is not included."
+  },
+  "validation": {
+    "host_a16_saturation": {
+      "fp16": 0,
+      "tq4_lm_wht": 0
+    },
+    "s26": {
+      "fp16": {
+        "htp_calls": 1576,
+        "kv_commits": 224,
+        "a16_saturation": 0,
+        "host_fallback": false
+      },
+      "tq4_lm_wht": {
+        "htp_calls": 1576,
+        "kv_commits": 224,
+        "a16_saturation": 0,
+        "host_fallback": false
+      }
+    },
+    "calibration": "Held-out WikiText-2 train samples; 16 samples for each of fp16 and tq4-lm-wht",
+    "calibration_source_combined_sha256": "f6f8ca10c39e8dc025fbf37fdb56418faef069d829cf039646a0605303b8e309"
+  },
+  "provenance": {
+    "phase5_manifest_canonical_sha256": "6481d7375a037ae0b0faa36acf08b21a131984228a510fc5b4ba682ce40d180d",
+    "phase5_manifest_file_sha256": "32f22aa58a5a912e34e75d998e1883972bee8e712c0786eb7be1c8b7c6485a24",
+    "host_report_sha256": "26c76f145f65977f960495de0682acd0aafc0e72478eca80a838c1cc8053ca5d",
+    "s26_fp16_report_sha256": "79694e8aaa5a6432f1db10c9a143c8f7a20fe00de9911112899a77c23883510c",
+    "s26_tq4_report_sha256": "244fdddcba9c3d114f6b7b0f05e23fa5bcfe2b473c129d2033fffcecb6c55a8a",
+    "s26_fp16_runner_log_sha256": "231e1e23d4334dbef9636eac3406190e1f42694e758a8ce796a58b190926f693",
+    "s26_tq4_runner_log_sha256": "576555ac4cd8ddb99f4d4843ef71aa3310c1d73b49927f86ce02bb91885bef05",
+    "s26_fp16_metrics_sha256": "2a655206ffb6f55971b8a3fb741c8e73fd8865d5b55f733d9b6f45dccf61ab60",
+    "s26_tq4_metrics_sha256": "318676de9ff59554d2bc6832a4c2c979cf9359faa062ef24906db0f3c6033b16"
   },
   "references": {
     "host_bf16_fp16_kv_chunk128": 10.739330957008807,
     "host_bf16_tq4_lm_wht_kv_chunk128": 11.775175582015377,
-    "host_w16a16_emulator_note": "Protocol-matched diagnostic: 1024 tokens, 1023 targets, SHA ae46131c, 16-token prefill + 1007 single-token teacher-forced decode. The graph-boundary emulator is not an HTP bit-exact simulator."
+    "host_w16a16_emulator_note": "The graph-boundary emulator uses the same retained M128 QNN encodings and scoring positions, but it is not an HTP bit-exact simulator."
   },
   "verdict": {
-    "fp16_sanity_check": "PASSED (device 10.697 vs host BF16 10.739, -0.4%)",
-    "matched_host_control": "The full host W16A16 graph-boundary emulation reproduces the dominant tq4 degradation: host 20.169 (+88.18% vs its FP16 KV control) and S26 18.457 (+72.55% vs its FP16 KV control).",
-    "interpretation": "The result strongly supports W16A16 graph-boundary perturbation combined with discrete 4-bit KV/attention sensitivity as the dominant mechanism for this profile. It provides no aggregate-PPL evidence of an additional S26-only quality collapse, but it does not establish bit-exact parity or exclude smaller or canceling device-specific differences.",
-    "host_device_gap": "Host tq4 PPL is 9.27% higher than S26. The cause of this observed gap is not isolated and is not assigned to HTP accumulator/requantization internals.",
+    "fp16_sanity_check": "PASSED: Host W16A16 10.701 and S26 W16A16 10.710 differ by 0.084%.",
+    "matched_host_control": "Both paths show tq4-lm-wht degradation, but not at the same magnitude: Host is +63.31% and S26 is +114.35% relative to each path's FP16 KV control.",
+    "interpretation": "The common degradation supports sensitivity to the W16A16 plus discrete 4-bit KV path. However, S26 tq4 PPL is 31.37% above the Host emulator, so the chunk128 result does not justify claiming that there is no additional S26-specific numerical gap.",
+    "host_device_gap": "The FP16 paths remain closely matched while the tq4 paths diverge. The aggregate PPL result does not isolate whether the remaining gap comes from HTP numerical differences amplified by 4-bit KV, another device-path difference, or multiple effects.",
     "strict_correctness": "This PPL diagnostic does not replace the fixed Phase 6 tensor/token gate. The official same-policy Host-W16A16 versus S26 result is phase6_deployment_metrics.json.passed=false; the legacy BF16 comparison is non-gating.",
-    "decision": "Record as a known quality limitation of the current Qwen3-1.7B all-W16A16 plus tq4-lm-wht profile and use S26 PPL 18.457 as the Phase 3 differential regression baseline. Proceed without relaxing the strict correctness threshold."
+    "decision": "Use S26 FP16 PPL 10.710 and tq4-lm-wht PPL 22.956 as the chunk128 Phase 3 differential regression baseline. Do not relax the strict correctness threshold or treat aggregate PPL as implementation parity."
   }
 }

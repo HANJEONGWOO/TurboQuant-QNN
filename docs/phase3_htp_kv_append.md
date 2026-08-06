@@ -21,8 +21,9 @@ scope here.
 
 Baseline: Qwen3-1.7B, profile `all_w16a16_per_row_v1`, SM8850 / Hexagon V81,
 QAIRT 2.48.0.260626, Hexagon SDK 6.6.0.0 (tools 19.0.07), NDK r26c. Phase-2 S26
-teacher-forced PPL baselines this must not regress: fp16 = 10.6969,
-tq4-lm-wht = 18.4571 (`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`).
+`chunk_size=128` teacher-forced PPL baselines this must not regress:
+fp16 = 10.7100, tq4-lm-wht = 22.9564
+(`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`).
 
 ---
 

@@ -310,10 +310,22 @@ def _module_path(weight_key: str, op: str) -> str:
 
 
 def build_linear_specs(
-    phase5_manifest: Mapping[str, object], phase5_root: str | Path
+    phase5_manifest: Mapping[str, object],
+    phase5_root: str | Path,
+    *,
+    graph_shapes: tuple[str, ...] = GRAPH_SHAPES,
+    prefill_rows: int = DEFAULT_PREFILL_TOKENS,
 ) -> tuple[LinearSpec, ...]:
     """Validate and resolve all 197 unique W16 linears from a Phase-5 artifact."""
 
+    if (
+        not graph_shapes
+        or len(set(graph_shapes)) != len(graph_shapes)
+        or any(shape not in GRAPH_SHAPES for shape in graph_shapes)
+    ):
+        raise ValueError("graph_shapes must be a non-empty unique subset of known shapes")
+    if prefill_rows <= 0:
+        raise ValueError("prefill_rows must be positive")
     validate_full_model_manifest(phase5_manifest)
     expected_quantization = weight_quantization_contract(WEIGHT_PROFILE_ALL_W16A16)
     if phase5_manifest.get("weight_quantization") != expected_quantization:
@@ -350,12 +362,14 @@ def build_linear_specs(
             raise ValueError(f"weight {weight_key} descriptor is invalid")
         payload = _safe_payload(root, descriptor, label=f"weight {weight_key}")
         pair = by_weight[weight_key]
-        if set(pair) != set(GRAPH_SHAPES):
-            raise ValueError(f"weight {weight_key} lacks prefill/decode graph coverage")
+        if not set(graph_shapes).issubset(pair):
+            raise ValueError(
+                f"weight {weight_key} lacks requested graph coverage: {graph_shapes}"
+            )
         op = str(descriptor.get("op", ""))
         scale_hashes: set[str] = set()
         resolved_graphs: dict[str, LinearGraphEncoding] = {}
-        for shape in GRAPH_SHAPES:
+        for shape in graph_shapes:
             graph = pair[shape]
             qnn = graph.get("qnn")
             qweight = qnn.get("weight") if isinstance(qnn, Mapping) else None
@@ -379,7 +393,7 @@ def build_linear_specs(
             )
             input_encoding = _affine(graph, "input")
             output_encoding = _affine(graph, "output")
-            expected_rows = 16 if shape == "prefill" else 1
+            expected_rows = prefill_rows if shape == "prefill" else 1
             if (
                 input_encoding.dimensions != (expected_rows, expected_shape[1])
                 or output_encoding.dimensions != (expected_rows, expected_shape[0])
@@ -415,20 +429,25 @@ class W16A16Controller:
 
     def __init__(self) -> None:
         self.active_shape: str | None = None
+        self.active_rows: int | None = None
         self._stats: dict[str, SaturationStats] = {}
         self.weight_verification: dict[str, object] = {}
 
     @contextmanager
-    def graph_shape(self, shape: str) -> Iterator[None]:
+    def graph_shape(self, shape: str, *, rows: int | None = None) -> Iterator[None]:
         if shape not in GRAPH_SHAPES:
             raise ValueError(f"unsupported graph shape: {shape}")
+        if rows is not None and rows <= 0:
+            raise ValueError("graph rows must be positive")
         if self.active_shape is not None:
             raise RuntimeError("W16A16 graph-shape contexts cannot be nested")
         self.active_shape = shape
+        self.active_rows = rows
         try:
             yield
         finally:
             self.active_shape = None
+            self.active_rows = None
 
     def reset_stats(self) -> None:
         self._stats.clear()
@@ -496,10 +515,21 @@ class W16A16EmulatedLinear(nn.Module):
             raise ValueError(f"{graph.key} input feature count differs")
         original_shape = tuple(values.shape)
         rows = values.reshape(-1, self.in_features).to(dtype=torch.float32)
-        if tuple(rows.shape) != graph.input.dimensions:
+        expected_rows = graph.input.dimensions[0]
+        active_rows = self.controller.active_rows
+        rows_match = (
+            rows.shape[0] == expected_rows
+            if active_rows is None
+            else rows.shape[0] == active_rows and active_rows <= expected_rows
+        )
+        if (
+            not rows_match
+            or rows.shape[1] != graph.input.dimensions[1]
+            or graph.output.dimensions != (expected_rows, self.out_features)
+        ):
             raise ValueError(
                 f"{graph.key} input dimensions differ: {tuple(rows.shape)} "
-                f"!= {graph.input.dimensions}"
+                f"!= {graph.input.dimensions}; active_rows={active_rows}"
             )
         _require_finite(rows, label=f"{graph.key} input")
         absolute = torch.amax(torch.abs(rows), dim=1, keepdim=True)
@@ -606,10 +636,17 @@ def install_w16a16_emulation(
     phase5_root: str | Path,
     *,
     chunk_rows: int = 128,
+    graph_shapes: tuple[str, ...] = GRAPH_SHAPES,
+    prefill_rows: int = DEFAULT_PREFILL_TOKENS,
 ) -> W16A16Controller:
     """Replace every Phase-5 linear with its W16A16 graph-boundary emulator."""
 
-    specs = build_linear_specs(phase5_manifest, phase5_root)
+    specs = build_linear_specs(
+        phase5_manifest,
+        phase5_root,
+        graph_shapes=graph_shapes,
+        prefill_rows=prefill_rows,
+    )
     controller = W16A16Controller()
     verification: dict[str, object] = {}
     total_bytes = 0

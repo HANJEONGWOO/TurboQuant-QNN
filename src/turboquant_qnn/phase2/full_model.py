@@ -43,6 +43,19 @@ DEFAULT_DECODE_STEPS = 2
 DEFAULT_CALIBRATION_DECODE_STEPS = 8
 DEFAULT_CALIBRATION_SAMPLES = 16
 DEFAULT_MAX_CACHE_TOKENS = 4096
+EXECUTION_PROFILE_PHASE2_DEFAULT = "phase2_default"
+EXECUTION_PROFILE_CHUNK_PPL_128 = "chunk_ppl_128"
+CHUNK_PPL_ROWS = 128
+CHUNK_PPL_CHUNKS = 8
+CHUNK_PPL_INPUT_TOKENS = CHUNK_PPL_ROWS * CHUNK_PPL_CHUNKS
+CHUNK_PPL_TARGETS = CHUNK_PPL_INPUT_TOKENS - 1
+CHUNK_PPL_DATASET_MAX_ROWS = 10_000
+CHUNK_PPL_EVALUATION_TEXT_SHA256 = (
+    "c5b5caea5bd655cb221545a484f2f0f59d35092a17a66840d7b9513d0b99687d"
+)
+CHUNK_PPL_TOKEN_IDS_SHA256 = (
+    "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
+)
 EXPECTED_NUM_LAYERS = 28
 LAYERS_PER_CONTEXT = 4
 FULL_MODEL_SCOPE = "qwen3_1_7b_full_model_s26_phase5"
@@ -54,6 +67,23 @@ CALIBRATION_POLICIES = ("fp16", "tq4-lm-wht")
 FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/phase2_full_model.cpp",
     "device/turboquant_custom_op_api.h",
+)
+CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA = 1
+# These repository-owned sources determine the held-out activation samples
+# used to create the retained M=128 A16 encodings.  In particular,
+# ``phase2/attention.py`` is included so a causal-mask change cannot silently
+# reuse calibration bytes produced by an older attention implementation.
+CHUNK_PPL_CALIBRATION_SOURCE_FILES = (
+    "scripts/phase2_full_model.py",
+    "src/turboquant_qnn/phase2/full_model.py",
+    "src/turboquant_qnn/phase2/attention.py",
+    "src/turboquant_qnn/phase2/device_kv.py",
+    "src/turboquant_qnn/hf_cache.py",
+    "src/turboquant_qnn/config.py",
+    "src/turboquant_qnn/quantizer.py",
+    "src/turboquant_qnn/codebooks.py",
+    "src/turboquant_qnn/packing.py",
+    "src/turboquant_qnn/rotations.py",
 )
 
 PINNED_MODEL_CONTRACT = {
@@ -125,6 +155,19 @@ _RESIDENT_RE = re.compile(
 _LOGITS_RE = re.compile(
     r"^FULL_MODEL_LOGITS step=(\S+) rows=(\d+) vocab=(\d+) finite=([01]) "
     r"path=(\S+) pid=(\d+)$"
+)
+_CHUNK_PPL_MODE_RE = re.compile(
+    r"^CHUNK_PPL_MODE profile=(\S+) chunk_size=(\d+) chunks=(\d+) "
+    r"input_tokens=(\d+) targets=(\d+) last_chunk_scored_rows=(\d+) pid=(\d+)$"
+)
+_CHUNK_PPL_LOGITS_RE = re.compile(
+    r"^CHUNK_PPL_LOGITS step=(\S+) chunk=(\d+) position=(\d+) rows=(\d+) "
+    r"scored_rows=(\d+) target_start=(\d+) target_stop=(\d+) path=(\S+) "
+    r"mode=(\S+) pid=(\d+)$"
+)
+_CHUNK_PPL_SUMMARY_RE = re.compile(
+    r"^CHUNK_PPL_SUMMARY chunks=(\d+) input_tokens=(\d+) targets=(\d+) "
+    r"final_cache_tokens=(\d+) unscored_logits=(\d+) mode=(\S+) pid=(\d+)$"
 )
 _A16_SUMMARY_RE = re.compile(
     r"^A16_SATURATION_SUMMARY calls=(\d+) input_low=(\d+) input_high=(\d+) "
@@ -261,6 +304,81 @@ def full_model_native_source_sha256(repo_root: str | Path) -> str:
     return sha256_bytes(canonical_json(full_model_native_source_hashes(repo_root)))
 
 
+def chunk_ppl_calibration_source_fingerprint(
+    repo_root: str | Path,
+) -> dict[str, object]:
+    """Fingerprint every repository source that shapes M=128 calibration.
+
+    The individual hashes make a stale dependency actionable, while the
+    combined hash supplies one compact immutable identity for reports.
+    """
+
+    root = Path(repo_root)
+    files = {
+        relative: sha256_file(root / relative)
+        for relative in CHUNK_PPL_CALIBRATION_SOURCE_FILES
+    }
+    return {
+        "schema_version": CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA,
+        "files": files,
+        "combined_sha256": sha256_bytes(canonical_json(files)),
+    }
+
+
+def _validate_chunk_ppl_calibration_source_fingerprint(
+    value: object,
+) -> None:
+    """Validate the self-contained manifest representation without I/O."""
+
+    if not isinstance(value, Mapping) or set(value) != {
+        "schema_version",
+        "files",
+        "combined_sha256",
+    }:
+        raise ValueError("chunk PPL calibration source fingerprint is missing or malformed")
+    if int(value.get("schema_version", -1)) != CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA:
+        raise ValueError("chunk PPL calibration source fingerprint schema differs")
+    files = value.get("files")
+    if not isinstance(files, Mapping) or set(files) != set(
+        CHUNK_PPL_CALIBRATION_SOURCE_FILES
+    ):
+        raise ValueError("chunk PPL calibration source file inventory differs")
+    normalized = {
+        relative: checked_sha256(
+            files.get(relative),
+            field=f"calibration_source.files[{relative}]",
+        )
+        for relative in CHUNK_PPL_CALIBRATION_SOURCE_FILES
+    }
+    combined = checked_sha256(
+        value.get("combined_sha256"),
+        field="calibration_source.combined_sha256",
+    )
+    if combined != sha256_bytes(canonical_json(normalized)):
+        raise ValueError("chunk PPL calibration source combined SHA-256 differs")
+
+
+def validate_chunk_ppl_calibration_sources(
+    manifest: Mapping[str, object], repo_root: str | Path
+) -> None:
+    """Fail closed if a chunk artifact predates any calibration source.
+
+    Legacy/default Phase-5 artifacts deliberately remain source-compatible;
+    only the dedicated publication profile carries this stronger contract.
+    """
+
+    if manifest_execution_profile(manifest) != EXECUTION_PROFILE_CHUNK_PPL_128:
+        return
+    recorded = manifest.get("calibration_source")
+    _validate_chunk_ppl_calibration_source_fingerprint(recorded)
+    expected = chunk_ppl_calibration_source_fingerprint(repo_root)
+    if recorded != expected:
+        raise RuntimeError(
+            "chunk PPL calibration sources differ from the exported artifact; "
+            "rerun export, DLC build, and context generation"
+        )
+
+
 def verify_file_descriptor(
     artifact_dir: str | Path,
     descriptor: Mapping[str, object],
@@ -317,6 +435,24 @@ def validate_stage_source_files(
     )
     if sha256_file(input_path) != expected_input_sha:
         raise RuntimeError("evaluation input_ids SHA-256 is stale")
+    if manifest_execution_profile(manifest) == EXECUTION_PROFILE_CHUNK_PPL_128:
+        expected_count = int(evaluation.get("input_ids_count", -1))
+        expected_bytes = int(evaluation.get("input_ids_bytes", -1))
+        if (
+            expected_count != CHUNK_PPL_INPUT_TOKENS
+            or expected_bytes != expected_count * 4
+            or input_path.stat().st_size != expected_bytes
+        ):
+            raise RuntimeError("chunk PPL input_ids count/byte size is stale")
+        input_ids = np.fromfile(input_path, dtype="<i4")
+        token_ids_sha256 = sha256_bytes(
+            input_ids.astype("<i8", copy=False).tobytes()
+        )
+        if (
+            evaluation.get("token_ids_sha256") != CHUNK_PPL_TOKEN_IDS_SHA256
+            or token_ids_sha256 != CHUNK_PPL_TOKEN_IDS_SHA256
+        ):
+            raise RuntimeError("chunk PPL canonical token-id SHA-256 is stale")
 
     cpu_static = manifest.get("cpu_static")
     if not isinstance(cpu_static, Mapping):
@@ -440,6 +576,53 @@ def decoder_graph_key(shape: str, layer: int, op: str) -> str:
     return f"{shape}/layers/{layer:03d}/{op}"
 
 
+def manifest_execution_profile(manifest: Mapping[str, object]) -> str:
+    """Resolve the explicit M128 profile without changing legacy artifacts."""
+
+    profile = str(
+        manifest.get("execution_profile", EXECUTION_PROFILE_PHASE2_DEFAULT)
+    )
+    if profile not in (
+        EXECUTION_PROFILE_PHASE2_DEFAULT,
+        EXECUTION_PROFILE_CHUNK_PPL_128,
+    ):
+        raise ValueError(f"unsupported full-model execution profile: {profile}")
+    return profile
+
+
+def execution_graph_shapes(profile: str) -> tuple[str, ...]:
+    if profile == EXECUTION_PROFILE_PHASE2_DEFAULT:
+        return GRAPH_SHAPES
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        return ("prefill",)
+    raise ValueError(f"unsupported full-model execution profile: {profile}")
+
+
+def execution_steps(manifest: Mapping[str, object]) -> list[tuple[str, int]]:
+    """Return runtime step names and graph rows for one validated profile."""
+
+    profile = manifest_execution_profile(manifest)
+    schedule = manifest["schedule"]
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        return [
+            (f"chunk_{index:03d}", int(schedule["chunk_size"]))
+            for index in range(int(schedule["chunks"]))
+        ]
+    steps = [("prefill", int(schedule["prefill_tokens"]))]
+    steps.extend(
+        (f"decode_{index:03d}", 1)
+        for index in range(int(schedule["decode_steps"]))
+    )
+    return steps
+
+
+def execution_input_tokens(manifest: Mapping[str, object]) -> int:
+    schedule = manifest["schedule"]
+    if manifest_execution_profile(manifest) == EXECUTION_PROFILE_CHUNK_PPL_128:
+        return int(schedule["input_tokens"])
+    return int(schedule["prefill_tokens"]) + int(schedule["decode_steps"])
+
+
 def lm_head_graph_key(shape: str) -> str:
     if shape not in GRAPH_SHAPES:
         raise ValueError(f"unsupported graph shape: {shape}")
@@ -458,16 +641,25 @@ def graph_base_name(shape: str, *, layer: int | None = None, op: str = "lm_head"
     return f"tq_{shape}_l{layer:03d}_{op}"
 
 
-def context_shards(num_layers: int = EXPECTED_NUM_LAYERS) -> list[dict[str, object]]:
+def context_shards(
+    num_layers: int = EXPECTED_NUM_LAYERS,
+    *,
+    graph_shapes: Sequence[str] = GRAPH_SHAPES,
+) -> list[dict[str, object]]:
     if num_layers <= 0:
         raise ValueError("num_layers must be positive")
+    shapes = tuple(graph_shapes)
+    if not shapes or len(set(shapes)) != len(shapes) or any(
+        shape not in GRAPH_SHAPES for shape in shapes
+    ):
+        raise ValueError(f"invalid context graph shapes: {shapes}")
     shards: list[dict[str, object]] = []
     for start in range(0, num_layers, LAYERS_PER_CONTEXT):
         stop = min(start + LAYERS_PER_CONTEXT, num_layers)
         index = len(shards)
         keys = [
             decoder_graph_key(shape, layer, op)
-            for shape in GRAPH_SHAPES
+            for shape in shapes
             for layer in range(start, stop)
             for op in LINEAR_NAMES
         ]
@@ -486,7 +678,7 @@ def context_shards(num_layers: int = EXPECTED_NUM_LAYERS) -> list[dict[str, obje
             "index": index,
             "kind": "lm_head",
             "layers": [],
-            "graph_keys": [lm_head_graph_key(shape) for shape in GRAPH_SHAPES],
+            "graph_keys": [lm_head_graph_key(shape) for shape in shapes],
             "binary": "contexts/lm_head.SM8850.bin",
         }
     )
@@ -515,19 +707,23 @@ def linear_dimensions(model: Mapping[str, object], op: str) -> tuple[int, int]:
 
 
 def expected_graphs(
-    model: Mapping[str, object], *, prefill_tokens: int = DEFAULT_PREFILL_TOKENS
+    model: Mapping[str, object],
+    *,
+    prefill_tokens: int = DEFAULT_PREFILL_TOKENS,
+    graph_shapes: Sequence[str] = GRAPH_SHAPES,
 ) -> dict[str, dict[str, object]]:
     num_layers = int(model["num_hidden_layers"])
     if num_layers != EXPECTED_NUM_LAYERS:
         raise ValueError(
             f"Phase 5 Qwen3-1.7B contract requires {EXPECTED_NUM_LAYERS} layers, got {num_layers}"
         )
-    shards = context_shards(num_layers)
+    shapes = tuple(graph_shapes)
+    shards = context_shards(num_layers, graph_shapes=shapes)
     shard_for_key = {
         key: int(shard["index"]) for shard in shards for key in shard["graph_keys"]
     }
     result: dict[str, dict[str, object]] = {}
-    for shape in GRAPH_SHAPES:
+    for shape in shapes:
         rows = prefill_tokens if shape == "prefill" else 1
         for layer in range(num_layers):
             for op in LINEAR_NAMES:
@@ -576,7 +772,12 @@ def validate_graph_coverage(manifest: Mapping[str, object]) -> None:
         raise ValueError("manifest model/schedule is missing")
     if not isinstance(graphs, Mapping):
         raise ValueError("manifest graphs is missing")
-    expected = expected_graphs(model, prefill_tokens=int(schedule["prefill_tokens"]))
+    profile = manifest_execution_profile(manifest)
+    expected = expected_graphs(
+        model,
+        prefill_tokens=int(schedule["prefill_tokens"]),
+        graph_shapes=execution_graph_shapes(profile),
+    )
     if set(graphs) != set(expected):
         missing = sorted(set(expected) - set(graphs))
         extra = sorted(set(graphs) - set(expected))
@@ -604,8 +805,10 @@ def validate_graph_coverage(manifest: Mapping[str, object]) -> None:
         names.append(str(graph["context_graph_name"]))
     if len(names) != len(set(names)):
         raise ValueError("QNN graph names are not globally unique")
-    if len(graphs) != EXPECTED_NUM_LAYERS * len(LINEAR_NAMES) * 2 + 2:
-        raise ValueError("Phase-5 manifest must contain exactly 394 graphs")
+    if len(graphs) != len(expected):
+        raise ValueError(
+            f"Phase-5 manifest must contain exactly {len(expected)} graphs"
+        )
 
 
 def geometry_kv_interface(
@@ -732,26 +935,48 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
                 f"pinned Qwen3-1.7B model field {field} differs: "
                 f"expected={expected!r}, actual={model.get(field)!r}"
             )
+    profile = manifest_execution_profile(manifest)
     schedule = manifest.get("schedule")
-    expected_schedule = {
-        "batch_size": 1,
-        "prefill_tokens": DEFAULT_PREFILL_TOKENS,
-        "decode_steps": DEFAULT_DECODE_STEPS,
-    }
-    if not isinstance(schedule, Mapping) or any(
-        schedule.get(field) != value for field, value in expected_schedule.items()
-    ):
+    if profile == EXECUTION_PROFILE_PHASE2_DEFAULT:
+        expected_schedule = {
+            "batch_size": 1,
+            "prefill_tokens": DEFAULT_PREFILL_TOKENS,
+            "decode_steps": DEFAULT_DECODE_STEPS,
+        }
+    else:
+        if schema != FULL_MODEL_SCHEMA:
+            raise ValueError("chunk PPL execution requires the structured manifest schema")
+        expected_schedule = {
+            "kind": EXECUTION_PROFILE_CHUNK_PPL_128,
+            "batch_size": 1,
+            "prefill_tokens": CHUNK_PPL_ROWS,
+            "decode_steps": 0,
+            "chunk_size": CHUNK_PPL_ROWS,
+            "chunks": CHUNK_PPL_CHUNKS,
+            "input_tokens": CHUNK_PPL_INPUT_TOKENS,
+            "target_count": CHUNK_PPL_TARGETS,
+        }
+    if not isinstance(schedule, Mapping) or dict(schedule) != expected_schedule:
         raise ValueError(f"Phase-5 schedule must be exactly {expected_schedule}")
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        _validate_chunk_ppl_calibration_source_fingerprint(
+            manifest.get("calibration_source")
+        )
 
     validate_dataset_provenance(manifest)
     if manifest["calibration"].get("split") != "train":
         raise ValueError("Phase-5 calibration split must be train")
     if manifest["calibration"].get("kv_attention_contract") != kv_attention_contract:
         raise ValueError("Phase-5 calibration KV attention contract differs")
+    calibration_decode_steps = (
+        DEFAULT_CALIBRATION_DECODE_STEPS
+        if profile == EXECUTION_PROFILE_PHASE2_DEFAULT
+        else 0
+    )
     expected_calibration_contract = {
         "policies": list(CALIBRATION_POLICIES),
-        "prefill_tokens": DEFAULT_PREFILL_TOKENS,
-        "decode_steps": DEFAULT_CALIBRATION_DECODE_STEPS,
+        "prefill_tokens": int(schedule["prefill_tokens"]),
+        "decode_steps": calibration_decode_steps,
         "activation_transport": activation_transport,
     }
     if any(
@@ -765,6 +990,28 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         )
     if manifest["evaluation"].get("split") != "test":
         raise ValueError("Phase-5 evaluation split must be test")
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        evaluation = manifest["evaluation"]
+        samples = evaluation.get("samples")
+        if (
+            not isinstance(samples, list)
+            or len(samples) != 1
+            or int(samples[0].get("token_count", -1)) != CHUNK_PPL_INPUT_TOKENS
+            or int(evaluation.get("input_ids_count", -1)) != CHUNK_PPL_INPUT_TOKENS
+            or int(evaluation.get("input_ids_bytes", -1))
+            != CHUNK_PPL_INPUT_TOKENS * 4
+            or int(evaluation.get("target_count", -1)) != CHUNK_PPL_TARGETS
+            or int(evaluation.get("dataset_max_rows", -1))
+            != CHUNK_PPL_DATASET_MAX_ROWS
+            or evaluation.get("evaluation_text_sha256")
+            != CHUNK_PPL_EVALUATION_TEXT_SHA256
+            or evaluation.get("token_ids_sha256") != CHUNK_PPL_TOKEN_IDS_SHA256
+        ):
+            raise ValueError("chunk PPL evaluation token/target provenance differs")
+        checked_sha256(
+            evaluation.get("input_ids_sha256"),
+            field="evaluation.input_ids_sha256",
+        )
     validate_graph_coverage(manifest)
 
     weights = manifest.get("weights")
@@ -833,7 +1080,7 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         canonical_stem = key.replace("/", "__")
         calibration = graph.get("calibration")
         expected_samples = calibration_sample_count * len(CALIBRATION_POLICIES) * (
-            1 if graph["shape"] == "prefill" else DEFAULT_CALIBRATION_DECODE_STEPS
+            1 if graph["shape"] == "prefill" else calibration_decode_steps
         )
         if (
             graph.get("key") != key
@@ -856,7 +1103,10 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         )
 
     shards = manifest.get("context_shards")
-    expected_shards = context_shards(EXPECTED_NUM_LAYERS)
+    expected_shards = context_shards(
+        EXPECTED_NUM_LAYERS,
+        graph_shapes=execution_graph_shapes(profile),
+    )
     if not isinstance(shards, list) or len(shards) != len(expected_shards):
         raise ValueError("Phase-5 manifest must contain exactly eight context shards")
     shard_fields = ("index", "kind", "layers", "graph_keys", "binary")
@@ -870,7 +1120,7 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
     if not isinstance(kv, Mapping):
         raise ValueError("Phase-5 device KV interface is missing")
     max_tokens = int(kv.get("max_tokens", 0))
-    if max_tokens < DEFAULT_PREFILL_TOKENS + DEFAULT_DECODE_STEPS:
+    if max_tokens < execution_input_tokens(manifest):
         raise ValueError("device KV capacity cannot hold the Phase-5 schedule")
     expected_kv = geometry_kv_interface(model, max_tokens=max_tokens)
     if dict(kv) != expected_kv:
@@ -1123,11 +1373,20 @@ def build_device_plan(manifest: Mapping[str, object]) -> str:
         "cache.abi_id": kv["abi_id"],
         "cache.path": "tq_cache.bin",
         "input_ids.path": manifest["evaluation"]["input_ids"],
-        "input_ids.count": schedule["prefill_tokens"] + schedule["decode_steps"],
+        "input_ids.count": execution_input_tokens(manifest),
         "embedding.path": static["embedding"]["path"],
         "final_norm.path": static["final_norm"]["path"],
         "context.count": len(shards),
     }
+    profile = manifest_execution_profile(manifest)
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        values.update(
+            {
+                "execution.profile": profile,
+                "execution.chunk_size": schedule["chunk_size"],
+                "execution.target_count": schedule["target_count"],
+            }
+        )
     quantization = manifest["weight_quantization"]
     values["weight_quantization.profile"] = (
         "legacy_all_w8a16_per_row"
@@ -1204,12 +1463,16 @@ def expected_event_stream(manifest: Mapping[str, object]) -> list[tuple]:
     model = manifest["model"]
     schedule = manifest["schedule"]
     graphs = manifest["graphs"]
-    steps = [("prefill", int(schedule["prefill_tokens"]))]
-    steps.extend((f"decode_{index:03d}", 1) for index in range(int(schedule["decode_steps"])))
+    profile = manifest_execution_profile(manifest)
+    steps = execution_steps(manifest)
     events: list[tuple] = []
     prior = 0
     for step, rows in steps:
-        shape = "prefill" if step == "prefill" else "decode"
+        shape = (
+            "prefill"
+            if profile == EXECUTION_PROFILE_CHUNK_PPL_128 or step == "prefill"
+            else "decode"
+        )
         for layer in range(int(model["num_hidden_layers"])):
             for op in ("q_proj", "k_proj", "v_proj"):
                 graph = graphs[decoder_graph_key(shape, layer, op)]
@@ -1230,7 +1493,13 @@ def expected_event_stream(manifest: Mapping[str, object]) -> list[tuple]:
     return events
 
 
-def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, object]:
+def verify_device_log(
+    manifest: Mapping[str, object],
+    log: str,
+    *,
+    expected_kv_mode: str | None = None,
+    expected_output_dir: str | None = None,
+) -> dict[str, object]:
     validate_full_model_manifest(manifest)
     if "HOST_" in log:
         raise RuntimeError("device log contains a forbidden HOST_ fallback marker")
@@ -1273,7 +1542,10 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
     ]
     if actual_mmaps != expected_mmaps:
         raise RuntimeError(f"file-backed context mmap markers differ: {actual_mmaps}")
-    all_ready = f"FULL_MODEL_CONTEXTS_READY count={len(shards)} graphs=394 pid={pid}"
+    graph_count = len(manifest["graphs"])
+    all_ready = (
+        f"FULL_MODEL_CONTEXTS_READY count={len(shards)} graphs={graph_count} pid={pid}"
+    )
     if lines.count(all_ready) != 1:
         raise RuntimeError("full context inventory was not ready exactly once")
     resident_matches = [
@@ -1308,10 +1580,14 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
     if actual_htp != expected_htp:
         raise RuntimeError(
             "HTP graph execution order differs from the 28-layer plan; "
-            "expected exactly 591 calls"
+            f"expected exactly {len(expected_htp)} calls"
         )
-    if len(actual_htp) != 591 or any(int(match.group(5)) != pid for match in htp_matches):
-        raise RuntimeError("HTP execution did not contain exactly 591 calls in one PID")
+    if len(actual_htp) != len(expected_htp) or any(
+        int(match.group(5)) != pid for match in htp_matches
+    ):
+        raise RuntimeError(
+            f"HTP execution did not contain exactly {len(expected_htp)} calls in one PID"
+        )
     transport_ready = (
         f"A16_TRANSPORT_READY abi={FULL_MODEL_ACTIVATION_TRANSPORT_ABI} "
         "method=per_row_absmax normalized_absmax=1 "
@@ -1325,7 +1601,7 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
     if len(saturation_matches) != 1:
         raise RuntimeError("expected exactly one A16 saturation summary")
     saturation = tuple(int(saturation_matches[0].group(index)) for index in range(1, 7))
-    if saturation != (591, 0, 0, 0, 0, pid):
+    if saturation != (len(expected_htp), 0, 0, 0, 0, pid):
         raise RuntimeError(f"A16 activation saturation gate failed: {saturation}")
     kv_matches = [match for line in lines if (match := _KV_RE.fullmatch(line))]
     actual_kv = [
@@ -1363,11 +1639,7 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
         raise RuntimeError("HTP and CPU KV events are not interleaved in decoder execution order")
 
     logits_matches = [match for line in lines if (match := _LOGITS_RE.fullmatch(line))]
-    expected_steps = [("prefill", int(manifest["schedule"]["prefill_tokens"]))]
-    expected_steps.extend(
-        (f"decode_{index:03d}", 1)
-        for index in range(int(manifest["schedule"]["decode_steps"]))
-    )
+    expected_steps = execution_steps(manifest)
     actual_logits = [
         (match.group(1), int(match.group(2)), int(match.group(3)), int(match.group(4)))
         for match in logits_matches
@@ -1377,14 +1649,125 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
     ]
     if actual_logits != expected_logits or any(int(match.group(6)) != pid for match in logits_matches):
         raise RuntimeError("device logits markers differ in shape/finiteness/PID")
+
+    chunk_report = None
+    if manifest_execution_profile(manifest) == EXECUTION_PROFILE_CHUNK_PPL_128:
+        if expected_kv_mode not in ("fp16", "tq4-lm-wht"):
+            raise ValueError("chunk PPL log verification requires one explicit KV mode")
+        if not expected_output_dir or "/" in expected_output_dir:
+            raise ValueError("chunk PPL log verification requires one safe output directory")
+        mode_matches = [
+            match for line in lines if (match := _CHUNK_PPL_MODE_RE.fullmatch(line))
+        ]
+        expected_mode = (
+            EXECUTION_PROFILE_CHUNK_PPL_128,
+            CHUNK_PPL_ROWS,
+            CHUNK_PPL_CHUNKS,
+            CHUNK_PPL_INPUT_TOKENS,
+            CHUNK_PPL_TARGETS,
+            CHUNK_PPL_ROWS - 1,
+            pid,
+        )
+        actual_modes = [
+            (
+                match.group(1),
+                *(int(match.group(index)) for index in range(2, 8)),
+            )
+            for match in mode_matches
+        ]
+        if actual_modes != [expected_mode]:
+            raise RuntimeError(f"chunk PPL mode marker differs: {actual_modes}")
+
+        chunk_matches = [
+            match
+            for line in lines
+            if (match := _CHUNK_PPL_LOGITS_RE.fullmatch(line))
+        ]
+        expected_chunk_logits = []
+        for index in range(CHUNK_PPL_CHUNKS):
+            position = index * CHUNK_PPL_ROWS
+            scored_rows = (
+                CHUNK_PPL_ROWS
+                if index + 1 < CHUNK_PPL_CHUNKS
+                else CHUNK_PPL_ROWS - 1
+            )
+            expected_chunk_logits.append(
+                (
+                    f"chunk_{index:03d}",
+                    index,
+                    position,
+                    CHUNK_PPL_ROWS,
+                    scored_rows,
+                    position + 1,
+                    position + 1 + scored_rows,
+                    f"{expected_output_dir}/chunk_{index:03d}_logits.f32",
+                    expected_kv_mode,
+                    pid,
+                )
+            )
+        actual_chunk_logits = [
+            (
+                match.group(1),
+                *(int(match.group(index)) for index in range(2, 8)),
+                match.group(8),
+                match.group(9),
+                int(match.group(10)),
+            )
+            for match in chunk_matches
+        ]
+        if actual_chunk_logits != expected_chunk_logits:
+            raise RuntimeError("chunk PPL scored-row/target/path markers differ")
+
+        summary_matches = [
+            match
+            for line in lines
+            if (match := _CHUNK_PPL_SUMMARY_RE.fullmatch(line))
+        ]
+        actual_summaries = [
+            (
+                *(int(match.group(index)) for index in range(1, 6)),
+                match.group(6),
+                int(match.group(7)),
+            )
+            for match in summary_matches
+        ]
+        expected_summary = (
+            CHUNK_PPL_CHUNKS,
+            CHUNK_PPL_INPUT_TOKENS,
+            CHUNK_PPL_TARGETS,
+            CHUNK_PPL_INPUT_TOKENS,
+            1,
+            expected_kv_mode,
+            pid,
+        )
+        if actual_summaries != [expected_summary]:
+            raise RuntimeError(f"chunk PPL summary marker differs: {actual_summaries}")
+        chunk_report = {
+            "profile": EXECUTION_PROFILE_CHUNK_PPL_128,
+            "kv_mode": expected_kv_mode,
+            "chunk_size": CHUNK_PPL_ROWS,
+            "chunks": CHUNK_PPL_CHUNKS,
+            "input_tokens": CHUNK_PPL_INPUT_TOKENS,
+            "target_count": CHUNK_PPL_TARGETS,
+            "scored_rows": [
+                CHUNK_PPL_ROWS
+                for _ in range(CHUNK_PPL_CHUNKS - 1)
+            ]
+            + [CHUNK_PPL_ROWS - 1],
+        }
+    elif any(
+        line.startswith(("CHUNK_PPL_MODE ", "CHUNK_PPL_LOGITS ", "CHUNK_PPL_SUMMARY "))
+        for line in lines
+    ):
+        raise RuntimeError("legacy Phase-5 execution emitted an unexpected chunk PPL marker")
     if lines.count(f"FULL_MODEL_OK pid={pid}") != 1:
         raise RuntimeError("full model runner did not report success exactly once")
-    return {
+    result = {
         "pid": pid,
         "contexts": len(context_matches),
         "file_backed_context_mmaps": len(mmap_matches),
         "persistent_context_configs": len(config_matches),
-        "graphs_resident": 394,
+        "graphs_resident": graph_count,
         "htp_calls": len(htp_matches),
         "kv_commits": len(kv_matches),
         "logits_steps": [match.group(1) for match in logits_matches],
@@ -1396,18 +1779,21 @@ def verify_device_log(manifest: Mapping[str, object], log: str) -> dict[str, obj
         },
         "host_fallback": False,
     }
+    if chunk_report is not None:
+        result["chunk_ppl"] = chunk_report
+    return result
 
 
 def verify_pulled_outputs(
-    manifest: Mapping[str, object], output_dir: str | Path, cache_path: str | Path
+    manifest: Mapping[str, object],
+    output_dir: str | Path,
+    cache_path: str | Path,
+    *,
+    kv_mode: str,
 ) -> dict[str, object]:
     output_dir = Path(output_dir)
     vocab = int(manifest["model"]["vocab_size"])
-    steps = [("prefill", int(manifest["schedule"]["prefill_tokens"]))]
-    steps.extend(
-        (f"decode_{index:03d}", 1)
-        for index in range(int(manifest["schedule"]["decode_steps"]))
-    )
+    steps = execution_steps(manifest)
     outputs = {}
     for step, rows in steps:
         path = output_dir / f"{step}_logits.f32"
@@ -1421,13 +1807,39 @@ def verify_pulled_outputs(
                 f"finite={bool(np.isfinite(values).all())}"
             )
         outputs[step] = {"elements": int(values.size), "bytes": path.stat().st_size, "finite": True}
-    cache = inspect_device_kv_cache(cache_path, manifest["device_kv_interface"])
-    expected_tokens = int(manifest["schedule"]["prefill_tokens"]) + int(
-        manifest["schedule"]["decode_steps"]
-    )
+        outputs[step].update(
+            {
+                "path": path.name,
+                "sha256": sha256_file(path),
+            }
+        )
+    expected_tokens = execution_input_tokens(manifest)
+    if kv_mode == "fp16":
+        # Import lazily: correctness owns the production F16KVD1 parser and
+        # imports these full-model contracts itself.
+        from .correctness import inspect_fp16_device_kv_cache
+
+        cache = inspect_fp16_device_kv_cache(
+            cache_path,
+            manifest["device_kv_interface"],
+            expected_tokens=expected_tokens,
+        )
+    elif kv_mode == "tq4-lm-wht":
+        cache = inspect_device_kv_cache(cache_path, manifest["device_kv_interface"])
+    else:
+        raise ValueError(f"unsupported pulled-output KV mode: {kv_mode}")
     if cache["sequence_lengths"] != [expected_tokens] * int(manifest["model"]["num_hidden_layers"]):
         raise ValueError("not every device KV layer reached the final sequence length")
-    return {"outputs": outputs, "cache": cache}
+    cache_path = Path(cache_path)
+    return {
+        "outputs": outputs,
+        "cache": cache,
+        "cache_artifact": {
+            "path": cache_path.name,
+            "bytes": cache_path.stat().st_size,
+            "sha256": sha256_file(cache_path),
+        },
+    }
 
 
 def stage_file_hashes(stage_dir: str | Path) -> dict[str, str]:

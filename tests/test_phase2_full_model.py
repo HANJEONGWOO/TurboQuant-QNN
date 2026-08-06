@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,9 +12,18 @@ import torch
 import numpy as np
 
 import scripts.phase2_full_model as full_model_script
+import turboquant_qnn.phase2.full_model as full_model_contract
 from turboquant_qnn.phase2.full_model import (
     ACTIVATION_RANGE_GUARD,
     CALIBRATION_POLICIES,
+    CHUNK_PPL_CALIBRATION_SOURCE_FILES,
+    CHUNK_PPL_CHUNKS,
+    CHUNK_PPL_DATASET_MAX_ROWS,
+    CHUNK_PPL_EVALUATION_TEXT_SHA256,
+    CHUNK_PPL_INPUT_TOKENS,
+    CHUNK_PPL_ROWS,
+    CHUNK_PPL_TARGETS,
+    CHUNK_PPL_TOKEN_IDS_SHA256,
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
@@ -21,6 +31,7 @@ from turboquant_qnn.phase2.full_model import (
     DEFAULT_CALIBRATION_SAMPLES,
     BUILD_RECEIPT_SCHEMA,
     CONTEXT_RECEIPT_SCHEMA,
+    EXECUTION_PROFILE_CHUNK_PPL_128,
     FULL_MODEL_KV_ATTENTION_ABI,
     FULL_MODEL_KV_READ_CONTRACT,
     FULL_MODEL_SCHEMA,
@@ -39,10 +50,13 @@ from turboquant_qnn.phase2.full_model import (
     assert_minimal_stage,
     build_device_plan,
     build_receipt_id,
+    chunk_ppl_calibration_source_fingerprint,
     context_shards,
     expected_event_stream,
     expected_execution,
     expected_graphs,
+    execution_graph_shapes,
+    execution_steps,
     expected_stage_files,
     full_model_native_source_hashes,
     full_model_native_source_sha256,
@@ -54,6 +68,7 @@ from turboquant_qnn.phase2.full_model import (
     parse_remote_file_hashes,
     parse_plan,
     validate_dataset_provenance,
+    validate_chunk_ppl_calibration_sources,
     validate_full_model_manifest,
     validate_graph_coverage,
     validate_qnn_dlc_contract,
@@ -61,6 +76,7 @@ from turboquant_qnn.phase2.full_model import (
     validate_stage_source_files,
     verify_file_descriptor,
     verify_device_log,
+    verify_pulled_outputs,
     verify_remote_file_hashes,
     weight_quantization_contract,
 )
@@ -99,6 +115,32 @@ def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path:
     (tmp_path / expected_files[-1]).unlink()
     with pytest.raises(FileNotFoundError):
         full_model_native_source_sha256(tmp_path)
+
+
+def test_chunk_ppl_calibration_source_identity_binds_every_dependency(
+    tmp_path: Path,
+):
+    for relative in CHUNK_PPL_CALIBRATION_SOURCE_FILES:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"original:{relative}")
+
+    baseline = chunk_ppl_calibration_source_fingerprint(tmp_path)
+    assert set(baseline["files"]) == set(CHUNK_PPL_CALIBRATION_SOURCE_FILES)
+    assert baseline["combined_sha256"] == hashlib.sha256(
+        full_model_contract.canonical_json(baseline["files"])
+    ).hexdigest()
+
+    for changed in CHUNK_PPL_CALIBRATION_SOURCE_FILES:
+        path = tmp_path / changed
+        original = path.read_bytes()
+        path.write_bytes(original + b"\nchanged")
+        assert chunk_ppl_calibration_source_fingerprint(tmp_path) != baseline
+        path.write_bytes(original)
+
+    (tmp_path / CHUNK_PPL_CALIBRATION_SOURCE_FILES[-1]).unlink()
+    with pytest.raises(FileNotFoundError):
+        chunk_ppl_calibration_source_fingerprint(tmp_path)
 
 
 def test_full_model_persistent_contexts_are_file_backed_and_release_clean_pages():
@@ -349,6 +391,89 @@ def _manifest():
     return manifest
 
 
+def _chunk_manifest():
+    manifest = _manifest()
+    model = manifest["model"]
+    graphs = expected_graphs(
+        model,
+        prefill_tokens=CHUNK_PPL_ROWS,
+        graph_shapes=execution_graph_shapes(EXECUTION_PROFILE_CHUNK_PPL_128),
+    )
+    quantization = weight_quantization_contract(WEIGHT_PROFILE_ALL_W16A16)
+    for key, graph in graphs.items():
+        weight_key = (
+            "lm_head"
+            if graph["kind"] == "lm_head"
+            else f"layers/{graph['layer']:03d}/{graph['op']}"
+        )
+        stem = key.replace("/", "__")
+        graph.update(
+            {
+                "quantization": dict(quantization["ops"][graph["op"]]),
+                "qnn": _qnn(graph, 16),
+                "weight_key": weight_key,
+                "weight": manifest["weights"][weight_key],
+                "calibration": {
+                    "path": f"calibration/activations/{stem}.npy",
+                    "samples": DEFAULT_CALIBRATION_SAMPLES
+                    * len(CALIBRATION_POLICIES),
+                    "bytes": 123,
+                    "sha256": _hash("chunk-calibration:" + key),
+                    "activation_transport": activation_transport_contract(),
+                },
+                "dlc": f"dlc/{stem}.dlc",
+                "build_receipt": f"receipts/build/{stem}.json",
+            }
+        )
+    shards = context_shards(
+        graph_shapes=execution_graph_shapes(EXECUTION_PROFILE_CHUNK_PPL_128)
+    )
+    for shard in shards:
+        shard["context_bytes"] = 2000 + int(shard["index"])
+    manifest.update(
+        {
+            "execution_profile": EXECUTION_PROFILE_CHUNK_PPL_128,
+            "calibration_source": chunk_ppl_calibration_source_fingerprint(
+                full_model_script.ROOT
+            ),
+            "schedule": {
+                "kind": EXECUTION_PROFILE_CHUNK_PPL_128,
+                "batch_size": 1,
+                "prefill_tokens": CHUNK_PPL_ROWS,
+                "decode_steps": 0,
+                "chunk_size": CHUNK_PPL_ROWS,
+                "chunks": CHUNK_PPL_CHUNKS,
+                "input_tokens": CHUNK_PPL_INPUT_TOKENS,
+                "target_count": CHUNK_PPL_TARGETS,
+            },
+            "graphs": graphs,
+            "weight_quantization": quantization,
+            "context_shards": shards,
+            "device_kv_interface": geometry_kv_interface(
+                model, max_tokens=CHUNK_PPL_INPUT_TOKENS
+            ),
+        }
+    )
+    manifest["calibration"]["prefill_tokens"] = CHUNK_PPL_ROWS
+    manifest["calibration"]["decode_steps"] = 0
+    for sample in manifest["calibration"]["samples"]:
+        sample["token_count"] = CHUNK_PPL_ROWS
+    evaluation = manifest["evaluation"]
+    evaluation["samples"][0]["token_count"] = CHUNK_PPL_INPUT_TOKENS
+    evaluation.update(
+        {
+            "input_ids_sha256": _hash("chunk-input-file"),
+            "input_ids_count": CHUNK_PPL_INPUT_TOKENS,
+            "input_ids_bytes": CHUNK_PPL_INPUT_TOKENS * 4,
+            "target_count": CHUNK_PPL_TARGETS,
+            "dataset_max_rows": CHUNK_PPL_DATASET_MAX_ROWS,
+            "evaluation_text_sha256": CHUNK_PPL_EVALUATION_TEXT_SHA256,
+            "token_ids_sha256": CHUNK_PPL_TOKEN_IDS_SHA256,
+        }
+    )
+    return manifest
+
+
 def _materialize_precision_source(
     root: Path, *, profile: str = WEIGHT_PROFILE_QKV_W16A16
 ) -> dict[str, object]:
@@ -580,6 +705,179 @@ def test_exact_28_layer_graph_matrix_and_context_shards():
     broken["graphs"].pop(next(iter(broken["graphs"])))
     with pytest.raises(ValueError, match="coverage"):
         validate_graph_coverage(broken)
+
+
+def test_chunk_ppl_manifest_plan_and_events_are_prefill_only_m128():
+    manifest = _chunk_manifest()
+    validate_full_model_manifest(manifest)
+    validate_graph_coverage(manifest)
+
+    assert len(manifest["graphs"]) == 28 * 7 + 1 == 197
+    assert all(graph["shape"] == "prefill" for graph in manifest["graphs"].values())
+    assert [len(shard["graph_keys"]) for shard in manifest["context_shards"]] == (
+        [28] * 7 + [1]
+    )
+    assert execution_steps(manifest) == [
+        (f"chunk_{index:03d}", CHUNK_PPL_ROWS)
+        for index in range(CHUNK_PPL_CHUNKS)
+    ]
+
+    plan = parse_plan(build_device_plan(manifest))
+    assert plan["execution.profile"] == EXECUTION_PROFILE_CHUNK_PPL_128
+    assert plan["execution.chunk_size"] == "128"
+    assert plan["execution.target_count"] == "1023"
+    assert plan["input_ids.count"] == "1024"
+    assert "graph.decode.layer.000.q_proj.name" not in plan
+    assert plan["graph.prefill.layer.000.q_proj.input_rows"] == "128"
+    assert plan["weight_quantization.profile"] == WEIGHT_PROFILE_ALL_W16A16
+
+    htp, kv = expected_execution(manifest)
+    assert len(htp) == CHUNK_PPL_CHUNKS * (28 * 7 + 1) == 1576
+    assert len(kv) == CHUNK_PPL_CHUNKS * 28 == 224
+    assert kv[0] == ("chunk_000", 0, 0, 128)
+    assert kv[-1] == ("chunk_007", 27, 896, 1024)
+
+
+def test_chunk_ppl_manifest_rejects_hybrid_schedule_and_provenance():
+    manifest = _chunk_manifest()
+    mutations = (
+        ("schedule", "target_count", 1024, "schedule"),
+        ("schedule", "decode_steps", 1, "schedule"),
+        ("evaluation", "input_ids_count", 1023, "provenance"),
+        ("evaluation", "target_count", 1024, "provenance"),
+        ("calibration", "decode_steps", 1, "calibration"),
+    )
+    for section, field, value, message in mutations:
+        broken = copy.deepcopy(manifest)
+        broken[section][field] = value
+        with pytest.raises(ValueError, match=message):
+            validate_full_model_manifest(broken)
+
+    broken = copy.deepcopy(manifest)
+    broken["graphs"]["decode/lm_head"] = copy.deepcopy(
+        broken["graphs"]["prefill/lm_head"]
+    )
+    with pytest.raises(ValueError, match="coverage"):
+        validate_graph_coverage(broken)
+
+
+def test_chunk_ppl_calibration_source_validation_is_fail_closed():
+    manifest = _chunk_manifest()
+    validate_chunk_ppl_calibration_sources(manifest, full_model_script.ROOT)
+
+    missing = copy.deepcopy(manifest)
+    missing.pop("calibration_source")
+    with pytest.raises(ValueError, match="calibration source fingerprint"):
+        validate_full_model_manifest(missing)
+
+    stale = copy.deepcopy(manifest)
+    files = stale["calibration_source"]["files"]
+    files[CHUNK_PPL_CALIBRATION_SOURCE_FILES[0]] = "0" * 64
+    stale["calibration_source"]["combined_sha256"] = hashlib.sha256(
+        full_model_contract.canonical_json(files)
+    ).hexdigest()
+    validate_full_model_manifest(stale)
+    with pytest.raises(RuntimeError, match="rerun export"):
+        validate_chunk_ppl_calibration_sources(stale, full_model_script.ROOT)
+
+    # Existing/default manifests intentionally remain compatible.
+    validate_chunk_ppl_calibration_sources(_manifest(), Path("/does/not/exist"))
+
+
+def test_chunk_export_profile_rejects_hybrid_cli_values():
+    arguments = SimpleNamespace(
+        execution_profile=EXECUTION_PROFILE_CHUNK_PPL_128,
+        prefill_tokens=None,
+        decode_steps=None,
+        calibration_decode_steps=None,
+    )
+    assert (
+        full_model_script._configure_export_execution(arguments)
+        == EXECUTION_PROFILE_CHUNK_PPL_128
+    )
+    assert (arguments.prefill_tokens, arguments.decode_steps) == (128, 0)
+    assert arguments.calibration_decode_steps == 0
+
+    arguments.decode_steps = 1
+    with pytest.raises(ValueError, match="requires --decode-steps=0"):
+        full_model_script._configure_export_execution(arguments)
+
+
+def test_chunk_canonical_evaluation_matches_evaluate_hf_double_newline_contract():
+    class Dataset:
+        values = [" first ", "", None, "second"]
+
+        def __len__(self):
+            return len(self.values)
+
+        def __getitem__(self, key):
+            assert isinstance(key, slice)
+            return {"text": self.values[key]}
+
+    seen = {}
+    tokens = torch.arange(CHUNK_PPL_INPUT_TOKENS, dtype=torch.int64).reshape(1, -1)
+
+    def tokenizer(text, **options):
+        seen["text"] = text
+        seen["options"] = options
+        return SimpleNamespace(input_ids=tokens)
+
+    text = " first \n\nsecond"
+    text_sha256 = hashlib.sha256(text.encode()).hexdigest()
+    token_sha256 = hashlib.sha256(tokens.numpy().astype("<i8").tobytes()).hexdigest()
+    sequence, record = full_model_script._canonical_chunk_evaluation_sequence(
+        Dataset(),
+        tokenizer,
+        expected_text_sha256=text_sha256,
+        expected_token_ids_sha256=token_sha256,
+    )
+    assert seen == {
+        "text": text,
+        "options": {
+            "return_tensors": "pt",
+            "add_special_tokens": True,
+            "truncation": True,
+            "max_length": CHUNK_PPL_INPUT_TOKENS,
+        },
+    }
+    assert torch.equal(sequence, tokens)
+    assert record["indices"] == [0, 4]
+    assert record["index_semantics"] == "half_open_dataset_row_range"
+    assert record["text_sha256"] == text_sha256
+    assert record["token_ids_sha256"] == token_sha256
+
+    with pytest.raises(RuntimeError, match="text SHA-256"):
+        full_model_script._canonical_chunk_evaluation_sequence(
+            Dataset(),
+            tokenizer,
+            expected_text_sha256="0" * 64,
+            expected_token_ids_sha256=token_sha256,
+        )
+
+
+def test_chunk_device_script_requires_teacher_m128_and_separates_policies():
+    script = full_model_script._device_script(
+        "/data/local/tmp/turboquant-phase2", _chunk_manifest()
+    )
+    assert '--chunk-size 128' in script
+    assert '--token-mode teacher' in script
+    assert 'KV_MODE="${1:-tq4-lm-wht}"' in script
+    assert 'OUTPUT_DIR="outputs_${KV_MODE}"' in script
+    assert 'CACHE_PATH="tq_cache_${KV_MODE}.bin"' in script
+    assert '--output-dir "$OUTPUT_DIR"' in script
+    assert '--cache-path "$CACHE_PATH"' in script
+    assert full_model_script._chunk_runtime_names("fp16") == (
+        "fp16",
+        "outputs_fp16",
+        "tq_cache_fp16.bin",
+    )
+    assert full_model_script._chunk_runtime_names("tq4-lm-wht") == (
+        "tq4-lm-wht",
+        "outputs_tq4-lm-wht",
+        "tq_cache_tq4-lm-wht.bin",
+    )
+    with pytest.raises(ValueError, match="unsupported"):
+        full_model_script._chunk_runtime_names("unknown")
 
 
 def test_phase5_current_packed_contract_is_bound_to_manifest_receipts_and_plan():
@@ -991,6 +1289,286 @@ def test_device_log_requires_single_pid_591_calls_and_all_kv_layers():
     reordered = log.replace(f"{kv_line}\n{o_line}", f"{o_line}\n{kv_line}", 1)
     with pytest.raises(RuntimeError, match="interleaved"):
         verify_device_log(manifest, reordered)
+
+
+def _chunk_device_log(
+    manifest: dict[str, object],
+    *,
+    kv_mode: str = "fp16",
+    output_dir: str = "outputs_fp16",
+    pid: int = 7654,
+) -> str:
+    context_bytes = sum(
+        int(shard["context_bytes"]) for shard in manifest["context_shards"]
+    )
+    lines = [
+        f"FULL_MODEL_PID pid={pid}",
+        f"A16_TRANSPORT_READY abi=a16_per_row_absmax_v1 method=per_row_absmax "
+        f"normalized_absmax=1 calibration_range_guard={ACTIVATION_RANGE_GUARD:g} pid={pid}",
+        f"FULL_MODEL_RESIDENT_READY static_bytes=10 context_bytes={context_bytes} "
+        f"checksum=30 pid={pid}",
+        f"QNN_CONTEXT_SWITCHING_READY persistent_binary=1 memory_limit_hint_mb=512 pid={pid}",
+    ]
+    for shard in manifest["context_shards"]:
+        lines.extend(
+            (
+                f"QNN_CONTEXT_BINARY_MMAP shard={shard['index']} "
+                f"bytes={shard['context_bytes']} advice=dontneed pid={pid}",
+                f"QNN_CONTEXT_CONFIG shard={shard['index']} persistent_binary=1 "
+                f"memory_limit_hint_mb=512 pid={pid}",
+                f"QNN_CONTEXT_READY shard={shard['index']} "
+                f"graphs={len(shard['graph_keys'])} pid={pid}",
+            )
+        )
+    lines.append(f"FULL_MODEL_CONTEXTS_READY count=8 graphs=197 pid={pid}")
+    lines.append(
+        f"CHUNK_PPL_MODE profile=chunk_ppl_128 chunk_size=128 chunks=8 "
+        f"input_tokens=1024 targets=1023 last_chunk_scored_rows=127 pid={pid}"
+    )
+    for event in expected_event_stream(manifest):
+        if event[0] == "HTP":
+            _, step, layer, op, graph = event
+            lines.append(
+                f"HTP_GRAPH step={step} layer={layer} op={op} graph={graph} pid={pid}"
+            )
+        else:
+            _, step, layer, before, after = event
+            lines.append(
+                f"KV_LAYER_COMMIT step={step} layer={layer} before={before} "
+                f"after={after} pid={pid}"
+            )
+    for index in range(CHUNK_PPL_CHUNKS):
+        position = index * CHUNK_PPL_ROWS
+        scored_rows = 128 if index < 7 else 127
+        step = f"chunk_{index:03d}"
+        lines.extend(
+            (
+                f"FULL_MODEL_LOGITS step={step} rows=128 vocab=151936 finite=1 "
+                f"path={output_dir}/{step}_logits.f32 pid={pid}",
+                f"CHUNK_PPL_LOGITS step={step} chunk={index} position={position} "
+                f"rows=128 scored_rows={scored_rows} target_start={position + 1} "
+                f"target_stop={position + 1 + scored_rows} "
+                f"path={output_dir}/{step}_logits.f32 mode={kv_mode} pid={pid}",
+            )
+        )
+    lines.extend(
+        (
+            f"CHUNK_PPL_SUMMARY chunks=8 input_tokens=1024 targets=1023 "
+            f"final_cache_tokens=1024 unscored_logits=1 mode={kv_mode} pid={pid}",
+            f"A16_SATURATION_SUMMARY calls=1576 input_low=0 input_high=0 "
+            f"output_low=0 output_high=0 pid={pid}",
+            f"FULL_MODEL_OK pid={pid}",
+        )
+    )
+    return "\n".join(lines)
+
+
+def test_chunk_device_log_markers_are_fail_closed_and_policy_bound():
+    manifest = _chunk_manifest()
+    log = _chunk_device_log(manifest)
+    report = verify_device_log(
+        manifest,
+        log,
+        expected_kv_mode="fp16",
+        expected_output_dir="outputs_fp16",
+    )
+    assert report["htp_calls"] == 1576
+    assert report["kv_commits"] == 224
+    assert report["chunk_ppl"] == {
+        "profile": EXECUTION_PROFILE_CHUNK_PPL_128,
+        "kv_mode": "fp16",
+        "chunk_size": 128,
+        "chunks": 8,
+        "input_tokens": 1024,
+        "target_count": 1023,
+        "scored_rows": [128] * 7 + [127],
+    }
+
+    summary = (
+        "CHUNK_PPL_SUMMARY chunks=8 input_tokens=1024 targets=1023 "
+        "final_cache_tokens=1024 unscored_logits=1 mode=fp16 pid=7654"
+    )
+    with pytest.raises(RuntimeError, match="summary"):
+        verify_device_log(
+            manifest,
+            log.replace(summary, ""),
+            expected_kv_mode="fp16",
+            expected_output_dir="outputs_fp16",
+        )
+    with pytest.raises(RuntimeError, match="scored-row"):
+        verify_device_log(
+            manifest,
+            log.replace("rows=128 scored_rows=127", "rows=128 scored_rows=128"),
+            expected_kv_mode="fp16",
+            expected_output_dir="outputs_fp16",
+        )
+    with pytest.raises(RuntimeError, match="scored-row"):
+        verify_device_log(
+            manifest,
+            log,
+            expected_kv_mode="fp16",
+            expected_output_dir="outputs_wrong",
+        )
+    with pytest.raises(ValueError, match="explicit KV mode"):
+        verify_device_log(manifest, log)
+
+
+def test_pulled_chunk_outputs_and_cache_are_cryptographically_described(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    manifest = _chunk_manifest()
+    manifest["model"]["vocab_size"] = 3
+    output_dir = tmp_path / "outputs_fp16"
+    output_dir.mkdir()
+    for index in range(CHUNK_PPL_CHUNKS):
+        values = np.full((CHUNK_PPL_ROWS, 3), index, dtype="<f4")
+        values.tofile(output_dir / f"chunk_{index:03d}_logits.f32")
+    cache_path = tmp_path / "tq_cache_tq4-lm-wht.bin"
+    cache_path.write_bytes(b"synthetic-cache")
+    monkeypatch.setattr(
+        full_model_contract,
+        "inspect_device_kv_cache",
+        lambda path, descriptor: {
+            "sequence_lengths": [CHUNK_PPL_INPUT_TOKENS] * 28,
+            "file_bytes": Path(path).stat().st_size,
+        },
+    )
+
+    report = verify_pulled_outputs(
+        manifest,
+        output_dir,
+        cache_path,
+        kv_mode="tq4-lm-wht",
+    )
+    first_path = output_dir / "chunk_000_logits.f32"
+    assert report["outputs"]["chunk_000"] == {
+        "elements": CHUNK_PPL_ROWS * 3,
+        "bytes": first_path.stat().st_size,
+        "finite": True,
+        "path": first_path.name,
+        "sha256": hashlib.sha256(first_path.read_bytes()).hexdigest(),
+    }
+    assert report["cache_artifact"] == {
+        "path": cache_path.name,
+        "bytes": len(b"synthetic-cache"),
+        "sha256": hashlib.sha256(b"synthetic-cache").hexdigest(),
+    }
+
+
+def _write_fp16_cache(
+    path: Path,
+    *,
+    layers: int,
+    heads: int,
+    head_dim: int,
+    tokens: int,
+    abi_id: str,
+) -> None:
+    alignment = 64
+    align = lambda value: (value + alignment - 1) & -alignment
+    state_offset = 256
+    key_offset = align(state_offset + layers * 64)
+    vector_bytes = head_dim * 2
+    head_stride = align(tokens * vector_bytes)
+    layer_stride = heads * head_stride
+    value_offset = key_offset + layers * layer_stride
+    total_bytes = align(value_offset + layers * layer_stride)
+    header = struct.Struct("<8s16I11Q32s64s").pack(
+        b"F16KVD1\0",
+        1,
+        256,
+        alignment,
+        3,
+        1,
+        layers,
+        heads,
+        head_dim,
+        tokens,
+        vector_bytes,
+        0x0216,
+        0x0216,
+        16,
+        1,
+        3,
+        0,
+        state_offset,
+        key_offset,
+        0,
+        value_offset,
+        0,
+        head_stride,
+        layer_stride,
+        0,
+        0,
+        total_bytes,
+        1,
+        bytes.fromhex(abi_id),
+        bytes(64),
+    )
+    state = struct.Struct("<IIQ48s").pack(tokens, 0, 1, bytes(48))
+    with path.open("wb") as stream:
+        stream.write(header)
+        stream.write(state * layers)
+        stream.truncate(total_bytes)
+
+
+def test_pulled_fp16_cache_uses_f16kvd1_geometry_and_fails_closed(tmp_path: Path):
+    manifest = _chunk_manifest()
+    manifest["model"]["vocab_size"] = 3
+    manifest["model"]["num_hidden_layers"] = 2
+    interface = manifest["device_kv_interface"]
+    interface.update(
+        {
+            "num_layers": 2,
+            "num_kv_heads": 2,
+            "head_dim": 4,
+        }
+    )
+    output_dir = tmp_path / "outputs_fp16"
+    output_dir.mkdir()
+    for index in range(CHUNK_PPL_CHUNKS):
+        np.zeros((CHUNK_PPL_ROWS, 3), dtype="<f4").tofile(
+            output_dir / f"chunk_{index:03d}_logits.f32"
+        )
+    cache_path = tmp_path / "tq_cache_fp16.bin"
+    _write_fp16_cache(
+        cache_path,
+        layers=2,
+        heads=2,
+        head_dim=4,
+        tokens=CHUNK_PPL_INPUT_TOKENS,
+        abi_id=interface["abi_id"],
+    )
+
+    report = verify_pulled_outputs(
+        manifest,
+        output_dir,
+        cache_path,
+        kv_mode="fp16",
+    )
+    assert report["cache"]["magic"] == "F16KVD1"
+    assert report["cache"]["version"] == 1
+    assert report["cache"]["index_bits"] == 16
+    assert report["cache"]["max_tokens"] == CHUNK_PPL_INPUT_TOKENS
+    assert report["cache"]["sequence_lengths"] == [CHUNK_PPL_INPUT_TOKENS] * 2
+
+    corrupted = bytearray(cache_path.read_bytes())
+    corrupted[0] ^= 0x01
+    cache_path.write_bytes(corrupted)
+    with pytest.raises(ValueError, match="FP16 KV cache header mismatch"):
+        verify_pulled_outputs(
+            manifest,
+            output_dir,
+            cache_path,
+            kv_mode="fp16",
+        )
+    with pytest.raises(ValueError, match="unsupported pulled-output KV mode"):
+        verify_pulled_outputs(
+            manifest,
+            output_dir,
+            cache_path,
+            kv_mode="unknown",
+        )
 
 
 def test_minimal_stage_rejects_build_and_host_evaluation_payloads():

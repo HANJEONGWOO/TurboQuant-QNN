@@ -21,8 +21,9 @@ attention은 현재 S26 CPU native kernel이며, 이를 대체할 HTP custom-op 
 
 > [!IMPORTANT]
 > **Phase 2 대표 deployment quality baseline**은 Qwen3-1.7B
-> all-W16A16의 Host/S26 비교입니다. 동일한 single-token decode 조건에서
-> `tq4-lm-wht`의 큰 PPL 증가가 양쪽 경로에 모두 나타났으며, 수치와 해석은
+> all-W16A16의 Host/S26 비교입니다. 동일한 `chunk_size=128` scoring 조건에서
+> `tq4-lm-wht`의 큰 PPL 증가가 양쪽 경로에 모두 나타났지만 S26의 증가 폭이
+> 더 컸습니다. 수치와 해석은
 > [Phase 2 대표 PPL baseline](#phase-2-대표-ppl-baseline)에 정리했습니다.
 
 CPU reference는 TurboQuant Algorithm 1을 따르며, Algorithm 2에서 제안한
@@ -780,8 +781,9 @@ source SHA-256
 나머지 mode는 이전 저장값을 bit 단위로 재현했습니다.
 
 위 `tq4-lm-wht` PPL 11.78은 **BF16/CUDA, `chunk_size=128`** 결과입니다.
-Phase 2의 W16A16, 16-token prefill + M=1 decode 조건에서 측정한 Host/S26
-PPL은 [별도의 deployment baseline](#phase-2-대표-ppl-baseline)으로 구분합니다.
+Phase 2 deployment baseline도 동일한 `chunk_size=128` scoring protocol로
+재측정했으며, BF16/CUDA와 W16A16 Host/S26 수치 경로의 차이는
+[별도의 deployment baseline](#phase-2-대표-ppl-baseline)으로 구분합니다.
 
 이 배포 타깃 측정에서 관찰되는 핵심은 다음과 같습니다.
 
@@ -808,8 +810,6 @@ PPL은 [별도의 deployment baseline](#phase-2-대표-ppl-baseline)으로 구�
   바로 이 gate 밖 후보입니다.
 - **outlier 채널 보호(mixed)는 여전히 유효합니다.** 1.7B에서 `tq2-4`(2.5-bit,
   +11.35%)가 `tq4-lm`(4-bit, +18.39%)보다 낫습니다.
-- 이 수치는 `chunk_size=128`의 prefill 위주 측정이므로 token-by-token
-  decode(`chunk_size=1`)나 장문 context 품질은 별도로 측정해야 합니다.
 
 정리하면 8B 결과는 알고리즘 정확성의 상한 검증이고, 실제 배포 타깃(1.7B/3–4B)에서
 near-lossless를 얻으려면 비대칭 K/V 정책(K bit 상향 + token-0 sink + outlier 채널
@@ -936,7 +936,7 @@ Qwen3-1.7B layer 0입니다. 0.6B는 공식 타깃에서 제외합니다.
 
 - Q/K/V/O 및 gate/up/down linear: **S26 HTP**, W8A16
 - RMSNorm, RoPE, `tq4-lm-wht` KV cache/attention, residual, SiLU/multiply: **S26 CPU**
-- prefill 16 token + decode 2 step: 압축된 과거 cache를 실제로 읽음
+- 연속 실행에서 압축된 과거 cache를 실제로 읽음
 - packed KV: **S26 CPU 소유 `tqkv-device-v2` 고정 mmap**, 64-byte aligned LHTC planes
 - QNN native uFxp16과 float32 file bridge를 구분하고 논리적 boundary 제출 호출/byte를 산정
 
@@ -1044,8 +1044,8 @@ process high-water mark는 5.25 GiB였습니다. 이는 배포·실행 측정 �
 
 Phase 5의 finite/shape smoke를 통과한 전체 모델은 **동일 수치 조건의 Host
 W16A16 graph-boundary oracle**과 비교합니다. FP16 KV와 `tq4-lm-wht` KV 각각에
-대해 prefill 16 token과 M=1 decode 8회를 실행하며, teacher-forced layer/logits
-비교와 greedy token feedback을 별도 검증합니다.
+대해 teacher-forced layer/logits 비교와 greedy token feedback을 별도
+검증합니다.
 
 공식 deployment compatibility gate는 다음처럼 동일 KV policy끼리 비교합니다.
 
@@ -1064,41 +1064,47 @@ bit-exact simulator가 아니므로 이 gate가 뜻하는 범위도 “원 BF16 
 Qwen3-1.7B revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`와
 WikiText-2 raw test revision `b08601e04326c79dfdd32d625aee71d232d685c3`의
 동일한 1,024 token을 사용했습니다. Token SHA-256은 `ae46131c…`이며,
-`CURRENT_PACKED` 계약에서 16-token prefill 뒤 1,007개 token을 하나씩
-teacher-forced decode하여 총 1,023개 target의 FP32 cross-entropy를
-누적했습니다. PPL은 낮을수록 좋고, 아래 `FP16`은 linear 정밀도가 아니라
-**KV-cache policy**입니다.
+`CURRENT_PACKED` 계약과 `chunk_size=128`로 8개 causal chunk를 처리했습니다.
+각 chunk의 scored row는 `[128, 128, 128, 128, 128, 128, 128, 127]`이며,
+총 1,023개 target의 FP32 cross-entropy를 누적했습니다. S26의 마지막 fixed-M128
+graph가 만든 마지막 미사용 row는 점수에서 제외했습니다. PPL은 낮을수록 좋고,
+아래 `FP16`은 linear 정밀도가 아니라 **KV-cache policy**입니다.
 
 | 실행 환경 | Linear 수치 경로 | KV policy | PPL | 같은 환경의 FP16 KV 대비 |
 | --- | --- | --- | ---: | ---: |
-| Host | W16A16 graph-boundary emulator | `fp16` | 10.72 | 0.00% |
-| Host | W16A16 graph-boundary emulator + CPU TurboQuant | `tq4-lm-wht` | 20.17 | +88.18% |
-| S26 | HTP `all_w16a16_per_row_v1` | `fp16` | 10.70 | 0.00% |
-| S26 | HTP `all_w16a16_per_row_v1` + native CPU TurboQuant | `tq4-lm-wht` | 18.46 | +72.55% |
+| Host | W16A16 graph-boundary emulator | `fp16` | 10.70 | 0.00% |
+| Host | W16A16 graph-boundary emulator + CPU TurboQuant | `tq4-lm-wht` | 17.48 | +63.31% |
+| S26 | HTP `all_w16a16_per_row_v1` | `fp16` | 10.71 | 0.00% |
+| S26 | HTP `all_w16a16_per_row_v1` + native CPU TurboQuant | `tq4-lm-wht` | 22.96 | +114.35% |
+
+local artifact clean rebuild와 네 case의 측정·회수·검증에는 총 53분 54초가
+걸렸습니다. artifact 준비가 27분 0초, Host 두 policy가 1분 16초, S26 FP16이
+9분 54초, S26 `tq4-lm-wht`가 15분 26초, 두 S26 결과 scoring/hash 검증이
+18초였습니다. 이 측정에서 S26 stage는 기기에 이미 상주해 hash 검증 후
+재사용했으므로, 빈 기기로의 최초 약 4GB 전송 시간은 포함하지 않습니다.
+artifact와 device stage를 재사용하는 후속 네 case 실행은 약 26분 54초입니다.
 
 이 표가 보여 주는 **Phase 2 대표 결론**은 다음과 같습니다.
 
 - Qwen3-1.7B 전체 모델이 host fallback 없이 S26에서 실행됩니다. Projection·MLP와
   LM head는 HTP W16A16, TurboQuant KV/attention과 나머지 연산은 S26 CPU가
   담당합니다.
-- FP16 KV 품질 기준선은 Host BF16 10.74, Host W16A16 10.72와 S26 W16A16
-  10.70으로 모두 약 10.7입니다. Host BF16은 `chunk_size=128`이라 완전히 같은
-  실행 schedule은 아니지만, 이 1,024-token 표본에서는 W16A16 실행 경로의
-  추가적인 FP16-KV PPL collapse가 관찰되지 않았습니다.
-- `tq4-lm-wht`의 큰 PPL 증가는 Host W16A16과 S26 양쪽에서 재현되어, 현재
-  profile의 주된 열화가 S26에서만 발생한 추가적인 quality collapse 없이도
-  나타남을 확인했습니다.
-- Phase 3에서는 S26 CPU append 기준선인 FP16 KV 10.70과 `tq4-lm-wht` KV
-  18.46을 고정하고, HTP append로 교체한 뒤 동일 workload의 회귀 여부를
+- 동일한 chunk scoring protocol의 FP16 KV 품질 기준선은 Host BF16 10.74,
+  Host W16A16 10.70과 S26 W16A16 10.71로 모두 약 10.7입니다. 이 표본에서는
+  W16A16 실행 경로의 추가적인 FP16-KV PPL collapse가 관찰되지 않았습니다.
+- `tq4-lm-wht`의 큰 PPL 증가는 Host W16A16과 S26 양쪽에서 재현됐지만,
+  S26 PPL 22.96은 Host emulator 17.48보다 31.37% 높습니다. 따라서 이 결과만으로
+  S26 전용 추가 수치 gap이 없다고 판정할 수 없습니다.
+- Phase 3에서는 S26 CPU append 기준선인 FP16 KV 10.71과 `tq4-lm-wht` KV
+  22.96을 고정하고, HTP append로 교체한 뒤 동일 workload의 회귀 여부를
   비교합니다.
 
-Matching Host emulator도 큰 `tq4-lm-wht` 열화를 독립적으로 재현하므로,
-W16A16 graph-boundary 수치 변화와 이산 4-bit KV/attention 민감도의 결합이
-현재 profile의 지배적인 열화 메커니즘이라는 설명을 강하게 지지합니다. Host
-TurboQuant PPL은 S26보다 9.27% 높았으며, 이는 관측된 차이일 뿐 특정 HTP
-accumulator/requantization 원인으로 귀속하지 않습니다. Host emulator는
-HTP bit-exact simulator가 아니므로 작은 device-specific 차이 또는 상쇄 가능성도
-배제하지 않습니다.
+Matching Host emulator도 큰 `tq4-lm-wht` 열화를 재현하므로 W16A16 수치 변화와
+이산 4-bit KV/attention 민감도의 결합이 공통 원인이라는 설명은 지지됩니다.
+다만 FP16은 Host/S26가 0.08% 이내로 일치하는 반면 TQ4는 S26가 31.37% 높습니다.
+Host emulator는 HTP bit-exact simulator가 아니며, 이 aggregate PPL만으로는
+HTP의 작은 수치 차이가 4-bit KV에서 증폭된 것인지, 다른 device-path 차이인지,
+여러 효과가 함께 작용한 것인지 분리할 수 없습니다.
 
 이 표는 Phase 3에서 CPU append를 HTP append로 교체할 때 사용할 Phase 2
 deployment PPL 기준선입니다. tensor/token 임계값을 대체하거나 완화하지 않으며,

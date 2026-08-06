@@ -295,24 +295,24 @@ threshold를 낮추거나, 실패 case를 제외해서 완료로 기록하면 �
 ### 1,024-token 대표 PPL baseline
 
 Qwen3-1.7B, WikiText-2 raw test의 동일한 1,024 token
-(`ae46131c…`)을 `CURRENT_PACKED`, 16-token prefill + 1,007회 M=1
-teacher-forced decode로 실행하여 1,023개 target을 채점했습니다. `FP16`은
-linear 정밀도가 아니라 KV-cache policy이며 PPL은 낮을수록 좋습니다.
+(`ae46131c…`)을 `CURRENT_PACKED`, `chunk_size=128`의 8개 causal chunk로
+실행했습니다. scored row는 `[128, 128, 128, 128, 128, 128, 128, 127]`이며
+1,023개 target을 채점했습니다. `FP16`은 linear 정밀도가 아니라 KV-cache
+policy이며 PPL은 낮을수록 좋습니다.
 
 | 실행 환경 | Linear 수치 경로 | KV policy | PPL | 같은 환경의 FP16 KV 대비 |
 | --- | --- | --- | ---: | ---: |
-| Host | W16A16 graph-boundary emulator | `fp16` | 10.72 | 0.00% |
-| Host | W16A16 graph-boundary emulator + CPU TurboQuant | `tq4-lm-wht` | 20.17 | +88.18% |
-| S26 | HTP `all_w16a16_per_row_v1` | `fp16` | 10.70 | 0.00% |
-| S26 | HTP `all_w16a16_per_row_v1` + native CPU TurboQuant | `tq4-lm-wht` | 18.46 | +72.55% |
+| Host | W16A16 graph-boundary emulator | `fp16` | 10.70 | 0.00% |
+| Host | W16A16 graph-boundary emulator + CPU TurboQuant | `tq4-lm-wht` | 17.48 | +63.31% |
+| S26 | HTP `all_w16a16_per_row_v1` | `fp16` | 10.71 | 0.00% |
+| S26 | HTP `all_w16a16_per_row_v1` + native CPU TurboQuant | `tq4-lm-wht` | 22.96 | +114.35% |
 
-Matching Host emulator가 큰 열화를 재현한 결과는 W16A16 graph-boundary 수치
-변화와 4-bit KV/attention 민감도의 결합이 현재 profile의 지배적인 메커니즘이라는
-설명을 강하게 지지합니다. Host TurboQuant PPL이 S26보다 9.27% 높다는 사실은
-관측값일 뿐이며, bit-exact하지 않은 emulator와 S26 사이의 차이를 특정 HTP 내부
-연산으로 귀속하지 않습니다. 이 결과는 Phase 3 differential regression baseline이며,
-동일 W16A16 tensor/token gate의 `passed=false`를 변경하지 않습니다. 표보다
-정밀한 보존 수치는
+Matching Host emulator도 큰 TQ4 열화를 재현하므로 W16A16 수치 변화와 4-bit
+KV/attention 민감도의 결합이 공통 원인이라는 설명은 지지됩니다. 다만 S26 TQ4
+PPL은 Host emulator보다 31.37% 높으므로, 이 표만으로 추가 device-path gap이
+없다고 판정할 수 없습니다. 이 결과는 Phase 3 differential regression baseline이며,
+동일 W16A16 tensor/token gate의 `passed=false`를 변경하지 않습니다. 표보다 정밀한
+보존 수치는
 [`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`](../benchmarks/qwen3-1.7b-s26-w16a16-ppl.json)에
 보존합니다.
 

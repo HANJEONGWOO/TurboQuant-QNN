@@ -71,6 +71,14 @@ constexpr size_t kExpectedHeadDim = 128;
 constexpr size_t kExpectedVocabSize = 151936;
 constexpr size_t kExpectedPrefillTokens = 16;
 constexpr size_t kExpectedDecodeSteps = 2;
+// The quality-comparison profile executes eight static M=128 graphs.  Its
+// eighth input block includes token 1023 so every QNN invocation has the same
+// shape; only that block's final causal logit lacks a target and is unscored.
+constexpr char kChunkPplExecutionProfile[] = "chunk_ppl_128";
+constexpr size_t kChunkPplTokens = 128;
+constexpr size_t kChunkPplInputTokens = 1024;
+constexpr size_t kChunkPplTargetTokens = 1023;
+constexpr size_t kChunkPplSteps = 8;
 constexpr size_t kLinearsPerLayer = 7;
 constexpr size_t kExpectedContexts = 8;
 constexpr size_t kPageBytes = 4096;
@@ -2819,6 +2827,8 @@ struct RunnerOptions {
   std::string token_mode = "teacher";
   bool decode_steps_overridden = false;
   size_t decode_steps = 0;
+  bool chunk_size_overridden = false;
+  size_t chunk_size = 0;
   std::string input_ids;
   std::string output_dir = "outputs";
   std::string cache_path;
@@ -2843,6 +2853,10 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (args.count("decode-steps") != 0) {
     result.decode_steps_overridden = true;
     result.decode_steps = parse_size_option(args.at("decode-steps"), "decode-steps");
+  }
+  if (args.count("chunk-size") != 0) {
+    result.chunk_size_overridden = true;
+    result.chunk_size = parse_size_option(args.at("chunk-size"), "chunk-size");
   }
   if (args.count("input-ids") != 0) result.input_ids = args.at("input-ids");
   if (args.count("output-dir") != 0) result.output_dir = args.at("output-dir");
@@ -2879,10 +2893,14 @@ struct ModelConfig {
   size_t vocab_size = 0;
   size_t prefill_tokens = 0;
   size_t decode_steps = 0;
+  size_t chunk_size = 0;
+  size_t input_tokens = 0;
+  size_t target_tokens = 0;
   size_t max_cache_tokens = 0;
   float rms_epsilon = 0.0f;
   float rope_theta = 0.0f;
   std::string cache_abi_id;
+  std::string execution_profile = "phase2_default";
 };
 
 ModelConfig read_model_config(const Plan& plan) {
@@ -2908,20 +2926,42 @@ ModelConfig read_model_config(const Plan& plan) {
   result.vocab_size = plan.size_value("model.vocab_size");
   result.prefill_tokens = plan.size_value("model.prefill_tokens");
   result.decode_steps = plan.size_value("model.decode_steps");
+  if (plan.has("execution.profile")) {
+    result.execution_profile = plan.get("execution.profile");
+  }
+  if (result.execution_profile == kChunkPplExecutionProfile) {
+    result.chunk_size = plan.size_value("execution.chunk_size");
+    result.input_tokens = plan.size_value("input_ids.count");
+    result.target_tokens = plan.size_value("execution.target_count");
+  }
   result.max_cache_tokens = plan.size_value("cache.max_tokens");
   result.rms_epsilon = plan.float_value("model.rms_eps");
   result.rope_theta = plan.float_value("model.rope_theta");
   result.cache_abi_id = plan.get("cache.abi_id");
-  if (result.layers != kExpectedLayers || result.hidden_size != kExpectedHiddenSize ||
-      result.intermediate_size != kExpectedIntermediateSize ||
-      result.query_heads != kExpectedQueryHeads || result.kv_heads != kExpectedKvHeads ||
-      result.head_dim != kExpectedHeadDim || result.vocab_size != kExpectedVocabSize ||
-      result.prefill_tokens != kExpectedPrefillTokens ||
-      result.decode_steps != kExpectedDecodeSteps ||
-      result.query_heads * result.head_dim != result.hidden_size ||
-      result.max_cache_tokens < result.prefill_tokens + result.decode_steps ||
-      result.rms_epsilon <= 0.0f || result.rope_theta <= 0.0f) {
-    fail("full_model.plan does not describe the fixed Qwen3-1.7B Phase-2 schedule");
+  const bool common_contract =
+      result.layers == kExpectedLayers && result.hidden_size == kExpectedHiddenSize &&
+      result.intermediate_size == kExpectedIntermediateSize &&
+      result.query_heads == kExpectedQueryHeads && result.kv_heads == kExpectedKvHeads &&
+      result.head_dim == kExpectedHeadDim && result.vocab_size == kExpectedVocabSize &&
+      result.query_heads * result.head_dim == result.hidden_size &&
+      result.rms_epsilon > 0.0f && result.rope_theta > 0.0f;
+  const bool phase2_schedule =
+      result.execution_profile == "phase2_default" &&
+      result.prefill_tokens == kExpectedPrefillTokens &&
+      result.decode_steps == kExpectedDecodeSteps &&
+      result.max_cache_tokens >= result.prefill_tokens + result.decode_steps;
+  const bool chunk_ppl_schedule =
+      result.execution_profile == kChunkPplExecutionProfile &&
+      result.prefill_tokens == kChunkPplTokens && result.decode_steps == 0 &&
+      result.chunk_size == kChunkPplTokens &&
+      result.input_tokens == kChunkPplInputTokens &&
+      result.target_tokens == kChunkPplTargetTokens &&
+      result.input_tokens == checked_mul(kChunkPplSteps, result.chunk_size,
+                                         "chunk-PPL input schedule") &&
+      result.target_tokens + 1 == result.input_tokens &&
+      result.max_cache_tokens >= result.input_tokens;
+  if (!common_contract || (!phase2_schedule && !chunk_ppl_schedule)) {
+    fail("full_model.plan does not describe a supported Qwen3-1.7B execution schedule");
   }
   parse_abi_id(result.cache_abi_id);
   return result;
@@ -3009,11 +3049,33 @@ class FullModelRunner {
         options_(std::move(options)) {
     decode_steps_ = options_.decode_steps_overridden ? options_.decode_steps
                                                      : config_.decode_steps;
-    if (decode_steps_ > config_.max_cache_tokens - config_.prefill_tokens) {
-      fail("runtime decode schedule exceeds KV cache capacity");
-    }
-    if (options_.performance && decode_steps_ == 0) {
-      fail("--performance 1 requires at least one decode step");
+    if (chunk_ppl_mode()) {
+      if (!options_.chunk_size_overridden ||
+          options_.chunk_size != config_.chunk_size) {
+        fail("chunk_ppl_128 plan requires explicit --chunk-size 128");
+      }
+      if (options_.decode_steps_overridden) {
+        fail("--decode-steps is incompatible with --chunk-size 128");
+      }
+      if (options_.token_mode != "teacher") {
+        fail("chunk_ppl_128 supports teacher token mode only");
+      }
+      if (options_.dump_intermediates) {
+        fail("chunk_ppl_128 requires --dump-intermediates 0");
+      }
+      if (options_.performance) {
+        fail("chunk_ppl_128 requires --performance 0 so logits are retained");
+      }
+    } else {
+      if (options_.chunk_size_overridden) {
+        fail("--chunk-size requires a chunk_ppl_128 plan");
+      }
+      if (decode_steps_ > config_.max_cache_tokens - config_.prefill_tokens) {
+        fail("runtime decode schedule exceeds KV cache capacity");
+      }
+      if (options_.performance && decode_steps_ == 0) {
+        fail("--performance 1 requires at least one decode step");
+      }
     }
     output_dir_relative_ = options_.output_dir;
     output_dir_path_ = relative_path(plan_.root(), output_dir_relative_, "output-dir");
@@ -3161,66 +3223,135 @@ class FullModelRunner {
               << initial_kv_buffer.allocation_identity << " pid=" << getpid()
               << '\n';
 
-    const auto prompt_end = input_ids_.begin() +
-                            static_cast<std::vector<int32_t>::difference_type>(
-                                config_.prefill_tokens);
-    const std::vector<int32_t> prompt(input_ids_.begin(), prompt_end);
-    StepResult previous = run_step(&runtime, cache.get(), "prefill", prompt, 0,
-                                   prefill_graphs_, prefill_lm_);
-    const uint64_t ttft_ns = options_.performance ? previous.duration_ns : 0;
+    uint64_t ttft_ns = 0;
     uint64_t decode_total_ns = 0;
-    std::vector<int32_t> predictions;
-    predictions.reserve(decode_steps_ + 1);
-    predictions.push_back(previous.argmax);
-    std::string previous_step = "prefill";
-    for (size_t decode = 0; decode < decode_steps_; ++decode) {
-      const std::string step = "decode_" + three_digits(decode);
-      const int32_t input_token = options_.token_mode == "greedy"
-                                      ? previous.argmax
-                                      : input_ids_[config_.prefill_tokens + decode];
+    size_t final_tokens = 0;
+    size_t expected_executes = 0;
+    bool require_prior_reads = false;
+    if (chunk_ppl_mode()) {
+      std::cout << "CHUNK_PPL_MODE profile=" << config_.execution_profile
+                << " chunk_size=" << config_.chunk_size
+                << " chunks=" << kChunkPplSteps
+                << " input_tokens=" << config_.input_tokens
+                << " targets=" << config_.target_tokens
+                << " last_chunk_scored_rows="
+                << (config_.target_tokens -
+                    checked_mul(kChunkPplSteps - 1, config_.chunk_size,
+                                "last chunk target offset"))
+                << " pid=" << getpid() << '\n';
+      size_t scored_total = 0;
+      for (size_t chunk = 0; chunk < kChunkPplSteps; ++chunk) {
+        const size_t position = checked_mul(chunk, config_.chunk_size,
+                                            "chunk-PPL position");
+        const auto begin = input_ids_.begin() +
+                           static_cast<std::vector<int32_t>::difference_type>(position);
+        const auto end = begin +
+                         static_cast<std::vector<int32_t>::difference_type>(
+                             config_.chunk_size);
+        const std::vector<int32_t> tokens(begin, end);
+        const std::string step = "chunk_" + three_digits(chunk);
+        (void)run_step(&runtime, cache.get(), step, tokens, position,
+                       prefill_graphs_, prefill_lm_);
+        const size_t remaining_targets = config_.target_tokens - scored_total;
+        // The full 128-row output is retained for provenance.  The scorer uses
+        // this marker to ignore only row 127 of the final chunk.
+        const size_t scored_rows = std::min(config_.chunk_size, remaining_targets);
+        const size_t target_start = checked_add_u64(
+            static_cast<uint64_t>(position), UINT64_C(1),
+            "chunk-PPL target start");
+        const size_t target_stop = checked_add_u64(
+            static_cast<uint64_t>(target_start),
+            static_cast<uint64_t>(scored_rows), "chunk-PPL target stop");
+        scored_total = checked_add_u64(
+            static_cast<uint64_t>(scored_total),
+            static_cast<uint64_t>(scored_rows), "chunk-PPL scored rows");
+        const std::string relative =
+            output_dir_relative_ + "/" + step + "_logits.f32";
+        std::cout << "CHUNK_PPL_LOGITS step=" << step
+                  << " chunk=" << chunk << " position=" << position
+                  << " rows=" << config_.chunk_size
+                  << " scored_rows=" << scored_rows
+                  << " target_start=" << target_start
+                  << " target_stop=" << target_stop
+                  << " path=" << relative << " mode=" << cache->mode()
+                  << " pid=" << getpid() << '\n';
+      }
+      if (scored_total != config_.target_tokens) {
+        fail("chunk-PPL scored row count differs from its plan");
+      }
+      final_tokens = config_.input_tokens;
+      expected_executes = checked_mul(
+          config_.layers * kLinearsPerLayer + 1, kChunkPplSteps,
+          "chunk-PPL HTP graph executions");
+      require_prior_reads = true;
+      std::cout << "CHUNK_PPL_SUMMARY chunks=" << kChunkPplSteps
+                << " input_tokens=" << config_.input_tokens
+                << " targets=" << scored_total
+                << " final_cache_tokens=" << final_tokens
+                << " unscored_logits=1 mode=" << cache->mode()
+                << " pid=" << getpid() << '\n';
+    } else {
+      const auto prompt_end = input_ids_.begin() +
+                              static_cast<std::vector<int32_t>::difference_type>(
+                                  config_.prefill_tokens);
+      const std::vector<int32_t> prompt(input_ids_.begin(), prompt_end);
+      StepResult previous = run_step(&runtime, cache.get(), "prefill", prompt, 0,
+                                     prefill_graphs_, prefill_lm_);
+      ttft_ns = options_.performance ? previous.duration_ns : 0;
+      std::vector<int32_t> predictions;
+      predictions.reserve(decode_steps_ + 1);
+      predictions.push_back(previous.argmax);
+      std::string previous_step = "prefill";
+      for (size_t decode = 0; decode < decode_steps_; ++decode) {
+        const std::string step = "decode_" + three_digits(decode);
+        const int32_t input_token = options_.token_mode == "greedy"
+                                        ? previous.argmax
+                                        : input_ids_[config_.prefill_tokens + decode];
+        if (!options_.performance) {
+          std::cout << "TOKEN_FEEDBACK step=" << step << " input_token=" << input_token
+                    << " source="
+                    << (options_.token_mode == "greedy" ? "argmax" : "teacher")
+                    << " previous_step=" << previous_step
+                    << " previous_token=" << previous.argmax << " mode=" << cache->mode()
+                    << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+        }
+        previous = run_step(&runtime, cache.get(), step, {input_token},
+                            config_.prefill_tokens + decode, decode_graphs_, decode_lm_);
+        if (options_.performance) {
+          decode_total_ns = checked_add_u64(
+              decode_total_ns, previous.duration_ns, "Phase-7 decode total");
+        }
+        predictions.push_back(previous.argmax);
+        previous_step = step;
+      }
       if (!options_.performance) {
-        std::cout << "TOKEN_FEEDBACK step=" << step << " input_token=" << input_token
-                  << " source="
-                  << (options_.token_mode == "greedy" ? "argmax" : "teacher")
-                  << " previous_step=" << previous_step
-                  << " previous_token=" << previous.argmax << " mode=" << cache->mode()
+        const std::string prediction_relative =
+            output_dir_relative_ + "/predicted_tokens.i32";
+        write_i32(plan_.root() + "/" + prediction_relative, predictions);
+        std::cout << "TOKEN_SEQUENCE count=" << predictions.size()
+                  << " path=" << prediction_relative << " mode=" << cache->mode()
                   << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
       }
-      previous = run_step(&runtime, cache.get(), step, {input_token},
-                          config_.prefill_tokens + decode, decode_graphs_, decode_lm_);
-      if (options_.performance) {
-        decode_total_ns = checked_add_u64(
-            decode_total_ns, previous.duration_ns, "Phase-7 decode total");
-      }
-      predictions.push_back(previous.argmax);
-      previous_step = step;
-    }
-    if (!options_.performance) {
-      const std::string prediction_relative =
-          output_dir_relative_ + "/predicted_tokens.i32";
-      write_i32(plan_.root() + "/" + prediction_relative, predictions);
-      std::cout << "TOKEN_SEQUENCE count=" << predictions.size()
-                << " path=" << prediction_relative << " mode=" << cache->mode()
-                << " token_mode=" << options_.token_mode << " pid=" << getpid() << '\n';
+      final_tokens = config_.prefill_tokens + decode_steps_;
+      expected_executes =
+          config_.layers * kLinearsPerLayer * (1 + decode_steps_) + 1 + decode_steps_;
+      require_prior_reads = decode_steps_ != 0;
     }
 
     const PerformanceTimePoint flush_started = PerformanceClock::now();
     cache->flush();
     const PerformanceTimePoint flush_finished = PerformanceClock::now();
-    const size_t final_tokens = config_.prefill_tokens + decode_steps_;
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       if (cache->sequence(layer) != final_tokens) {
         fail("a decoder layer has an incomplete KV cache");
       }
     }
-    const size_t expected_executes =
-        config_.layers * kLinearsPerLayer * (1 + decode_steps_) + 1 + decode_steps_;
     if (runtime.execute_count() != expected_executes) {
       fail("HTP graph execution count mismatch");
     }
-    if (decode_steps_ != 0 &&
+    if (require_prior_reads &&
         (read_totals_.key_vectors == 0 || read_totals_.value_vectors == 0)) {
-      fail("decode completed without reading prior KV cache vectors");
+      fail("multi-step execution completed without reading prior KV cache vectors");
     }
     std::cout << "KV_CACHE_SUMMARY mode=" << cache->mode()
               << " token_mode=" << options_.token_mode << " layers=" << config_.layers
@@ -3284,6 +3415,10 @@ class FullModelRunner {
     uint64_t duration_ns = 0;
   };
 
+  bool chunk_ppl_mode() const {
+    return config_.execution_profile == kChunkPplExecutionProfile;
+  }
+
   std::unique_ptr<KvCacheStore> make_cache() const {
     if (config_.layers > std::numeric_limits<uint32_t>::max() ||
         config_.kv_heads > std::numeric_limits<uint32_t>::max() ||
@@ -3295,7 +3430,9 @@ class FullModelRunner {
     const auto dimension = static_cast<uint32_t>(config_.head_dim);
     const std::array<uint8_t, 32> abi_id = parse_abi_id(config_.cache_abi_id);
     if (options_.kv_mode == "fp16") {
-      const size_t capacity = config_.prefill_tokens + decode_steps_;
+      const size_t capacity =
+          chunk_ppl_mode() ? config_.input_tokens
+                           : config_.prefill_tokens + decode_steps_;
       if (capacity > std::numeric_limits<uint32_t>::max()) {
         fail("FP16 KV schedule exceeds the native ABI");
       }
@@ -3320,7 +3457,9 @@ class FullModelRunner {
         input_ids_.size() != plan_.size_value("input_ids.count")) {
       fail("input_ids payload size differs from full_model.plan");
     }
-    const size_t required = config_.prefill_tokens + decode_steps_;
+    const size_t required =
+        chunk_ppl_mode() ? config_.input_tokens
+                         : config_.prefill_tokens + decode_steps_;
     if (options_.token_mode == "teacher" && input_ids_.size() != required) {
       fail("teacher token mode requires exactly prefill+decode input IDs");
     }
@@ -3334,20 +3473,29 @@ class FullModelRunner {
     }
     layer_constants_.reserve(config_.layers);
     prefill_graphs_.reserve(config_.layers);
-    decode_graphs_.reserve(config_.layers);
+    if (!chunk_ppl_mode()) decode_graphs_.reserve(config_.layers);
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       layer_constants_.push_back(read_layer_constants(plan_, layer, config_));
       prefill_graphs_.push_back(read_layer_graphs(plan_, "prefill", layer, config_));
-      decode_graphs_.push_back(read_layer_graphs(plan_, "decode", layer, config_));
+      if (!chunk_ppl_mode()) {
+        decode_graphs_.push_back(read_layer_graphs(plan_, "decode", layer, config_));
+      }
     }
     prefill_lm_ = read_graph_spec(plan_, "graph.prefill.lm_head");
-    decode_lm_ = read_graph_spec(plan_, "graph.decode.lm_head");
-    if (prefill_lm_.context >= kExpectedContexts || decode_lm_.context >= kExpectedContexts ||
-        prefill_lm_.input_rows != config_.prefill_tokens || decode_lm_.input_rows != 1 ||
-        prefill_lm_.input_features != config_.hidden_size ||
-        decode_lm_.input_features != config_.hidden_size ||
-        prefill_lm_.output_features != config_.vocab_size ||
-        decode_lm_.output_features != config_.vocab_size) {
+    if (!chunk_ppl_mode()) {
+      decode_lm_ = read_graph_spec(plan_, "graph.decode.lm_head");
+    }
+    const bool prefill_lm_valid =
+        prefill_lm_.context < kExpectedContexts &&
+        prefill_lm_.input_rows == config_.prefill_tokens &&
+        prefill_lm_.input_features == config_.hidden_size &&
+        prefill_lm_.output_features == config_.vocab_size;
+    const bool decode_lm_valid =
+        chunk_ppl_mode() ||
+        (decode_lm_.context < kExpectedContexts && decode_lm_.input_rows == 1 &&
+         decode_lm_.input_features == config_.hidden_size &&
+         decode_lm_.output_features == config_.vocab_size);
+    if (!prefill_lm_valid || !decode_lm_valid) {
       fail("LM-head graph shape/context is inconsistent with the model");
     }
     const size_t context_count = plan_.size_value("context.count");
@@ -3361,7 +3509,8 @@ class FullModelRunner {
 
   std::vector<const GraphSpec*> all_graph_specs() const {
     std::vector<const GraphSpec*> result;
-    result.reserve(config_.layers * kLinearsPerLayer * 2 + 2);
+    const size_t phases = chunk_ppl_mode() ? 1 : 2;
+    result.reserve(config_.layers * kLinearsPerLayer * phases + phases);
     const auto append_layers = [&result](const std::vector<LayerGraphSpecs>& layers) {
       for (const LayerGraphSpecs& layer : layers) {
         result.insert(result.end(), {&layer.q, &layer.k, &layer.v, &layer.o,
@@ -3369,9 +3518,9 @@ class FullModelRunner {
       }
     };
     append_layers(prefill_graphs_);
-    append_layers(decode_graphs_);
+    if (!chunk_ppl_mode()) append_layers(decode_graphs_);
     result.push_back(&prefill_lm_);
-    result.push_back(&decode_lm_);
+    if (!chunk_ppl_mode()) result.push_back(&decode_lm_);
     return result;
   }
 
@@ -3414,9 +3563,9 @@ class FullModelRunner {
                       const std::string& step, const std::vector<int32_t>& tokens,
                       size_t position_start,
                       const std::vector<LayerGraphSpecs>& graphs,
-                      const GraphSpec& lm_graph) {
+    const GraphSpec& lm_graph) {
     const size_t rows = tokens.size();
-    if (rows != (step == "prefill" ? config_.prefill_tokens : 1)) {
+    if (rows != lm_graph.input_rows) {
       fail("runtime step rows do not match its fixed QNN graph");
     }
     if (rows > std::numeric_limits<uint32_t>::max() ||
@@ -3782,7 +3931,8 @@ void usage() {
   std::cerr << "usage: phase2_full_model --plan full_model.plan "
                "[--backend libQnnHtp.so] [--system libQnnSystem.so] "
                "[--kv-mode fp16|tq4-lm-wht] [--token-mode teacher|greedy] "
-               "[--decode-steps N] [--input-ids PATH] [--output-dir RELATIVE] "
+               "[--decode-steps N] [--chunk-size 128] [--input-ids PATH] "
+               "[--output-dir RELATIVE] "
                "[--cache-path RELATIVE] [--dump-intermediates 0|1] "
                "[--performance 0|1]\n";
 }
@@ -3916,7 +4066,7 @@ int main(int argc, char** argv) {
                                    : root + "/libQnnSystem.so";
     const std::unordered_set<std::string> allowed = {
         "plan",          "backend",      "system",       "kv-mode",
-        "token-mode",    "decode-steps", "input-ids",    "output-dir",
+        "token-mode",    "decode-steps", "chunk-size",   "input-ids",    "output-dir",
         "cache-path",    "dump-intermediates", "performance"};
     for (const auto& argument : args) {
       if (allowed.find(argument.first) == allowed.end()) {

@@ -46,6 +46,15 @@ from turboquant_qnn.phase2.full_model import (
     DEFAULT_MODEL,
     DEFAULT_MODEL_REVISION,
     DEFAULT_PREFILL_TOKENS,
+    CHUNK_PPL_CHUNKS,
+    CHUNK_PPL_DATASET_MAX_ROWS,
+    CHUNK_PPL_EVALUATION_TEXT_SHA256,
+    CHUNK_PPL_INPUT_TOKENS,
+    CHUNK_PPL_ROWS,
+    CHUNK_PPL_TARGETS,
+    CHUNK_PPL_TOKEN_IDS_SHA256,
+    EXECUTION_PROFILE_CHUNK_PPL_128,
+    EXECUTION_PROFILE_PHASE2_DEFAULT,
     EXPECTED_NUM_LAYERS,
     FULL_MODEL_SCHEMA,
     FULL_MODEL_KV_READ_CONTRACT,
@@ -66,14 +75,18 @@ from turboquant_qnn.phase2.full_model import (
     build_receipt_id,
     canonical_json,
     checked_sha256,
+    chunk_ppl_calibration_source_fingerprint,
     context_shards,
     decoder_graph_key,
     expected_graphs,
+    execution_graph_shapes,
+    execution_steps as full_model_execution_steps,
     full_model_native_source_sha256,
     full_model_kv_attention_contract,
     geometry_kv_interface,
     graph_quantization_contract,
     lm_head_graph_key,
+    manifest_execution_profile,
     make_build_receipt_inputs,
     parse_remote_file_inventory,
     parse_remote_file_hashes,
@@ -81,6 +94,7 @@ from turboquant_qnn.phase2.full_model import (
     sha256_file,
     stage_file_hashes,
     validate_context_inventory,
+    validate_chunk_ppl_calibration_sources,
     validate_dataset_provenance,
     validate_full_model_manifest,
     validate_graph_coverage,
@@ -118,6 +132,59 @@ QNN_OPTIONS = {
 }
 
 
+def _configure_export_execution(args: argparse.Namespace) -> str:
+    """Resolve one explicit exporter profile and reject hybrid schedules."""
+
+    profile = str(
+        getattr(args, "execution_profile", EXECUTION_PROFILE_PHASE2_DEFAULT)
+    )
+    if profile == EXECUTION_PROFILE_PHASE2_DEFAULT:
+        expected = {
+            "prefill_tokens": DEFAULT_PREFILL_TOKENS,
+            "decode_steps": DEFAULT_DECODE_STEPS,
+            "calibration_decode_steps": DEFAULT_CALIBRATION_DECODE_STEPS,
+        }
+    elif profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        expected = {
+            "prefill_tokens": CHUNK_PPL_ROWS,
+            "decode_steps": 0,
+            "calibration_decode_steps": 0,
+        }
+    else:
+        raise ValueError(f"unsupported full-model execution profile: {profile}")
+    for field, required in expected.items():
+        value = getattr(args, field, None)
+        if value is not None and int(value) != required:
+            raise ValueError(
+                f"{profile} requires --{field.replace('_', '-')}={required}, "
+                f"got {value}"
+            )
+        setattr(args, field, required)
+    args.execution_profile = profile
+    return profile
+
+
+def _export_schedule(profile: str) -> dict[str, object]:
+    if profile == EXECUTION_PROFILE_PHASE2_DEFAULT:
+        return {
+            "batch_size": 1,
+            "prefill_tokens": DEFAULT_PREFILL_TOKENS,
+            "decode_steps": DEFAULT_DECODE_STEPS,
+        }
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        return {
+            "kind": EXECUTION_PROFILE_CHUNK_PPL_128,
+            "batch_size": 1,
+            "prefill_tokens": CHUNK_PPL_ROWS,
+            "decode_steps": 0,
+            "chunk_size": CHUNK_PPL_ROWS,
+            "chunks": CHUNK_PPL_CHUNKS,
+            "input_tokens": CHUNK_PPL_INPUT_TOKENS,
+            "target_count": CHUNK_PPL_TARGETS,
+        }
+    raise ValueError(f"unsupported full-model execution profile: {profile}")
+
+
 def _atomic_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
@@ -131,6 +198,7 @@ def _load_manifest(artifact_dir: Path) -> dict[str, object]:
         raise FileNotFoundError(f"run export first; missing {path}")
     manifest = json.loads(path.read_text())
     validate_full_model_manifest(manifest)
+    validate_chunk_ppl_calibration_sources(manifest, ROOT)
     return manifest
 
 
@@ -290,6 +358,66 @@ def _stratified_dataset_sequences(dataset, tokenizer, *, count: int, tokens: int
     return sequences, records
 
 
+def _canonical_chunk_evaluation_sequence(
+    dataset,
+    tokenizer,
+    *,
+    tokens: int = CHUNK_PPL_INPUT_TOKENS,
+    dataset_max_rows: int = CHUNK_PPL_DATASET_MAX_ROWS,
+    expected_text_sha256: str = CHUNK_PPL_EVALUATION_TEXT_SHA256,
+    expected_token_ids_sha256: str = CHUNK_PPL_TOKEN_IDS_SHA256,
+) -> tuple[torch.Tensor, dict[str, object]]:
+    """Reproduce ``evaluate_hf.py`` WikiText text assembly and tokenization."""
+
+    if tokens != CHUNK_PPL_INPUT_TOKENS or dataset_max_rows != CHUNK_PPL_DATASET_MAX_ROWS:
+        raise ValueError("chunk PPL canonical evaluation size is immutable")
+    selected_rows = min(dataset_max_rows, len(dataset))
+    rows = dataset[:selected_rows]
+    if not isinstance(rows, Mapping) or "text" not in rows:
+        raise ValueError("canonical WikiText evaluation requires a text column")
+    parts = [
+        str(value)
+        for value in rows["text"]
+        if value is not None and str(value).strip()
+    ]
+    if not parts:
+        raise ValueError("canonical WikiText evaluation contains no non-empty text")
+    text = "\n\n".join(parts)
+    text_sha256 = sha256_bytes(text.encode("utf-8"))
+    if text_sha256 != expected_text_sha256:
+        raise RuntimeError(
+            f"canonical WikiText evaluation text SHA-256 differs: {text_sha256}"
+        )
+    sequence = tokenizer(
+        text,
+        return_tensors="pt",
+        add_special_tokens=True,
+        truncation=True,
+        max_length=tokens,
+    ).input_ids.to(torch.int64).contiguous()
+    if tuple(sequence.shape) != (1, tokens):
+        raise ValueError(f"canonical evaluation produced shape {tuple(sequence.shape)}")
+    token_ids_sha256 = sha256_bytes(
+        sequence.numpy().astype("<i8", copy=False).tobytes()
+    )
+    if token_ids_sha256 != expected_token_ids_sha256:
+        raise RuntimeError(
+            f"canonical WikiText token-id SHA-256 differs: {token_ids_sha256}"
+        )
+    input_file_sha256 = sha256_bytes(
+        sequence.to(torch.int32).numpy().astype("<i4", copy=False).tobytes()
+    )
+    record = {
+        "indices": [0, selected_rows],
+        "index_semantics": "half_open_dataset_row_range",
+        "text_sha256": text_sha256,
+        "token_sha256": input_file_sha256,
+        "token_ids_sha256": token_ids_sha256,
+        "token_count": tokens,
+    }
+    return sequence, record
+
+
 def _normalize_activation_rows(values: np.ndarray) -> np.ndarray:
     """Map every linear-input row to abs-max 1 without changing zero rows."""
 
@@ -398,11 +526,138 @@ def _capture_full_model_activations(
     return captures
 
 
+def _capture_chunk_prefill_activations(
+    model,
+    sequences: Iterable[torch.Tensor],
+    *,
+    graph_contracts: Mapping[str, Mapping[str, object]],
+    calibration_dir: Path,
+    policies: Iterable[str],
+) -> dict[str, dict[str, object]]:
+    """Stream the 16x2 M128 calibration matrix directly to ``.npy`` files.
+
+    Keeping every layer's M128 activation in Python lists would retain about
+    8 GiB in addition to the BF16 model.  The memmaps below preserve the exact
+    calibration coverage while leaving their clean pages reclaimable.
+    """
+
+    if FULL_MODEL_KV_READ_CONTRACT != CURRENT_PACKED:
+        raise RuntimeError("Phase-5 calibration is not bound to CURRENT_PACKED")
+    sequences = tuple(sequences)
+    policies = tuple(policies)
+    if not sequences or not policies or len(set(policies)) != len(policies):
+        raise ValueError("chunk calibration sequences/policies must be non-empty and unique")
+    expected_samples = len(sequences) * len(policies)
+    writers: dict[str, np.memmap] = {}
+    counts = {key: 0 for key in graph_contracts}
+    descriptors: dict[str, dict[str, object]] = {}
+    calibration_dir.mkdir(parents=True, exist_ok=True)
+    for key, graph in graph_contracts.items():
+        if graph["shape"] != "prefill" or int(graph["rows"]) != CHUNK_PPL_ROWS:
+            raise ValueError(f"chunk calibration received a non-M128 graph: {key}")
+        path = calibration_dir / (key.replace("/", "__") + ".npy")
+        shape = (
+            expected_samples,
+            *[int(value) for value in graph["input_dimensions"]],
+        )
+        writers[key] = np.lib.format.open_memmap(
+            path,
+            mode="w+",
+            dtype=np.float32,
+            shape=shape,
+        )
+
+    handles = []
+
+    def store(key: str, activation: torch.Tensor) -> None:
+        if key not in writers:
+            raise RuntimeError(f"unexpected chunk calibration graph: {key}")
+        rows = activation.numel() // activation.shape[-1]
+        if rows != CHUNK_PPL_ROWS:
+            raise RuntimeError(f"chunk calibration graph {key} has rows={rows}")
+        sample = counts[key]
+        if sample >= expected_samples:
+            raise RuntimeError(f"chunk calibration graph {key} executed too many times")
+        values = (
+            activation.detach()
+            .to(device="cpu", dtype=torch.float32)
+            .reshape(rows, activation.shape[-1])
+            .contiguous()
+            .numpy()
+        )
+        writers[key][sample] = _normalize_activation_rows(values)
+        counts[key] = sample + 1
+
+    for layer_index, layer in enumerate(model.model.layers):
+        for op, module in _decoder_linears(layer).items():
+            key = decoder_graph_key("prefill", layer_index, op)
+
+            def hook(_module, inputs, key=key):
+                store(key, inputs[0])
+
+            handles.append(module.register_forward_pre_hook(hook))
+
+    def lm_hook(_module, inputs):
+        store(lm_head_graph_key("prefill"), inputs[0])
+
+    handles.append(model.lm_head.register_forward_pre_hook(lm_hook))
+    try:
+        with torch.inference_mode(), CustomAttentionRouter(
+            model, kv_read_contract=FULL_MODEL_KV_READ_CONTRACT
+        ):
+            for sequence in sequences:
+                if sequence.shape[1] < CHUNK_PPL_ROWS:
+                    raise ValueError("chunk calibration sequence is shorter than 128 tokens")
+                for policy in policies:
+                    cache = TurboQuantCache(model.config, cache_policy(policy))
+                    model(
+                        input_ids=sequence[:, :CHUNK_PPL_ROWS],
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                    if cache.get_seq_length() != CHUNK_PPL_ROWS:
+                        raise RuntimeError("chunk calibration did not preserve all 128 KV rows")
+    finally:
+        for handle in handles:
+            handle.remove()
+        for writer in writers.values():
+            writer.flush()
+
+    for key, writer in writers.items():
+        if counts[key] != expected_samples:
+            raise RuntimeError(
+                f"chunk calibration graph {key} samples={counts[key]}, "
+                f"expected={expected_samples}"
+            )
+        path = Path(writer.filename)
+        descriptors[key] = {
+            "path": str(path),
+            "samples": expected_samples,
+            "bytes": path.stat().st_size,
+            "sha256": sha256_file(path),
+            "activation_transport": activation_transport_contract(),
+        }
+    writers.clear()
+    gc.collect()
+    return descriptors
+
+
 def export_artifacts(args: argparse.Namespace) -> None:
     from datasets import DownloadConfig, load_dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    profile = _configure_export_execution(args)
+    schedule = _export_schedule(profile)
     artifact_dir = args.artifact_dir.resolve()
+    reuse_source_dir = getattr(args, "reuse_static_from", None)
+    reuse_source = None
+    if reuse_source_dir is not None:
+        if profile != EXECUTION_PROFILE_CHUNK_PPL_128:
+            raise ValueError("--reuse-static-from is only supported by chunk_ppl_128")
+        reuse_source_dir = Path(reuse_source_dir).expanduser().resolve()
+        if reuse_source_dir == artifact_dir:
+            raise ValueError("reuse source and target artifact must differ")
+        reuse_source = _load_manifest(reuse_source_dir)
     manifest_path = artifact_dir / "manifest.json"
     if manifest_path.exists() and not args.force:
         raise FileExistsError(f"artifact exists: {artifact_dir}; pass --force")
@@ -412,7 +667,11 @@ def export_artifacts(args: argparse.Namespace) -> None:
     if args.model != DEFAULT_MODEL or (args.revision and args.revision != DEFAULT_MODEL_REVISION):
         raise ValueError("Phase 5 currently targets pinned Qwen3-1.7B only")
     calibration_tokens = args.prefill_tokens + args.calibration_decode_steps
-    evaluation_tokens = args.prefill_tokens + args.decode_steps
+    evaluation_tokens = (
+        CHUNK_PPL_INPUT_TOKENS
+        if profile == EXECUTION_PROFILE_CHUNK_PPL_128
+        else args.prefill_tokens + args.decode_steps
+    )
     download = DownloadConfig(local_files_only=True)
     tokenizer = AutoTokenizer.from_pretrained(
         args.model,
@@ -439,9 +698,17 @@ def export_artifacts(args: argparse.Namespace) -> None:
         count=args.calibration_samples,
         tokens=calibration_tokens,
     )
-    evaluation_ids, evaluation_samples = _dataset_sequences(
-        evaluation_dataset, tokenizer, count=1, tokens=evaluation_tokens
-    )
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        evaluation_sequence, evaluation_record = _canonical_chunk_evaluation_sequence(
+            evaluation_dataset,
+            tokenizer,
+        )
+        evaluation_ids = [evaluation_sequence]
+        evaluation_samples = [evaluation_record]
+    else:
+        evaluation_ids, evaluation_samples = _dataset_sequences(
+            evaluation_dataset, tokenizer, count=1, tokens=evaluation_tokens
+        )
     evaluation_input = _relative(
         _write_i32(artifact_dir / "input_ids.i32", evaluation_ids[0].flatten()), artifact_dir
     )
@@ -491,98 +758,163 @@ def export_artifacts(args: argparse.Namespace) -> None:
         "rope_theta": float(rope_theta),
         "tie_word_embeddings": bool(model.config.tie_word_embeddings),
     }
-    graph_contracts = expected_graphs(model_contract, prefill_tokens=args.prefill_tokens)
+    graph_contracts = expected_graphs(
+        model_contract,
+        prefill_tokens=args.prefill_tokens,
+        graph_shapes=execution_graph_shapes(profile),
+    )
     print(
         f"capturing held-out full-forward activations for {len(graph_contracts)} graphs",
         flush=True,
     )
-    captures = _capture_full_model_activations(
-        model,
-        calibration_ids,
-        prefill_tokens=args.prefill_tokens,
-        decode_steps=args.calibration_decode_steps,
-        policies=CALIBRATION_POLICIES,
-    )
+    calibration_dir = artifact_dir / "calibration" / "activations"
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        captures = None
+        streamed_calibration = _capture_chunk_prefill_activations(
+            model,
+            calibration_ids,
+            graph_contracts=graph_contracts,
+            calibration_dir=calibration_dir,
+            policies=CALIBRATION_POLICIES,
+        )
+    else:
+        captures = _capture_full_model_activations(
+            model,
+            calibration_ids,
+            prefill_tokens=args.prefill_tokens,
+            decode_steps=args.calibration_decode_steps,
+            policies=CALIBRATION_POLICIES,
+        )
+        streamed_calibration = None
 
     static_root = artifact_dir / "static"
-    embedding = _relative(
-        _write_bf16(static_root / "embedding.bf16", model.model.embed_tokens.weight),
-        artifact_dir,
-    )
-    expected_embedding_bytes = model_contract["vocab_size"] * model_contract["hidden_size"] * 2
-    if embedding["bytes"] != expected_embedding_bytes:
-        raise RuntimeError("BF16 embedding byte size differs from vocab*hidden*2")
-    final_norm = _relative(
-        _write_f32(static_root / "final_norm.f32", model.model.norm.weight), artifact_dir
-    )
-    tq_cache = TurboQuantCache(model.config, cache_policy(args.policy))
-    layer_static = []
-    weights: dict[str, dict[str, object]] = {}
-    for layer_index, layer in enumerate(model.model.layers):
-        layer_dir = static_root / "layers" / f"{layer_index:03d}"
-        cache_layer = tq_cache.layers[layer_index]
-        key_quantizer = cache_layer.key_quantizer
-        value_quantizer = cache_layer.value_quantizer
-        if not all(isinstance(value, TurboQuantizer) for value in (key_quantizer, value_quantizer)):
-            raise TypeError("full-model runner requires TurboQuantizer K and V")
-        if not all(
-            isinstance(value.rotation, SignedHadamardRotation)
-            for value in (key_quantizer, value_quantizer)
-        ):
-            raise TypeError("full-model runner requires signed-WHT rotations")
-        constants = {"index": layer_index}
-        tensors = {
-            "input_norm": layer.input_layernorm.weight,
-            "post_norm": layer.post_attention_layernorm.weight,
-            "q_norm": layer.self_attn.q_norm.weight,
-            "k_norm": layer.self_attn.k_norm.weight,
-            "key_signs_in": key_quantizer.rotation.signs_in,
-            "key_signs_out": key_quantizer.rotation.signs_out,
-            "value_signs_in": value_quantizer.rotation.signs_in,
-            "value_signs_out": value_quantizer.rotation.signs_out,
-            "codebook": key_quantizer.codebook,
-        }
-        if not torch.equal(key_quantizer.codebook, value_quantizer.codebook):
-            raise ValueError("native runner requires one shared K/V codebook")
-        for name, tensor in tensors.items():
-            constants[name] = _relative(
-                _write_f32(layer_dir / f"{name}.f32", tensor), artifact_dir
+    if reuse_source is not None:
+        assert reuse_source_dir is not None
+        if reuse_source["model"] != model_contract or reuse_source["policy"] != args.policy:
+            raise ValueError("reuse source model/policy differs from the chunk target")
+        source_quantization = reuse_source.get("weight_quantization")
+        expected_quantization = weight_quantization_contract(
+            WEIGHT_PROFILE_ALL_W16A16
+        )
+        if source_quantization != expected_quantization:
+            raise ValueError(
+                "chunk PPL reuse source must be the all-W16A16 Phase-2 artifact"
             )
-        layer_static.append(constants)
-        for op, module in _decoder_linears(layer).items():
-            path = artifact_dir / "weights" / "layers" / f"{layer_index:03d}" / f"{op}.bf16"
-            descriptor = _relative(_write_bf16(path, module.weight), artifact_dir)
-            descriptor.update({"bias": None, "layer": layer_index, "op": op})
-            weights[f"layers/{layer_index:03d}/{op}"] = descriptor
-    if not model.config.tie_word_embeddings or model.lm_head.weight is not model.model.embed_tokens.weight:
-        raise ValueError("pinned 1.7B export requires the tied embedding/LM-head weight")
-    weights["lm_head"] = {
-        **embedding,
-        "bias": None,
-        "op": "lm_head",
-        "tied_to_embedding": True,
-        "shared_sha256": embedding["sha256"],
-    }
-
-    calibration_dir = artifact_dir / "calibration" / "activations"
-    exported_quantization = weight_quantization_contract(WEIGHT_PROFILE_W8A16)
-    for key, graph in graph_contracts.items():
-        values = captures.get(key)
-        if not values:
-            raise RuntimeError(f"full forward did not capture calibration for {key}")
-        calibration = np.stack(values).astype(np.float32)
-        if list(calibration.shape[1:]) != graph["input_dimensions"]:
-            raise RuntimeError(f"calibration shape for {key} differs: {calibration.shape}")
-        path = calibration_dir / (key.replace("/", "__") + ".npy")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        np.save(path, calibration)
-        graph["calibration"] = {
-            "path": str(path.relative_to(artifact_dir)),
-            "samples": int(calibration.shape[0]),
-            "bytes": path.stat().st_size,
-            "sha256": sha256_file(path),
-            "activation_transport": activation_transport_contract(),
+        for key, descriptor in reuse_source["weights"].items():
+            verify_file_descriptor(
+                reuse_source_dir,
+                descriptor,
+                label=f"reuse.weights[{key}]",
+            )
+        validate_stage_source_files(reuse_source_dir, reuse_source)
+        _hardlink_tree(reuse_source_dir / "weights", artifact_dir / "weights")
+        _hardlink_tree(reuse_source_dir / "static", static_root)
+        weights = copy.deepcopy(reuse_source["weights"])
+        embedding = copy.deepcopy(reuse_source["cpu_static"]["embedding"])
+        final_norm = copy.deepcopy(reuse_source["cpu_static"]["final_norm"])
+        layer_static = copy.deepcopy(reuse_source["cpu_static"]["layers"])
+        exported_quantization = copy.deepcopy(source_quantization)
+    else:
+        embedding = _relative(
+            _write_bf16(static_root / "embedding.bf16", model.model.embed_tokens.weight),
+            artifact_dir,
+        )
+        expected_embedding_bytes = (
+            model_contract["vocab_size"] * model_contract["hidden_size"] * 2
+        )
+        if embedding["bytes"] != expected_embedding_bytes:
+            raise RuntimeError("BF16 embedding byte size differs from vocab*hidden*2")
+        final_norm = _relative(
+            _write_f32(static_root / "final_norm.f32", model.model.norm.weight), artifact_dir
+        )
+        tq_cache = TurboQuantCache(model.config, cache_policy(args.policy))
+        layer_static = []
+        weights = {}
+        for layer_index, layer in enumerate(model.model.layers):
+            layer_dir = static_root / "layers" / f"{layer_index:03d}"
+            cache_layer = tq_cache.layers[layer_index]
+            key_quantizer = cache_layer.key_quantizer
+            value_quantizer = cache_layer.value_quantizer
+            if not all(
+                isinstance(value, TurboQuantizer)
+                for value in (key_quantizer, value_quantizer)
+            ):
+                raise TypeError("full-model runner requires TurboQuantizer K and V")
+            if not all(
+                isinstance(value.rotation, SignedHadamardRotation)
+                for value in (key_quantizer, value_quantizer)
+            ):
+                raise TypeError("full-model runner requires signed-WHT rotations")
+            constants = {"index": layer_index}
+            tensors = {
+                "input_norm": layer.input_layernorm.weight,
+                "post_norm": layer.post_attention_layernorm.weight,
+                "q_norm": layer.self_attn.q_norm.weight,
+                "k_norm": layer.self_attn.k_norm.weight,
+                "key_signs_in": key_quantizer.rotation.signs_in,
+                "key_signs_out": key_quantizer.rotation.signs_out,
+                "value_signs_in": value_quantizer.rotation.signs_in,
+                "value_signs_out": value_quantizer.rotation.signs_out,
+                "codebook": key_quantizer.codebook,
+            }
+            if not torch.equal(key_quantizer.codebook, value_quantizer.codebook):
+                raise ValueError("native runner requires one shared K/V codebook")
+            for name, tensor in tensors.items():
+                constants[name] = _relative(
+                    _write_f32(layer_dir / f"{name}.f32", tensor), artifact_dir
+                )
+            layer_static.append(constants)
+            for op, module in _decoder_linears(layer).items():
+                path = (
+                    artifact_dir
+                    / "weights"
+                    / "layers"
+                    / f"{layer_index:03d}"
+                    / f"{op}.bf16"
+                )
+                descriptor = _relative(_write_bf16(path, module.weight), artifact_dir)
+                descriptor.update({"bias": None, "layer": layer_index, "op": op})
+                weights[f"layers/{layer_index:03d}/{op}"] = descriptor
+        if (
+            not model.config.tie_word_embeddings
+            or model.lm_head.weight is not model.model.embed_tokens.weight
+        ):
+            raise ValueError("pinned 1.7B export requires the tied embedding/LM-head weight")
+        weights["lm_head"] = {
+            **embedding,
+            "bias": None,
+            "op": "lm_head",
+            "tied_to_embedding": True,
+            "shared_sha256": embedding["sha256"],
         }
+        exported_quantization = weight_quantization_contract(
+            WEIGHT_PROFILE_ALL_W16A16
+            if profile == EXECUTION_PROFILE_CHUNK_PPL_128
+            else WEIGHT_PROFILE_W8A16
+        )
+    for key, graph in graph_contracts.items():
+        if streamed_calibration is not None:
+            descriptor = dict(streamed_calibration[key])
+            descriptor["path"] = str(Path(str(descriptor["path"])).relative_to(artifact_dir))
+            graph["calibration"] = descriptor
+        else:
+            assert captures is not None
+            values = captures.get(key)
+            if not values:
+                raise RuntimeError(f"full forward did not capture calibration for {key}")
+            calibration = np.stack(values).astype(np.float32)
+            if list(calibration.shape[1:]) != graph["input_dimensions"]:
+                raise RuntimeError(f"calibration shape for {key} differs: {calibration.shape}")
+            path = calibration_dir / (key.replace("/", "__") + ".npy")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            np.save(path, calibration)
+            graph["calibration"] = {
+                "path": str(path.relative_to(artifact_dir)),
+                "samples": int(calibration.shape[0]),
+                "bytes": path.stat().st_size,
+                "sha256": sha256_file(path),
+                "activation_transport": activation_transport_contract(),
+            }
         weight_key = "lm_head" if graph["kind"] == "lm_head" else (
             f"layers/{int(graph['layer']):03d}/{graph['op']}"
         )
@@ -599,11 +931,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
         "policy": args.policy,
         "activation_transport": activation_transport_contract(),
         "kv_attention_contract": full_model_kv_attention_contract(),
-        "schedule": {
-            "batch_size": 1,
-            "prefill_tokens": args.prefill_tokens,
-            "decode_steps": args.decode_steps,
-        },
+        "schedule": schedule,
         "calibration": {
             "dataset": DEFAULT_DATASET,
             "config": DEFAULT_DATASET_CONFIG,
@@ -636,11 +964,39 @@ def export_artifacts(args: argparse.Namespace) -> None:
             "layers": layer_static,
         },
         "graphs": graph_contracts,
-        "context_shards": context_shards(EXPECTED_NUM_LAYERS),
+        "context_shards": context_shards(
+            EXPECTED_NUM_LAYERS,
+            graph_shapes=execution_graph_shapes(profile),
+        ),
         "device_kv_interface": geometry_kv_interface(
             model_contract, max_tokens=args.max_cache_tokens
         ),
     }
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        manifest["execution_profile"] = profile
+        manifest["calibration_source"] = (
+            chunk_ppl_calibration_source_fingerprint(ROOT)
+        )
+        manifest["evaluation"].update(
+            {
+                "input_ids_count": CHUNK_PPL_INPUT_TOKENS,
+                "input_ids_bytes": int(evaluation_input["bytes"]),
+                "target_count": CHUNK_PPL_TARGETS,
+                "dataset_max_rows": CHUNK_PPL_DATASET_MAX_ROWS,
+                "evaluation_text_sha256": CHUNK_PPL_EVALUATION_TEXT_SHA256,
+                "token_ids_sha256": CHUNK_PPL_TOKEN_IDS_SHA256,
+            }
+        )
+        if reuse_source is not None:
+            assert reuse_source_dir is not None
+            manifest["derived_from"] = {
+                "manifest_sha256": sha256_bytes(canonical_json(reuse_source)),
+                "manifest_file_sha256": sha256_file(
+                    reuse_source_dir / "manifest.json"
+                ),
+                "reused_trees": ["weights", "static"],
+                "profile": WEIGHT_PROFILE_ALL_W16A16,
+            }
     validate_dataset_provenance(manifest)
     validate_graph_coverage(manifest)
     validate_full_model_manifest(manifest)
@@ -1007,6 +1363,7 @@ def build_dlcs(args: argparse.Namespace) -> None:
         "quantizer_sha256": sha256_file(env.tool("qairt-quantizer")),
     }
     graphs = manifest["graphs"]
+    graph_total = len(graphs)
     for number, key in enumerate(sorted(graphs), 1):
         graph = graphs[key]
         options = graph_quantization_contract(manifest, graph)
@@ -1102,7 +1459,7 @@ def build_dlcs(args: argparse.Namespace) -> None:
                     command.extend(
                         ["--restrict-quantization-steps", str(restriction)]
                     )
-                print(f"[{number}/394] build {key}", flush=True)
+                print(f"[{number}/{graph_total}] build {key}", flush=True)
                 result = subprocess.run(command, capture_output=True, text=True)
                 if result.returncode != 0 or not temporary_dlc.exists():
                     raise RuntimeError(
@@ -1126,7 +1483,7 @@ def build_dlcs(args: argparse.Namespace) -> None:
     for graph in graphs.values():
         counts[int(graph_quantization_contract(manifest, graph)["weight_bits"])] += 1
     print(
-        "built and inspected exactly 394 row-normalized, range-guarded graphs: "
+        f"built and inspected exactly {graph_total} row-normalized, range-guarded graphs: "
         + ", ".join(f"W{bits}A16={counts[bits]}" for bits in sorted(counts))
     )
 
@@ -1289,7 +1646,8 @@ def compose_contexts(args: argparse.Namespace) -> None:
         else ""
     )
     print(
-        "generated seven 4-layer SM8850 contexts plus one LM-head context"
+        f"generated seven 4-layer SM8850 contexts plus one LM-head context with "
+        f"{len(graphs)} graphs"
         + target_label
     )
 
@@ -1340,8 +1698,36 @@ def _runtime_files(env: QnnEnv) -> list[Path]:
     ]
 
 
-def _device_script(remote_dir: str) -> str:
+def _chunk_runtime_names(kv_mode: str) -> tuple[str, str, str]:
+    if kv_mode not in ("fp16", "tq4-lm-wht"):
+        raise ValueError(f"unsupported chunk PPL KV mode: {kv_mode}")
+    tag = kv_mode
+    return tag, f"outputs_{tag}", f"tq_cache_{tag}.bin"
+
+
+def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
     validate_remote_dir(remote_dir)
+    if manifest_execution_profile(manifest) == EXECUTION_PROFILE_CHUNK_PPL_128:
+        return "\n".join(
+            (
+                "#!/system/bin/sh",
+                "set -eu",
+                f"ROOT={remote_dir}",
+                'cd "$ROOT"',
+                'export LD_LIBRARY_PATH="$ROOT:/vendor/dsp/cdsp:/vendor/lib64:${LD_LIBRARY_PATH:-}"',
+                'export ADSP_LIBRARY_PATH="$ROOT:/vendor/dsp/cdsp:/vendor/lib/rfsa/adsp:/system/lib/rfsa/adsp:/dsp"',
+                'KV_MODE="${1:-tq4-lm-wht}"',
+                'case "$KV_MODE" in fp16|tq4-lm-wht) ;; *) echo "invalid KV mode" >&2; exit 64 ;; esac',
+                'OUTPUT_DIR="outputs_${KV_MODE}"',
+                'CACHE_PATH="tq_cache_${KV_MODE}.bin"',
+                'rm -rf "$ROOT/$OUTPUT_DIR"',
+                'rm -f "$ROOT/$CACHE_PATH"',
+                'exec "$ROOT/phase2_full_model" --plan "$ROOT/full_model.plan" '
+                '--kv-mode "$KV_MODE" --token-mode teacher --chunk-size 128 '
+                '--output-dir "$OUTPUT_DIR" --cache-path "$CACHE_PATH"',
+                "",
+            )
+        )
     return "\n".join(
         (
             "#!/system/bin/sh",
@@ -1350,9 +1736,12 @@ def _device_script(remote_dir: str) -> str:
             'cd "$ROOT"',
             'export LD_LIBRARY_PATH="$ROOT:/vendor/dsp/cdsp:/vendor/lib64:${LD_LIBRARY_PATH:-}"',
             'export ADSP_LIBRARY_PATH="$ROOT:/vendor/dsp/cdsp:/vendor/lib/rfsa/adsp:/system/lib/rfsa/adsp:/dsp"',
+            'KV_MODE="${1:-tq4-lm-wht}"',
+            'case "$KV_MODE" in fp16|tq4-lm-wht) ;; *) echo "invalid KV mode" >&2; exit 64 ;; esac',
             'rm -rf "$ROOT/outputs"',
             'rm -f "$ROOT/tq_cache.bin"',
-            'exec "$ROOT/phase2_full_model" --plan "$ROOT/full_model.plan"',
+            'exec "$ROOT/phase2_full_model" --plan "$ROOT/full_model.plan" '
+            '--kv-mode "$KV_MODE"',
             "",
         )
     )
@@ -1395,7 +1784,7 @@ def stage_artifacts(args: argparse.Namespace) -> None:
             raise FileNotFoundError(f"QAIRT runtime file missing: {source}")
         shutil.copy2(source, stage_dir / source.name)
     script = stage_dir / "run_device.sh"
-    script.write_text(_device_script(remote_dir))
+    script.write_text(_device_script(remote_dir, manifest))
     script.chmod(0o755)
     deploy_manifest = {
         "schema_version": 1,
@@ -1624,33 +2013,87 @@ def run_device(args: argparse.Namespace) -> None:
     )
     _push_stage_files(adb, stage_dir, remote_dir, pending)
     _verify_pushed_stage(adb, remote_dir, provenance["files"])
+    profile = manifest_execution_profile(manifest)
+    kv_mode = str(args.kv_mode)
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        output_tag, remote_output_dir, remote_cache_name = _chunk_runtime_names(kv_mode)
+        script_argument = " " + shlex.quote(kv_mode)
+        log_name = f"device_run.chunk_ppl_128.{output_tag}.log"
+        metrics_name = f"device_phase5_metrics.chunk_ppl_128.{output_tag}.json"
+    else:
+        output_tag = ""
+        remote_output_dir = "outputs"
+        remote_cache_name = "tq_cache.bin"
+        script_argument = " " + shlex.quote(kv_mode)
+        log_name = "device_run.log"
+        metrics_name = "device_phase5_metrics.json"
     shell = (
         f"chmod +x {remote_dir}/phase2_full_model {remote_dir}/run_device.sh && "
-        f"{remote_dir}/run_device.sh"
+        f"{remote_dir}/run_device.sh{script_argument}"
     )
     try:
         completed = _adb(adb, "shell", shell, capture=True)
     except subprocess.CalledProcessError as error:
         log = (error.stdout or "") + (error.stderr or "")
-        (artifact_dir / "device_run.log").write_text(log)
-        raise RuntimeError("S26 full-model runner failed; see device_run.log") from error
+        (artifact_dir / log_name).write_text(log)
+        raise RuntimeError(f"S26 full-model runner failed; see {log_name}") from error
     log = completed.stdout + completed.stderr
-    (artifact_dir / "device_run.log").write_text(log)
+    (artifact_dir / log_name).write_text(log)
     print(log, end="" if log.endswith("\n") else "\n")
-    execution = verify_device_log(manifest, log)
+    execution = verify_device_log(
+        manifest,
+        log,
+        expected_kv_mode=kv_mode if profile == EXECUTION_PROFILE_CHUNK_PPL_128 else None,
+        expected_output_dir=(
+            remote_output_dir
+            if profile == EXECUTION_PROFILE_CHUNK_PPL_128
+            else None
+        ),
+    )
     # Windows adb.exe cannot address the WSL ext4 artifact directory. Keep
     # pulled outputs beside (not inside) the /mnt/<drive> immutable stage.
-    pulled = stage_dir.with_name(stage_dir.name + "-outputs")
+    pulled_suffix = f"-outputs-{output_tag}" if output_tag else "-outputs"
+    pulled = stage_dir.with_name(stage_dir.name + pulled_suffix)
     pulled.mkdir(exist_ok=True)
+    for step, _rows in full_model_execution_steps(manifest):
+        (pulled / f"{step}_logits.f32").unlink(missing_ok=True)
+    (pulled / remote_cache_name).unlink(missing_ok=True)
     output_target = _windows_path(pulled) if adb.suffix.lower() == ".exe" else str(pulled)
-    _adb(adb, "pull", remote_dir + "/outputs/.", output_target)
-    cache_path = pulled / "tq_cache.bin"
+    _adb(adb, "pull", f"{remote_dir}/{remote_output_dir}/.", output_target)
+    cache_path = pulled / remote_cache_name
     cache_target = _windows_path(cache_path) if adb.suffix.lower() == ".exe" else str(cache_path)
-    _adb(adb, "pull", remote_dir + "/tq_cache.bin", cache_target)
-    outputs = verify_pulled_outputs(manifest, pulled, cache_path)
-    metrics = {"device": device_identity, "device_execution": execution, **outputs}
-    _atomic_json(artifact_dir / "device_phase5_metrics.json", metrics)
-    print("Phase 5 S26 deployment smoke passed: no host fallback, 591 HTP calls, 28 KV layers")
+    _adb(adb, "pull", f"{remote_dir}/{remote_cache_name}", cache_target)
+    outputs = verify_pulled_outputs(
+        manifest,
+        pulled,
+        cache_path,
+        kv_mode=kv_mode,
+    )
+    manifest_path = artifact_dir / "manifest.json"
+    stage_provenance_path = stage_dir / "stage_provenance.json"
+    runner_log_path = artifact_dir / log_name
+    metrics = {
+        "device": device_identity,
+        "kv_mode": kv_mode,
+        "device_execution": execution,
+        "provenance": {
+            "manifest_canonical_sha256": sha256_bytes(canonical_json(manifest)),
+            "manifest_file_sha256": sha256_file(manifest_path),
+            "stage_provenance_sha256": sha256_file(stage_provenance_path),
+            "stage_provenance": provenance,
+            "runner_log": {
+                "path": log_name,
+                "bytes": runner_log_path.stat().st_size,
+                "sha256": sha256_file(runner_log_path),
+            },
+        },
+        **outputs,
+    }
+    _atomic_json(artifact_dir / metrics_name, metrics)
+    print(
+        "Phase 5 S26 deployment smoke passed: no host fallback, "
+        f"{execution['htp_calls']} HTP calls, 28 KV layers"
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -1661,12 +2104,24 @@ def parse_args() -> argparse.Namespace:
     export.add_argument("--model", default=DEFAULT_MODEL)
     export.add_argument("--revision", default=DEFAULT_MODEL_REVISION)
     export.add_argument("--policy", default="tq4-lm-wht")
-    export.add_argument("--prefill-tokens", type=int, default=DEFAULT_PREFILL_TOKENS)
-    export.add_argument("--decode-steps", type=int, default=DEFAULT_DECODE_STEPS)
+    export.add_argument(
+        "--execution-profile",
+        choices=(
+            EXECUTION_PROFILE_PHASE2_DEFAULT,
+            EXECUTION_PROFILE_CHUNK_PPL_128,
+        ),
+        default=EXECUTION_PROFILE_PHASE2_DEFAULT,
+    )
+    export.add_argument("--prefill-tokens", type=int)
+    export.add_argument("--decode-steps", type=int)
     export.add_argument(
         "--calibration-decode-steps",
         type=int,
-        default=DEFAULT_CALIBRATION_DECODE_STEPS,
+    )
+    export.add_argument(
+        "--reuse-static-from",
+        type=Path,
+        help="hardlink validated BF16 weights/static tensors from an existing artifact",
     )
     export.add_argument("--max-cache-tokens", type=int, default=DEFAULT_MAX_CACHE_TOKENS)
     export.add_argument(
@@ -1716,6 +2171,12 @@ def parse_args() -> argparse.Namespace:
     run.add_argument("--adb", type=Path, default=Path("/mnt/c/adb/adb.exe"))
     run.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
     run.add_argument(
+        "--kv-mode",
+        choices=("fp16", "tq4-lm-wht"),
+        default="tq4-lm-wht",
+        help="KV policy; chunk_ppl_128 keeps policy outputs in separate paths",
+    )
+    run.add_argument(
         "--resume-remote",
         action="store_true",
         help="reuse only SHA-verified files already present in the remote stage",
@@ -1726,18 +2187,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    if hasattr(args, "prefill_tokens") and args.prefill_tokens != DEFAULT_PREFILL_TOKENS:
-        raise ValueError("Phase 5 fixed prefill graph requires exactly 16 tokens")
-    if hasattr(args, "decode_steps") and args.decode_steps != DEFAULT_DECODE_STEPS:
-        raise ValueError("Phase 5 verification requires exactly two decode steps")
-    if (
-        hasattr(args, "calibration_decode_steps")
-        and args.calibration_decode_steps != DEFAULT_CALIBRATION_DECODE_STEPS
-    ):
-        raise ValueError(
-            f"Phase 6-aligned calibration requires exactly "
-            f"{DEFAULT_CALIBRATION_DECODE_STEPS} decode steps"
-        )
+    if args.command == "export":
+        _configure_export_execution(args)
     if (
         hasattr(args, "calibration_samples")
         and args.calibration_samples != DEFAULT_CALIBRATION_SAMPLES

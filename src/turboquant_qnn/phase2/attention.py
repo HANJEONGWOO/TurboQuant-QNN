@@ -41,6 +41,63 @@ def _iter_limited(source: ChunkSource, limit: int) -> Iterator[torch.Tensor]:
             return
 
 
+def _apply_attention_mask(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    *,
+    past_length: int,
+    query_length: int,
+) -> torch.Tensor:
+    """Apply an HF boolean keep-mask or a floating additive mask."""
+
+    key_length = scores.shape[-1]
+    if attention_mask is None:
+        causal = torch.ones(
+            query_length, query_length, dtype=torch.bool, device=scores.device
+        ).triu(1)
+        scores[..., past_length:] = scores[..., past_length:].masked_fill(
+            causal, torch.finfo(scores.dtype).min
+        )
+        return scores
+
+    if attention_mask.ndim == 0 or attention_mask.ndim > scores.ndim:
+        raise ValueError(
+            "attention mask rank cannot broadcast to attention scores: "
+            f"mask={tuple(attention_mask.shape)} scores={tuple(scores.shape)}"
+        )
+    if attention_mask.shape[-1] < key_length:
+        raise ValueError(
+            "attention mask key length is shorter than attention scores: "
+            f"mask={attention_mask.shape[-1]} scores={key_length}"
+        )
+    mask = attention_mask[..., :key_length]
+    try:
+        broadcast = torch.broadcast_shapes(tuple(scores.shape), tuple(mask.shape))
+    except RuntimeError as exc:
+        raise ValueError(
+            "attention mask cannot broadcast to attention scores: "
+            f"mask={tuple(mask.shape)} scores={tuple(scores.shape)}"
+        ) from exc
+    if broadcast != tuple(scores.shape):
+        raise ValueError(
+            "attention mask would expand attention scores: "
+            f"mask={tuple(mask.shape)} scores={tuple(scores.shape)}"
+        )
+
+    mask = mask.to(device=scores.device)
+    if mask.dtype == torch.bool:
+        # Transformers 5 uses True for a visible key and False for a masked
+        # key. Treating this as additive 0/1 leaves future tokens visible.
+        return scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+    if not mask.dtype.is_floating_point:
+        raise ValueError(
+            "attention mask must be a boolean keep-mask or floating additive mask"
+        )
+    if not torch.isfinite(mask).all():
+        raise ValueError("floating additive attention mask contains NaN or Inf")
+    return scores + mask.to(dtype=scores.dtype)
+
+
 def turboquant_attention(
     query: torch.Tensor,
     key_chunks: ChunkSource,
@@ -98,17 +155,12 @@ def turboquant_attention(
     score_blocks.append(torch.matmul(query, current_keys.transpose(-1, -2)) * scaling)
     scores = torch.cat(score_blocks, dim=-1)
 
-    if attention_mask is not None:
-        scores = scores + attention_mask[..., : scores.shape[-1]].to(scores.dtype)
-    else:
-        # Past positions all precede the current block, so only the current
-        # block needs a causal mask.
-        causal = torch.ones(
-            query_length, query_length, dtype=torch.bool, device=device
-        ).triu(1)
-        scores[..., past_length:] = scores[..., past_length:].masked_fill(
-            causal, torch.finfo(scores.dtype).min
-        )
+    scores = _apply_attention_mask(
+        scores,
+        attention_mask,
+        past_length=past_length,
+        query_length=query_length,
+    )
 
     probabilities = functional.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
 
@@ -176,16 +228,12 @@ def turboquant_cache_only_attention(
         )
     scores = torch.cat(score_blocks, dim=-1)
 
-    if attention_mask is not None:
-        scores = scores + attention_mask[..., :sequence_length].to(scores.dtype)
-    else:
-        past_length = sequence_length - query_length
-        causal = torch.ones(
-            query_length, query_length, dtype=torch.bool, device=device
-        ).triu(1)
-        scores[..., past_length:] = scores[..., past_length:].masked_fill(
-            causal, torch.finfo(scores.dtype).min
-        )
+    scores = _apply_attention_mask(
+        scores,
+        attention_mask,
+        past_length=sequence_length - query_length,
+        query_length=query_length,
+    )
 
     probabilities = functional.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
 
