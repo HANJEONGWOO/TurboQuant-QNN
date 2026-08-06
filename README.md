@@ -4,7 +4,7 @@
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU
 reference cache를 연결합니다. Phase 2에는 QNN graph/offline context와 S26 native
 runtime도 포함되어 projection/MLP를 HTP에서 실행합니다. TurboQuant KV append와
-attention은 현재 S26 CPU native kernel이며, 이를 대체할 HTP custom-op kernel은
+attention은 현재 S26 CPU kernel이며, 이를 대체할 HTP custom-op kernel은
 아직 포함하지 않습니다.
 
 > [!NOTE]
@@ -1050,7 +1050,7 @@ W16A16 graph-boundary oracle**과 비교합니다. FP16 KV와 `tq4-lm-wht` KV �
 공식 deployment compatibility gate는 다음처럼 동일 KV policy끼리 비교합니다.
 
 - FP16 case: S26 `all_w16a16_per_row_v1` + FP16 KV ↔ Host W16A16 + FP16 KV
-- TurboQuant case: S26 `all_w16a16_per_row_v1` + native `tq4-lm-wht` KV ↔
+- TurboQuant case: S26 `all_w16a16_per_row_v1` + S26 CPU `tq4-lm-wht` KV ↔
   Host W16A16 + CPU-reference `tq4-lm-wht` KV
 
 Pinned Host BF16 결과는 원 모델 대비 quality 변화와 평가 입력을 확인하는
@@ -1075,7 +1075,7 @@ graph가 만든 마지막 미사용 row는 점수에서 제외했습니다. PPL�
 | Host | W16A16 graph-boundary emulator | `fp16` | 10.70 | 0.00% |
 | Host | W16A16 graph-boundary emulator + CPU TurboQuant | `tq4-lm-wht` | 17.48 | +63.31% |
 | S26 | HTP `all_w16a16_per_row_v1` | `fp16` | 10.71 | 0.00% |
-| S26 | HTP `all_w16a16_per_row_v1` + native CPU TurboQuant | `tq4-lm-wht` | 22.96 | +114.35% |
+| S26 | HTP `all_w16a16_per_row_v1` + S26 CPU TurboQuant | `tq4-lm-wht` | 22.96 | +114.35% |
 
 local artifact clean rebuild와 네 case의 측정·회수·검증에는 총 53분 54초가
 걸렸습니다. artifact 준비가 27분 0초, Host 두 policy가 1분 16초, S26 FP16이
