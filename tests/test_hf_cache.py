@@ -14,6 +14,8 @@ except ImportError:
 else:
     from turboquant_qnn import MixedPrecisionQuantizer, preset, preset_names
     from turboquant_qnn.hf_cache import (
+        KV_READ_CURRENT_PACKED,
+        KV_READ_EXACT_CURRENT,
         KVCachePolicy,
         TurboQuantCache,
         TurboQuantCacheLayer,
@@ -149,6 +151,138 @@ class HuggingFaceCacheTest(unittest.TestCase):
         returned_keys, returned_values = layer.update(current, current)
         self.assertTrue(torch.equal(returned_keys[..., -2:, :], current))
         self.assertTrue(torch.equal(returned_values[..., -2:, :], current))
+
+    def test_current_packed_returns_the_materialized_cache_including_the_new_chunk(
+        self,
+    ) -> None:
+        """TQ4 current_packed must hand back exactly what materialize() holds."""
+
+        policy = cache_policy("tq4-lm", kv_read_contract=KV_READ_CURRENT_PACKED)
+        self.assertEqual(policy.kv_read_contract, "current_packed")
+        layer = TurboQuantCacheLayer(head_dim=16, config=policy, layer_idx=0)
+        generator = torch.Generator().manual_seed(23)
+
+        first = torch.randn(1, 2, 3, 16, generator=generator)
+        returned_keys, returned_values = layer.update(first, first)
+        stored_keys, stored_values = layer.materialize()
+        # The current chunk is the dequantized packed payload, not the input.
+        self.assertTrue(torch.equal(returned_keys, stored_keys))
+        self.assertTrue(torch.equal(returned_values, stored_values))
+        self.assertFalse(torch.equal(returned_keys, first))
+        self.assertEqual(returned_keys.shape, first.shape)
+
+        current = torch.randn(1, 2, 2, 16, generator=generator)
+        returned_keys, returned_values = layer.update(current, current)
+        stored_keys, stored_values = layer.materialize()
+        # Cache length still matches what the pre-update causal mask assumed.
+        self.assertEqual(returned_keys.shape[-2], 5)
+        self.assertTrue(torch.equal(returned_keys, stored_keys))
+        self.assertTrue(torch.equal(returned_values, stored_values))
+        self.assertFalse(torch.equal(returned_keys[..., -2:, :], current))
+
+    def test_the_two_kv_read_contracts_differ_only_in_the_current_chunk(self) -> None:
+        """Past positions must be identical; only the current block changes."""
+
+        generator = torch.Generator().manual_seed(5)
+        first = torch.randn(1, 2, 4, 16, generator=generator)
+        current = torch.randn(1, 2, 3, 16, generator=generator)
+
+        def run(contract: str):
+            layer = TurboQuantCacheLayer(
+                head_dim=16,
+                config=cache_policy("tq4-lm", kv_read_contract=contract),
+                layer_idx=0,
+            )
+            layer.update(first, first)
+            return layer.update(current, current)
+
+        packed_keys, packed_values = run(KV_READ_CURRENT_PACKED)
+        exact_keys, exact_values = run(KV_READ_EXACT_CURRENT)
+
+        self.assertEqual(packed_keys.shape, exact_keys.shape)
+        self.assertTrue(torch.equal(packed_keys[..., :4, :], exact_keys[..., :4, :]))
+        self.assertTrue(torch.equal(packed_values[..., :4, :], exact_values[..., :4, :]))
+        self.assertTrue(torch.equal(exact_keys[..., 4:, :], current))
+        self.assertFalse(torch.equal(packed_keys[..., 4:, :], current))
+
+    def test_current_packed_rejects_exact_token_retention(self) -> None:
+        """An exact bucket would silently return part of the current chunk raw."""
+
+        packed = cache_policy("tq4-lm", kv_read_contract=KV_READ_CURRENT_PACKED)
+        for field in (
+            "key_sink_tokens",
+            "value_sink_tokens",
+            "key_recent_tokens",
+            "value_recent_tokens",
+        ):
+            with self.assertRaisesRegex(ValueError, "exact token retention"):
+                replace(packed, **{field: 4})
+        mixed = KVCachePolicy(
+            key_quantization=preset("tq2-4"),
+            value_quantization=preset("tq2-4"),
+            kv_read_contract=KV_READ_CURRENT_PACKED,
+        )
+        for field in ("key_calibration_tokens", "value_calibration_tokens"):
+            with self.assertRaisesRegex(ValueError, "exact token retention"):
+                replace(mixed, **{field: 8})
+        # The same retention stays legal under exact_current, which is where it
+        # is meaningful.
+        self.assertEqual(
+            replace(cache_policy("tq4-lm"), key_recent_tokens=4).key_recent_tokens, 4
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported KV read contract"):
+            replace(packed, kv_read_contract="packed_current")
+
+    def test_storage_summary_records_the_kv_read_contract(self) -> None:
+        config = Qwen3Config(
+            hidden_size=32,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_hidden_layers=1,
+            head_dim=16,
+            intermediate_size=64,
+            vocab_size=64,
+        )
+        for contract in (KV_READ_CURRENT_PACKED, KV_READ_EXACT_CURRENT):
+            summary = TurboQuantCache(
+                config, cache_policy("tq4-lm", kv_read_contract=contract)
+            ).storage_summary()
+            self.assertEqual(summary["kv_read_contract"], contract)
+        # Library default is unchanged so existing callers keep their behaviour.
+        self.assertEqual(cache_policy("tq4-lm").kv_read_contract, KV_READ_EXACT_CURRENT)
+
+    def test_kv_read_contract_preserves_cache_length_crop_and_reorder(self) -> None:
+        """Contract choice must not disturb the cache's structural operations."""
+
+        config = Qwen3Config(
+            hidden_size=32,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_hidden_layers=2,
+            head_dim=16,
+            intermediate_size=64,
+            vocab_size=64,
+        )
+        generator = torch.Generator().manual_seed(11)
+        for contract in (KV_READ_CURRENT_PACKED, KV_READ_EXACT_CURRENT):
+            cache = TurboQuantCache(
+                config, cache_policy("tq4-lm", kv_read_contract=contract)
+            )
+            for rows in (4, 3, 2):
+                states = torch.randn(2, 2, rows, 16, generator=generator)
+                for layer in range(2):
+                    keys, _values = cache.update(states, states, layer)
+                self.assertEqual(keys.shape[-2], cache.get_seq_length())
+            self.assertEqual(cache.get_seq_length(), 9, contract)
+
+            cache.crop(5)
+            self.assertEqual(cache.get_seq_length(), 5, contract)
+
+            cache.batch_repeat_interleave(2)
+            self.assertEqual(cache.layers[0].materialize()[0].shape[0], 4, contract)
+            cache.batch_select_indices(torch.tensor([0, 2]))
+            self.assertEqual(cache.layers[0].materialize()[0].shape[0], 2, contract)
+            self.assertEqual(cache.get_seq_length(), 5, contract)
 
     def test_update_rejects_device_or_dtype_changes_after_initialization(self) -> None:
         layer = TurboQuantCacheLayer(head_dim=16, config=preset("tq4-lm"), layer_idx=0)

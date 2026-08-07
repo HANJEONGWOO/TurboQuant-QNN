@@ -17,6 +17,7 @@ else:
     from scripts.evaluate_hf import (
         DEFAULT_MODEL,
         add_fp16_deltas,
+        evaluate,
         evaluation_segments,
         evaluation_source_sha256,
         load_evaluation_text,
@@ -26,6 +27,7 @@ else:
         resolve_dtype,
         summed_cross_entropy,
     )
+    from turboquant_qnn.hf_cache import KV_READ_CURRENT_PACKED, KV_READ_EXACT_CURRENT
 
     HAS_TRANSFORMERS = True
 
@@ -42,6 +44,81 @@ class HuggingFaceEvaluationScriptTest(unittest.TestCase):
         self.assertEqual(args.dtype, "auto")
         self.assertEqual(args.prefill_tokens, 0)
         self.assertFalse(args.score_decode_only)
+
+    def test_public_evaluator_defaults_to_the_current_packed_contract(self) -> None:
+        """Phase-1's baseline condition must not depend on the caller remembering."""
+
+        with patch.object(sys, "argv", ["evaluate_hf.py"]):
+            args = parse_args()
+        self.assertEqual(args.kv_read_contract, KV_READ_CURRENT_PACKED)
+        self.assertEqual(args.kv_read_contract, "current_packed")
+
+        for contract in (KV_READ_CURRENT_PACKED, KV_READ_EXACT_CURRENT):
+            with patch.object(
+                sys, "argv", ["evaluate_hf.py", "--kv-read-contract", contract]
+            ):
+                self.assertEqual(parse_args().kv_read_contract, contract)
+
+        with patch.object(
+            sys, "argv", ["evaluate_hf.py", "--kv-read-contract", "packed_current"]
+        ):
+            with self.assertRaises(SystemExit):
+                parse_args()
+
+    def test_evaluate_threads_the_contract_into_the_cache_and_records_it(self) -> None:
+        """The reported label must come from the cache, not from the argument."""
+
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+
+        config = Qwen3Config(
+            hidden_size=32,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_hidden_layers=1,
+            head_dim=16,
+            intermediate_size=64,
+            vocab_size=64,
+            max_position_embeddings=32,
+        )
+        torch.manual_seed(3)
+        model = Qwen3ForCausalLM(config).eval()
+        tokens = torch.randint(0, config.vocab_size, (1, 9))
+
+        seen: list[str] = []
+        for contract in (KV_READ_CURRENT_PACKED, KV_READ_EXACT_CURRENT):
+            result = evaluate(
+                model, tokens, "tq4-lm", chunk_size=4, kv_read_contract=contract
+            )
+            self.assertEqual(result["kv_read_contract"], contract)
+            self.assertTrue(math.isfinite(float(result["perplexity"])))
+            seen.append(float(result["perplexity"]))
+        # The two contracts must actually produce different numbers, otherwise
+        # the plumbing is not reaching the cache.
+        self.assertNotEqual(seen[0], seen[1])
+
+        with self.assertRaisesRegex(ValueError, "unsupported KV read contract"):
+            evaluate(model, tokens, "fp16", chunk_size=4, kv_read_contract="nope")
+
+    def test_fp16_delta_baseline_uses_the_same_contract_as_the_modes(self) -> None:
+        """A mismatched baseline would divide by a number from another experiment."""
+
+        import ast
+        import inspect
+
+        import scripts.evaluate_hf as evaluate_hf
+
+        source = inspect.getsource(evaluate_hf.main)
+        calls = [
+            node
+            for node in ast.walk(ast.parse(source.lstrip()))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "evaluate"
+        ]
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            passed = [ast.unparse(argument) for argument in call.args]
+            self.assertIn("args.kv_read_contract", passed, ast.unparse(call))
 
     def test_prefill_then_single_token_decode_schedule(self) -> None:
         self.assertEqual(

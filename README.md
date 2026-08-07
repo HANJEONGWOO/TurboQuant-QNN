@@ -9,10 +9,17 @@ attention은 현재 S26 CPU kernel이며, 이를 대체할 HTP custom-op kernel�
 
 > [!NOTE]
 > 현재 primary quality result는 **Qwen3-8B BF16/CUDA + WikiText-2 1,024
-> tokens** 측정입니다. 아래에 정리한 압축 mode가 fp16 대비 10% perplexity
-> 기준을 통과했고, KV payload는 74.22–82.81% 감소했습니다. 수치와 provenance는
+> tokens**를 `chunk_size=128`, KV read contract `current_packed`로 측정한
+> 값입니다. `current_packed`는 현재 128-token chunk까지 압축한 뒤 attention에
+> 사용하는 Phase 1 공통 baseline입니다. 8B에서 `tq4-lm-wht`는 fp16 대비
+> +3.04%, KV payload는 74.22–82.81% 감소했습니다. 수치와 provenance는
 > [`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
 > 저장했습니다.
+>
+> 기존 10% perplexity 기준은 `exact_current` 계약에서 정의한 품질 기준입니다.
+> `current_packed` 표에는 이 기준을 통과 여부로 다시 적용하지 않고 실측값만
+> 기록합니다. 두 계약의 비교는
+> [EXACT_CURRENT 참고 결과](#kv-read-contract-reference-exact_current)를 보세요.
 >
 > README의 실험·측정 소수는 소수점 셋째 자리에서 반올림하여 둘째 자리까지
 > 표시합니다. 아주 작은 값은 같은 표시 정밀도의 과학적 표기법을 사용합니다.
@@ -654,13 +661,19 @@ PYTHONPATH=src python scripts/evaluate_hf.py \
   --dataset-split test \
   --max-tokens 1024 \
   --chunk-size 128 \
+  --kv-read-contract exact_current \
   --modes fp16,tq4-lm,tq4-lm-wht,tq4-uniform,tq2-4 \
   --max-relative-perplexity-delta 0.10
 ```
 
-위 10% 기준은 저장된 Qwen3-8B 1,024-token primary 측정의 Phase 1
-reference preset에 적용했으며 gate를 통과했습니다. 더 긴 context나 다른
-corpus/model에 대한 승인은 해당 조건으로
+이 10% 기준은 `exact_current` KV read contract에서 정의한 품질 기준이므로
+명령에도 그 계약을 명시합니다. 저장된 Qwen3-8B 1,024-token `exact_current`
+측정의 Phase 1 reference preset이 이 gate를 통과했습니다. 공개 evaluator의
+기본값인 `current_packed`는 현재 chunk까지 압축하는 더 엄격한 조건이므로 이
+gate를 그대로 적용하지 않으며, 해당 실측값은
+[Phase 1 대표 표](#qwen3-8b--wikitext-2-primary-quality-result)와
+[EXACT_CURRENT 참고 결과](#kv-read-contract-reference-exact_current)에
+기록했습니다. 더 긴 context나 다른 corpus/model에 대한 승인은 해당 조건으로
 다시 측정해야 합니다.
 
 출력 JSON에는 preset별 `perplexity_delta_vs_fp16`과
@@ -687,32 +700,43 @@ library version, source fingerprint는
 [`benchmarks/qwen3-8b-wikitext2.json`](benchmarks/qwen3-8b-wikitext2.json)에
 보존했습니다. RTX 3090에서 peak CUDA reservation은 15.55 GiB였습니다.
 
+이 절의 8B·4B·1.7B 세 표는 모두 **BF16/CUDA, `chunk_size=128`,
+KV read contract `current_packed`** 조건입니다. 평가는 128-token causal chunk
+7개와 마지막 127-token chunk를 처리하는 **blockwise perplexity** 측정이며, 일반적인
+`prefill + M=1 decode` 측정이 아닙니다. `current_packed`에서는 현재 128-token
+chunk도 cache에 압축 저장한 뒤 그 packed 표현을 복원해 attention에 사용하므로,
+모델이 "지금 처리 중인 블록"의 K/V 양자화에 얼마나 민감한지를 모델 크기별로
+같은 조건에서 비교할 수 있는 엄격한 공통 baseline입니다. 현재 chunk를 원본
+정밀도로 넘기는 `exact_current` 결과는 아래
+[EXACT_CURRENT 참고 결과](#kv-read-contract-reference-exact_current)에 별도로
+정리했습니다.
+
 **Qwen3-8B** (revision `b968826d9c46dd6066d109eabc6255188de91218`, fp16 PPL 7.13)
 
 | Mode | Rotation | QJL | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
 | --- | :---: | :---: | ---: | ---: | ---: | ---: |
 | `fp16` | — | X | 7.13 | 0.00% | 143.86 | 0.00% |
-| `tq4-lm` | R.R. | X | 7.11 | -0.22% | 37.09 | 74.22% |
-| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 7.16 | +0.37% | 37.09 | 74.22% |
-| `tq2-4` | R.R. | X | 7.13 | -0.02% | 24.73 | **82.81%** |
-| `tq4-lm-qjl` | R.R. | O (K only) | 7.39 | +3.71% | 37.65 | 73.83% |
+| `tq4-lm` | R.R. | X | 7.64 | +7.15% | 37.09 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 7.35 | +3.04% | 37.09 | 74.22% |
+| `tq2-4` | R.R. | X | 7.76 | +8.84% | 24.73 | **82.81%** |
+| `tq4-lm-qjl` | R.R. | O (K only) | 8.55 | +19.85% | 37.65 | 73.83% |
 
-표에 표시한 네 compressed mode는 fp16 대비 상대 PPL delta 10% 기준을
-통과했습니다. `tq4-lm-wht`의 관측값은 PPL 7.16, fp16 대비
-+0.37%였습니다. 후보의 payload는 37.09 MiB로 fp16보다 74.22%
-작았고 static data는 0.08 MiB였습니다. 이는 dense `tq4-lm`의 static data
-4.51 MiB보다 98.25% 작은 값입니다. 이 수치와 표의 음수 delta는 모두
-1,024-token 표본의 관측값이며, 양자화가 일반적으로 fp16보다 더 높은 품질을
-보장한다는 뜻은 아닙니다.
-`tq2-4`는 PPL을 거의 유지하면서 payload를 82.81% 줄인 가장 공격적인
-mode입니다.
+`current_packed` 조건에서 `tq4-lm-wht`의 관측값은 PPL 7.35, fp16 대비
++3.04%로 이 표의 압축 mode 중 가장 낮습니다. 후보의 payload는 37.09 MiB로
+fp16보다 74.22% 작았고 static data는 0.08 MiB입니다. 이는 dense `tq4-lm`의
+static data 4.51 MiB보다 98.25% 작은 값입니다. `tq2-4`는 +8.84%로 payload를
+82.81% 줄인 가장 공격적인 mode입니다.
 
-동일한 Lloyd-Max codebook을 쓰는 `tq4-lm`과 비교하면 이 8B 표본에서 WHT
-후보의 상대 PPL delta가 0.59%p 높아 rotation의 영향을 볼 수 있습니다.
-주 결과표에서 제외한 non-TurboQuant `tq4-uniform` ablation과 비교하면,
-동일한 WHT를 사용하는 Lloyd-Max 후보의 상대 delta가 0.76%p 낮아 codebook의
-영향을 분리해 볼 수 있습니다. 이 차이는 한 모델과 1,024-token 표본의
-관측이며 장문 context나 HTP 실행 성능을 대신하지 않습니다.
+동일한 Lloyd-Max codebook을 쓰는 `tq4-lm`(+7.15%)과 비교하면 이 8B 표본에서
+WHT 후보의 상대 PPL delta가 4.11%p 낮아, 현재 chunk까지 압축하는 조건에서
+rotation의 영향이 뚜렷해집니다. 주 결과표에서 제외한 non-TurboQuant
+`tq4-uniform` ablation(+5.23%)과 비교하면 동일한 WHT 위의 Lloyd-Max 후보가
+2.18%p 낮아 codebook의 영향을 분리해 볼 수 있습니다. 진단용 `tq3-lm`은
++21.71%입니다. 이 차이는 한 모델과 1,024-token 표본의 관측이며 장문 context나
+HTP 실행 성능을 대신하지 않습니다.
+
+10% 상대 delta 기준은 `exact_current` 계약에서 정의한 품질 기준이므로, 이 표에는
+통과/실패 판정으로 다시 적용하지 않았습니다.
 
 동일 입력의 TurboQuant mode와 별도 `tq4-uniform` ablation을 함께 재현하는
 pinned 명령은 다음과 같습니다.
@@ -730,7 +754,8 @@ PYTHONPATH=src python scripts/evaluate_hf.py \
   --max-tokens 1024 \
   --chunk-size 128 \
   --threads 8 \
-  --modes fp16,tq4-lm,tq4-lm-wht,tq4-uniform,tq2-4,tq4-lm-qjl
+  --kv-read-contract current_packed \
+  --modes fp16,tq4-lm,tq4-lm-wht,tq4-uniform,tq2-4,tq3-lm,tq4-lm-qjl
 ```
 
 이 전체 측정 명령에는 main table 밖의 `tq4-uniform` ablation도 포함되므로
@@ -742,12 +767,11 @@ global threshold를 넣지 않습니다.
 타깃 크기인 `Qwen/Qwen3-4B`(약 4.02B)와 `Qwen/Qwen3-1.7B`(약 1.72B)를 8B와
 **동일한 조건**(BF16/CUDA SDPA, WikiText-2 raw test split revision
 `b08601e04326c79dfdd32d625aee71d232d685c3`의 처음 1,024 token, 128-token chunk,
-FP32 loss)으로 측정했습니다. 기존 baseline의 전체 report와
+KV read contract `current_packed`, FP32 loss)으로 측정했습니다. 전체 report와
 model/dataset/token hash는
 [`benchmarks/qwen3-4b-wikitext2.json`](benchmarks/qwen3-4b-wikitext2.json)와
 [`benchmarks/qwen3-1.7b-wikitext2.json`](benchmarks/qwen3-1.7b-wikitext2.json)에
-보존했습니다. 1.7B QJL 결과는 같은 입력과 평가 조건으로 현재 구현을 별도
-재측정했습니다. RTX 3090 peak CUDA reservation은 4B 7.78 GiB,
+보존했습니다. RTX 3090 peak CUDA reservation은 4B 7.78 GiB,
 1.7B 4.10 GiB였습니다.
 
 세 표의 `Rotation` 표기는 위 mode 표와 같습니다. `tq4-uniform`은
@@ -758,68 +782,98 @@ non-TurboQuant ablation이므로 이 주 결과표들에는 포함하지 않습�
 | Mode | Rotation | QJL | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
 | --- | :---: | :---: | ---: | ---: | ---: | ---: |
 | `fp16` | — | X | 9.99 | 0.00% | 143.86 | 0.00% |
-| `tq4-lm` | R.R. | X | 10.64 | +6.50% | 37.09 | 74.22% |
-| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 10.43 | +4.41% | 37.09 | 74.22% |
-| `tq2-4` | R.R. | X | 11.28 | +12.92% | 24.73 | **82.81%** |
-| `tq4-lm-qjl` | R.R. | O (K only) | 10.51 | +5.25% | 37.65 | 73.83% |
+| `tq4-lm` | R.R. | X | 11.36 | +13.72% | 37.09 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 11.57 | +15.84% | 37.09 | 74.22% |
+| `tq2-4` | R.R. | X | 10.46 | +4.71% | 24.73 | **82.81%** |
+| `tq4-lm-qjl` | R.R. | O (K only) | 13.00 | +30.10% | 37.65 | 73.83% |
 
 **Qwen3-1.7B** (revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`, fp16 PPL 10.74)
 
 | Mode | Rotation | QJL | Perplexity | fp16 대비 상대 delta | KV payload (MiB) | Payload 감소 |
 | --- | :---: | :---: | ---: | ---: | ---: | ---: |
 | `fp16` | — | X | 10.74 | 0.00% | 111.89 | 0.00% |
-| `tq4-lm` | R.R. | X | 12.71 | +18.39% | 28.85 | 74.22% |
-| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 11.78 | +9.65% | 28.85 | 74.22% |
-| `tq2-4` | R.R. | X | 11.96 | +11.35% | 19.23 | **82.81%** |
-| `tq4-lm-qjl` | R.R. | O (K only) | 33.56 | +212.52% | 29.28 | 73.83% |
+| `tq4-lm` | R.R. | X | 19.04 | +77.29% | 28.85 | 74.22% |
+| `tq4-lm-wht` (Phase 2 후보) | WHT | X | 18.94 | +76.40% | 28.85 | 74.22% |
+| `tq2-4` | R.R. | X | 18.00 | +67.57% | 19.23 | **82.81%** |
+| `tq4-lm-qjl` | R.R. | O (K only) | 184.78 | +1620.62% | 29.28 | 73.83% |
 
-8B·4B·1.7B 세 표는 각 모델당 한 번의 실행에서 나온 값이며, 세 benchmark JSON과
-동일합니다. 모든 행이 token SHA-256
-`ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f`와 평가
-source SHA-256
-`095cd83771764aa447386ff534e95a1a4986ec59820488ebaaeb1b6a3b0cd3da`를 공유하므로
-한 파일 안에 서로 다른 구현의 수치가 섞여 있지 않습니다. `tq4-lm-qjl` 행은
-현재의 **orthogonal K-only QJL**(`qjl_projection = orthogonal`) 구현 값이고,
-나머지 mode는 이전 저장값을 bit 단위로 재현했습니다.
+8B·4B·1.7B 세 표는 각 모델당 한 번의 `current_packed` 실행에서 나온 값이며, 세
+benchmark JSON과 동일합니다. 모든 행이 token SHA-256
+`ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f`와 하나의 평가
+source fingerprint를 공유하므로 한 파일 안에 서로 다른 구현이나 서로 다른 KV read
+contract의 수치가 섞여 있지 않습니다. 각 JSON은 `evaluation.kv_read_contract`에
+계약명을 기록합니다.
 
-위 `tq4-lm-wht` PPL 11.78은 **BF16/CUDA, `chunk_size=128`** 결과입니다.
-Phase 2 deployment baseline도 동일한 `chunk_size=128` scoring protocol로
-재측정했으며, BF16/CUDA와 W16A16 Host/S26 수치 경로의 차이는
+위 `tq4-lm-wht` PPL 18.94는 **BF16/CUDA, `chunk_size=128`, `current_packed`**
+결과입니다. Phase 2 deployment baseline도 동일한 `chunk_size=128` scoring
+protocol로 측정하며, BF16/CUDA와 W16A16 Host/S26 수치 경로의 차이는
 [별도의 deployment baseline](#phase-2-대표-ppl-baseline)으로 구분합니다.
 
 이 배포 타깃 측정에서 관찰되는 핵심은 다음과 같습니다.
 
-- **8B의 near-lossless는 배포 크기로 내려오지 않습니다.** 동일 대칭 preset이
-  모델이 작아질수록 단조 악화합니다(`tq4-lm`: 8B −0.22% → 4B +6.50% →
-  1.7B +18.39% → historical 0.6B +113.02%).
-- **BF16/CUDA, `chunk_size=128`의 표시된 mode를 10% 기준으로 보면**,
-  4B에서는 `tq2-4`(+12.92%)가,
-  1.7B에서는 `tq4-lm`(+18.39%), `tq2-4`(+11.35%) 및
-  `tq4-lm-qjl`(+212.52%)이 기준을 넘습니다. `tq4-lm-wht`는 4B와
-  1.7B에서 모두 10% 이내이고, `tq4-lm-qjl`은 8B(+3.71%)와 4B(+5.25%)에서만
-  10% 이내입니다.
-- **orthogonal K-only QJL은 8B/4B에서 10% 기준을 통과하고 1.7B에서는 통과하지
-  못합니다.** 8B +3.71%, 4B +5.25%, 1.7B +212.52%입니다.
+- **이 표본에서는 작은 모델일수록 더 민감합니다.** `tq4-lm-wht` 기준
+  8B +3.04% → 4B +15.84% → 1.7B +76.40%입니다. 세 Qwen3 checkpoint와
+  1,024-token 표본에서 관찰한 경향이며, 모델 크기만의 인과관계를 뜻하지 않습니다.
+- **1.7B에서는 표시된 compressed preset 모두 열화가 큽니다.** 가장 좋은
+  `tq2-4`가 +67.57%, `tq4-lm-wht`가 +76.40%, `tq4-lm`이 +77.29%입니다.
+  `tq4-lm-qjl`(+1620.62%)과 진단용 `tq3-lm`(+3185.82%)은 붕괴합니다.
+- **rotation의 이득은 큰 모델에서 뚜렷합니다.** 8B에서 `tq4-lm-wht`(+3.04%)가
+  dense `tq4-lm`(+7.15%)보다 4.11%p 낮습니다. 4B에서는 순서가 뒤집혀
+  `tq4-lm`(+13.72%)이 `tq4-lm-wht`(+15.84%)보다 낮고, 1.7B에서는 두 mode가
+  0.89%p 차이로 사실상 같습니다.
+- **outlier 채널 보호(mixed)는 작은 모델일수록 상대적으로 유리합니다.**
+  `tq2-4`(2.5-bit)가 4B +4.71%, 1.7B +67.57%로 두 크기 모두 4-bit 대칭
+  preset보다 낫습니다. 8B에서는 +8.84%로 오히려 4-bit보다 높습니다.
+- **QJL residual 자체는 효과가 있지만 4-bit 예산 배분은 불리합니다.** matched
+  3-bit control인 `tq3-lm`보다 PPL이 8B 8.68→8.55, 4B 14.96→13.00,
+  1.7B 352.88→184.78로 낮아집니다. 그러나 같은 총 4-bit 예산을 Lloyd-Max에
+  모두 사용한 `tq4-lm`보다는 세 모델 모두 나쁩니다.
+- **non-TurboQuant `tq4-uniform` ablation**은 8B +5.23%, 4B +11.75%,
+  1.7B +254.76%입니다. 1.7B에서 Lloyd-Max 대비 격차가 크게 벌어지므로 배포
+  타깃에서 codebook 선택이 중요하다는 점은 이 조건에서도 유지됩니다.
 
-- **codebook 효과가 배포 크기에서 극적입니다.** 주 결과표 밖의 non-TurboQuant
-  ablation과 비교하면, 1.7B에서 동일 WHT rotation 위의
-  `tq4-lm-wht`(Lloyd-Max, +9.65%)와 `tq4-uniform`(uniform, +73.68%) 차이가 큽니다.
-  8B에서 근접했던 uniform이 작은 모델에서는 붕괴하므로, 배포 타깃에서는
-  uniform이 아니라 **WHT + Lloyd-Max**가 필요함을 시사합니다.
-- **WHT + Lloyd-Max(`tq4-lm-wht`)가 dense `tq4-lm`보다 오히려 유리합니다.** 4B에서
-  +4.41% vs +6.50%, 1.7B에서 +9.65% vs +18.39%로 delta가 낮으면서 static data도
-  훨씬 작습니다(1.7B 64,288 B vs 3,676,960 B). 1.7B에서 10% 미만인 유일한 preset이
-  바로 이 gate 밖 후보입니다.
-- **outlier 채널 보호(mixed)는 여전히 유효합니다.** 1.7B에서 `tq2-4`(2.5-bit,
-  +11.35%)가 `tq4-lm`(4-bit, +18.39%)보다 낫습니다.
+정리하면 이 `current_packed` baseline은 "지금 처리 중인 128-token 블록의 K/V까지
+4-bit로 압축했을 때" 모델 크기별 민감도를 같은 조건에서 비교한 것입니다. 8B는
+한 자릿수 퍼센트로 견디지만 배포 타깃(1.7B/3–4B)에서는 대칭 preset만으로는
+부족하며, 비대칭 K/V 정책(K bit 상향 + token-0 sink + outlier 채널 보호)이
+필요하다는 방향은 유지됩니다. 위 표의 대칭 preset run은 그 조합을 포함하지
+않습니다. 현재 chunk를 원본 정밀도로 넘기면 같은 preset의 수치가 크게 달라지므로,
+두 계약의 값을 조건 표시 없이 같은 표에서 비교하면 안 됩니다.
 
-정리하면 8B 결과는 알고리즘 정확성의 상한 검증이고, 실제 배포 타깃(1.7B/3–4B)에서
-near-lossless를 얻으려면 비대칭 K/V 정책(K bit 상향 + token-0 sink + outlier 채널
-보호)과 WHT + Lloyd-Max codebook 조합이 필요합니다. 위 표의 대칭 preset run은 그
-조합을 포함하지 않습니다. QJL 행은 K-only QJL/V MSE-only 비대칭 정책으로 8B와
-4B에서는 10% 기준을 통과했지만, 어느 크기에서도 near-lossless는 아니고 배포
-타깃인 1.7B에서는 통과하지 못했습니다. QJL residual 자체는 3-bit 기반 control을
-모든 크기에서 개선하므로, 1.7B의 병목은 residual이 아니라 저비트 MSE stage입니다.
+### KV read-contract reference (`exact_current`)
+
+`exact_current`는 과거 chunk만 packed cache에서 복원하고 **현재 chunk는 원본
+K/V를 attention에 전달**합니다. 아래 값은 같은 model revision, 입력과
+`chunk_size=128`을 사용한 기존 Phase 1 결과입니다.
+
+| Model | Mode | `exact_current` | `current_packed` | 차이 |
+| --- | --- | ---: | ---: | ---: |
+| 8B | `tq4-lm-wht` | 7.16 | 7.35 | +2.66% |
+| 8B | `tq4-lm` | 7.11 | 7.64 | +7.39% |
+| 4B | `tq4-lm-wht` | 10.43 | 11.57 | +10.95% |
+| 4B | `tq4-lm` | 10.64 | 11.36 | +6.78% |
+| 1.7B | `tq4-lm-wht` | 11.78 | 18.94 | +60.88% |
+| 1.7B | `tq4-lm` | 12.71 | 19.04 | +49.75% |
+
+`fp16` mode는 이 세 측정에서 두 계약이 동일한 값을 냅니다(8B 7.13, 4B 9.99,
+1.7B 10.74). FP16은 BF16보다 가수 비트가 많으므로 FP16 표현 범위 안의 값은
+왕복해도 손실이 없고, 이 표본의 K/V가 모두 그 범위에 있었기 때문입니다(범위를
+넘으면 clamp되어 값이 달라집니다). 나머지 mode의 차이가 materialize 경로의
+부작용이 아니라 4-bit 양자화 자체의 효과임을 보여 주는 null control입니다.
+
+기존 fp16 대비 10% 상대 delta 기준은 이 `exact_current` 조건에서 정의한 품질
+기준입니다. `current_packed` 주 결과표에는 통과/실패로 다시 적용하지 않았습니다.
+
+1.7B의 fp16과 `tq4-lm-wht`는 현재 evaluator에서도 동일하게 재현했습니다.
+4B·8B 값은 이전 source fingerprint의 보존 결과이므로 엄밀한 동일-source
+ablation이 아니라 참고 비교입니다.
+
+`exact_current` 전체 결과는
+[`benchmarks/qwen3-8b-wikitext2-exact-current.json`](benchmarks/qwen3-8b-wikitext2-exact-current.json),
+[`benchmarks/qwen3-4b-wikitext2-exact-current.json`](benchmarks/qwen3-4b-wikitext2-exact-current.json),
+[`benchmarks/qwen3-1.7b-wikitext2-exact-current.json`](benchmarks/qwen3-1.7b-wikitext2-exact-current.json)에
+원본 그대로 보존했습니다. 재현하려면 위 명령에서
+`--kv-read-contract exact_current`를 사용하세요.
 
 ### Qwen3-8B CUDA smoke
 
@@ -865,12 +919,15 @@ primary report로 대체되었습니다.
   동일한 mixed policy를 K/V에 쓰면 V만 불필요하게 손상됨
 - 후반 query의 token-0 attention mass는 layer 평균 51.00%지만 token-0 norm은
   오히려 작아, sink는 large-norm이 아니라 Q/K 방향 정렬 현상이었음
-- 현재 chunk까지 즉시 양자화하는 기존 계약과 BF16 loss 누적이 측정을 크게
-  악화시켰으며, exact-current 계약과 FP32 loss로 각각 수정함
+- 현재 chunk까지 즉시 양자화하는 KV read 계약과 BF16 loss 누적이 이 표본의
+  PPL을 크게 키웠음. 위 표는 그 진단 이후 `exact_current`와 FP32 loss로 다시
+  측정한 값임. 두 계약은 이후 평가 시 명시적으로 선택하는 조건이 되었고,
+  Phase 1 공통 baseline은 `current_packed`로 옮겨졌음
 - Qwen2.5-1.5B/512-token 대조에서 global `tq4-lm`은 +544.60%였음.
   당시 0.6B/1.5B 범위에서는 모델 크기 하나만으로 원인을 설명할 수 없었지만,
-  현재 8B에서 Phase 1 preset이 gate를 통과한 결과는 scale에 따라 robustness가
-  달라질 수 있음을 보여 그 결론을 다른 크기로 일반화할 수 없음
+  현재 `current_packed` baseline의 8B(`tq4-lm-wht` +3.04%) → 4B(+15.84%) →
+  1.7B(+76.40%) 추세는 scale에 따라 robustness가 크게 달라짐을 보여 주므로 그
+  결론을 다른 크기로 일반화할 수 없음
 
 동일 입력을 재현하는 명령은 다음과 같습니다.
 

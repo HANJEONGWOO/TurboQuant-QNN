@@ -23,6 +23,15 @@ except ImportError as exc:  # pragma: no cover - exercised only without the opti
     ) from exc
 
 
+#: Phase-1's evaluation baseline: attention reads the current chunk back out of
+#: the packed cache, so the block being attended over is itself compressed.
+KV_READ_CURRENT_PACKED = "current_packed"
+#: Reference ablation: only prior chunks are restored from the packed cache and
+#: the current chunk keeps its original projection precision.
+KV_READ_EXACT_CURRENT = "exact_current"
+KV_READ_CONTRACTS = (KV_READ_CURRENT_PACKED, KV_READ_EXACT_CURRENT)
+
+
 @dataclass(frozen=True)
 class KVCachePolicy:
     """Independent K/V quantization and exact-token retention policy.
@@ -30,6 +39,31 @@ class KVCachePolicy:
     Sink and recent-token counts are deliberately independent for keys and
     values.  Attention sinks are a property of Q/K alignment, so retaining an
     exact sink key does not require paying the same cost for its value.
+
+    ``kv_read_contract`` selects which representation of the *current* chunk
+    attention receives from :meth:`TurboQuantCacheLayer.update`.  Both contracts
+    store the current chunk compressed; they differ only in what is read back.
+
+    ``"current_packed"``
+        Every position, including the chunk just appended, is restored from the
+        packed cache.  This is the Phase-1 research baseline: it measures how
+        sensitive a model is to quantizing the K/V it is currently attending
+        over.
+
+    ``"exact_current"``
+        Only prior chunks are restored from the packed cache; the current chunk
+        is passed through at its original projection precision.
+
+    Neither contract is privileged here -- the choice is an explicit evaluation
+    condition that callers must state, and it is recorded in
+    :meth:`TurboQuantCache.storage_summary`.
+
+    The dataclass default stays ``"exact_current"`` so that existing library
+    callers (including the exact sink/recent retention policies, which are only
+    meaningful under that contract) keep their behaviour.  Which contract an
+    *evaluation* runs under is a decision of the evaluator, not of this default:
+    ``scripts/evaluate_hf.py`` selects ``"current_packed"`` for the Phase-1
+    baseline.
     """
 
     key_quantization: QuantizationConfig
@@ -40,6 +74,7 @@ class KVCachePolicy:
     value_recent_tokens: int = 0
     key_calibration_tokens: int = 0
     value_calibration_tokens: int = 0
+    kv_read_contract: str = KV_READ_EXACT_CURRENT
 
     def __post_init__(self) -> None:
         counts = {
@@ -57,24 +92,58 @@ class KVCachePolicy:
             raise ValueError("key calibration warmup requires mixed quantization")
         if self.value_calibration_tokens and self.value_quantization.scheme != "mixed":
             raise ValueError("value calibration warmup requires mixed quantization")
+        if self.kv_read_contract not in KV_READ_CONTRACTS:
+            raise ValueError(
+                f"unsupported KV read contract: {self.kv_read_contract!r}; "
+                f"expected one of {', '.join(KV_READ_CONTRACTS)}"
+            )
+        if self.kv_read_contract == KV_READ_CURRENT_PACKED:
+            # Sink, calibration-warmup and recent-tail positions are stored
+            # through the exact FP16 quantizer, so any of them that covers part
+            # of the current chunk would hand attention exact K/V while the run
+            # is still labelled current_packed. Fail instead of mislabelling.
+            exact_retention = [name for name, value in counts.items() if value]
+            if exact_retention:
+                raise ValueError(
+                    "the current_packed KV read contract cannot be combined with "
+                    "exact token retention, which would return part or all of the "
+                    f"current chunk unquantized: {', '.join(exact_retention)}"
+                )
 
     @classmethod
-    def symmetric(cls, quantization: QuantizationConfig) -> KVCachePolicy:
-        return cls(key_quantization=quantization, value_quantization=quantization)
+    def symmetric(
+        cls,
+        quantization: QuantizationConfig,
+        *,
+        kv_read_contract: str = KV_READ_EXACT_CURRENT,
+    ) -> KVCachePolicy:
+        return cls(
+            key_quantization=quantization,
+            value_quantization=quantization,
+            kv_read_contract=kv_read_contract,
+        )
 
     @classmethod
-    def for_quantization(cls, quantization: QuantizationConfig) -> KVCachePolicy:
+    def for_quantization(
+        cls,
+        quantization: QuantizationConfig,
+        *,
+        kv_read_contract: str = KV_READ_EXACT_CURRENT,
+    ) -> KVCachePolicy:
         """Build the default objective-aware cache policy for one quantizer config."""
 
         if not quantization.qjl:
-            return cls.symmetric(quantization)
+            return cls.symmetric(quantization, kv_read_contract=kv_read_contract)
         return cls(
             key_quantization=quantization,
             value_quantization=replace(quantization, qjl=False),
+            kv_read_contract=kv_read_contract,
         )
 
 
-def cache_policy(name: str) -> KVCachePolicy:
+def cache_policy(
+    name: str, *, kv_read_contract: str = KV_READ_EXACT_CURRENT
+) -> KVCachePolicy:
     """Resolve a preset into the default objective-aware K/V cache policy.
 
     QJL targets the query/key inner product, so QJL presets reserve their
@@ -83,7 +152,9 @@ def cache_policy(name: str) -> KVCachePolicy:
     still request any K/V combination, including symmetric QJL experiments.
     """
 
-    return KVCachePolicy.for_quantization(preset(name))
+    return KVCachePolicy.for_quantization(
+        preset(name), kv_read_contract=kv_read_contract
+    )
 
 
 def cache_policy_names() -> tuple[str, ...]:
@@ -348,15 +419,21 @@ class TurboQuantCacheLayer(CacheLayerMixin):
                 raise ValueError("batch size and KV head count must remain stable between cache updates")
 
         # Apply the storage policy first so the retained recent window is
-        # defined relative to the newly extended sequence.  Quantization is
-        # still only a storage operation for the active K/V: replace the stored
-        # representation of the current chunk with its exact tensors in the
-        # value returned to attention.
+        # defined relative to the newly extended sequence.  Both KV read
+        # contracts store the current chunk compressed; they differ only in
+        # which representation of it is handed back to attention.
         past_length = self.get_seq_length()
         storage_keys = key_states.detach().to(device="cpu")
         storage_values = value_states.detach().to(device="cpu")
         self._key_stream.append(storage_keys)
         self._value_stream.append(storage_values)
+        if self.policy.kv_read_contract == KV_READ_CURRENT_PACKED:
+            # Read every position back out of the packed cache, including the
+            # chunk just appended. ``materialize`` returns exactly
+            # ``past_length + query_length`` positions -- the length the causal
+            # mask was already built for -- so nothing else in the forward pass
+            # changes.
+            return self.materialize()
         if past_length == 0:
             return key_states, value_states
         stored_keys, stored_values = self.materialize()
@@ -588,6 +665,7 @@ class TurboQuantCache(Cache):
             "value_recent_tokens": self.policy.value_recent_tokens,
             "key_calibration_tokens": self.policy.key_calibration_tokens,
             "value_calibration_tokens": self.policy.value_calibration_tokens,
+            "kv_read_contract": self.policy.kv_read_contract,
         }
 
 

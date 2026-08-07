@@ -13,7 +13,13 @@ import torch
 import torch.nn.functional as functional
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, __version__ as transformers_version
 
-from turboquant_qnn.hf_cache import TurboQuantCache, cache_policy, cache_policy_names
+from turboquant_qnn.hf_cache import (
+    KV_READ_CONTRACTS,
+    KV_READ_CURRENT_PACKED,
+    TurboQuantCache,
+    cache_policy,
+    cache_policy_names,
+)
 
 
 DEFAULT_TEXT = """
@@ -90,6 +96,20 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="exclude prefill targets from perplexity; requires --prefill-tokens",
     )
+    parser.add_argument(
+        "--kv-read-contract",
+        choices=KV_READ_CONTRACTS,
+        default=KV_READ_CURRENT_PACKED,
+        help=(
+            "which representation of the current chunk attention reads. "
+            "'current_packed' (default) stores the current chunk compressed and "
+            "reads every position, including that chunk, back out of the packed "
+            "cache; it is the Phase-1 research baseline. 'exact_current' "
+            "restores only prior chunks from the packed cache and passes the "
+            "current chunk through at its original projection precision. Both "
+            "store identically; they differ only in what is read"
+        ),
+    )
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument(
         "--max-relative-perplexity-delta",
@@ -138,8 +158,16 @@ def evaluate(
     chunk_size: int,
     prefill_tokens: int = 0,
     score_decode_only: bool = False,
+    kv_read_contract: str = KV_READ_CURRENT_PACKED,
 ) -> dict[str, float | int | str | bool]:
-    cache = TurboQuantCache(model.config, cache_policy(mode))
+    if kv_read_contract not in KV_READ_CONTRACTS:
+        raise ValueError(
+            f"unsupported KV read contract: {kv_read_contract!r}; "
+            f"expected one of {', '.join(KV_READ_CONTRACTS)}"
+        )
+    cache = TurboQuantCache(
+        model.config, cache_policy(mode, kv_read_contract=kv_read_contract)
+    )
     negative_log_likelihood = 0.0
     target_count = 0
     processed_target_count = 0
@@ -183,6 +211,7 @@ def evaluate(
         "prefill_tokens": min(prefill_tokens, token_ids.shape[1] - 1),
         "chunk_size": chunk_size,
         "score_decode_only": score_decode_only,
+        "kv_read_contract": cache.policy.kv_read_contract,
         "perplexity": math.exp(negative_log_likelihood / target_count),
         "seconds": elapsed,
         "tokens_per_second": target_count / elapsed,
@@ -418,11 +447,14 @@ def main() -> None:
             args.chunk_size,
             args.prefill_tokens,
             args.score_decode_only,
+            args.kv_read_contract,
         )
         for mode in modes
     ]
     fp16_result = next((result for result in results if result["mode"] == "fp16"), None)
     if fp16_result is None:
+        # The fp16 delta baseline must run under the same KV read contract, or
+        # every relative delta would compare across two different experiments.
         fp16_result = evaluate(
             model,
             token_ids,
@@ -430,6 +462,7 @@ def main() -> None:
             args.chunk_size,
             args.prefill_tokens,
             args.score_decode_only,
+            args.kv_read_contract,
         )
     add_fp16_deltas(results, float(fp16_result["perplexity"]))
     for result in results:
