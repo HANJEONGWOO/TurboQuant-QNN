@@ -1,0 +1,951 @@
+// =============================================================================
+// Phase-3D production HTP KV-append adapter.
+//
+//   extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation*)
+//
+// Runs the byte-exact 3B/3C HTP kernels (examples.OpPackage::TqKvAppendFp16 /
+// ::TqKvAppendTq4) on the S26 HTP, writing packed payload (+ TQ4 fp16 norm
+// metadata) in place into the application-owned rpcmem/ION KV allocation via
+// QnnMemHtp shared-buffer memhandles at the CURRENT_PACKED slot offsets.
+//
+// Contract:
+//   * Validation is delegated to tq_kv_append_validate() in phase2_full_model.cpp,
+//     which runs EXACTLY the checks tq_kv_append_cpu runs (descriptor, geometry,
+//     element counts, collect_performance, committed position, capacity
+//     overflow, TQ4 transform pointers/signs_count/codebook). One contract, no
+//     drift. Only after it passes does this file dereference any transform.
+//   * It NEVER calls tq_kv_append_cpu and NEVER falls back to CPU. Every failure
+//     returns a non-OK status with an error_message.
+//
+// Failure contract (logical commit, not byte rollback):
+//   A single append issues kv_heads*2 sequential executes into distinct
+//   uncommitted slots, so a failure at execute N can leave executes 0..N-1
+//   already written. That is deliberate: the guarantee is logical, not a byte
+//   rollback of the whole allocation, and copying the plane to undo it would
+//   cost more than it is worth. Concretely, on any failure:
+//     * committed sequence metadata (committed_tokens / generation) is
+//       unchanged -- this kernel never writes it at all;
+//     * every already-committed token region is unchanged, because writes only
+//       ever target slots at position >= committed_tokens;
+//     * the application runs neither attention nor the metadata commit;
+//     * a retry rewrites the whole target slot range, so a completed retry is
+//       byte-identical to a clean first attempt.
+//   Everything that CAN be checked before the first execute IS checked first
+//   (descriptor, geometry, capacity, transforms, and value/transform
+//   finiteness), so a rejected -- as opposed to a mid-execute-failed -- append
+//   performs no payload write at all.
+//   * It writes packed payload + TQ4 norm metadata only -- never
+//     sequence_length / committed_tokens / generation. The application commits
+//     those after append AND attention both succeed.
+//   * No C++ exception escapes: every extern "C" entry point has a top-level
+//     catch-all.
+//
+// Lifetime (accurate, not aspirational):
+//   * PERSISTENT for the life of a Session (keyed by KV allocation identity):
+//     QNN backend, device, context, op-package registration, composed+finalized
+//     graphs, and the FP32 *input* rpcmem buffers together with their
+//     memhandles (one set per {encoding, rows}).
+//   * PER-APPEND (registered and deregistered inside the call): the KV output
+//     slot memhandles. They are position-dependent -- a persistent handle per
+//     (layer, head, token, K/V) slot would require ~458k live registrations for
+//     a 1024-token 28-layer run -- so they are transient by design. Persisting
+//     them would need a whole-plane tensor plus a position input, which is a
+//     separate change.
+//   * No QNN handle / memhandle / fd / raw pointer is ever stored in the
+//     persistent KV header. The KV fd is recovered on demand from
+//     rpcmem_to_fd(allocation_base).
+//   * Teardown order (Session dtor), per the QAIRT samples and header lifetime
+//     rules: deregister memhandles (context still alive) -> free their rpcmem ->
+//     QnnModel_freeGraphsInfo -> QnnContext_free -> dlclose model libs ->
+//     QnnDevice_free -> QnnBackend_free -> QnnLog_free -> dlclose backend.
+//
+// Not thread-safe: the registry is process-local and assumes the single-threaded
+// decode loop of phase2_full_model.
+// =============================================================================
+#include "QnnInterface.h"
+#include "QnnBackend.h"
+#include "QnnContext.h"
+#include "QnnDevice.h"
+#include "QnnGraph.h"
+#include "QnnLog.h"
+#include "QnnMem.h"
+#include "QnnTensor.h"
+#include "QnnTypes.h"
+#include "HTP/QnnHtpMem.h"
+#include "turboquant_custom_op_api.h"
+
+#include <dlfcn.h>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <new>
+#include <string>
+
+// Shared validation entry point (phase2_full_model.cpp) -- the same checks the
+// CPU kernel performs before it writes anything.
+extern "C" uint32_t tq_kv_append_validate(const TqKvAppendInvocation* invocation);
+
+namespace {
+
+// ---- qnn_wrapper_api GraphInfo ABI (share/QNN/converter/jni) ----------------
+extern "C" {
+struct GraphInfo {
+  Qnn_GraphHandle_t graph;
+  char* graphName;
+  Qnn_Tensor_t* inputTensors;
+  uint32_t numInputTensors;
+  Qnn_Tensor_t* outputTensors;
+  uint32_t numOutputTensors;
+};
+}
+using GraphInfoPtr = GraphInfo*;
+using ComposeFn = int (*)(Qnn_BackendHandle_t, QNN_INTERFACE_VER_TYPE,
+                          Qnn_ContextHandle_t, const void**, uint32_t,
+                          GraphInfoPtr**, uint32_t*, bool, QnnLog_Callback_t,
+                          QnnLog_Level_t);
+using FreeGraphsFn = int (*)(GraphInfoPtr**, uint32_t);
+
+using RpcAllocFn = void* (*)(int, uint32_t, int);
+using RpcFreeFn = void (*)(void*);
+using RpcToFdFn = int (*)(void*);
+constexpr int kRpcHeapSystem = 25;      // RPCMEM_HEAP_ID_SYSTEM
+constexpr uint32_t kRpcFlags = 1;       // RPCMEM_DEFAULT_FLAGS
+
+Qnn_DataType_t tDataType(const Qnn_Tensor_t& t) {
+  return t.version == QNN_TENSOR_VERSION_1 ? t.v1.dataType : t.v2.dataType;
+}
+uint32_t tRank(const Qnn_Tensor_t& t) {
+  return t.version == QNN_TENSOR_VERSION_1 ? t.v1.rank : t.v2.rank;
+}
+uint32_t* tDims(const Qnn_Tensor_t& t) {
+  return t.version == QNN_TENSOR_VERSION_1 ? t.v1.dimensions : t.v2.dimensions;
+}
+void tSetMem(Qnn_Tensor_t& t, Qnn_MemHandle_t h) {
+  if (t.version == QNN_TENSOR_VERSION_1) {
+    t.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    t.v1.memHandle = h;
+  } else {
+    t.v2.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    t.v2.memHandle = h;
+  }
+}
+void qnnLogCb(const char*, QnnLog_Level_t, uint64_t, va_list) {}
+
+// ---- deployment configuration ----------------------------------------------
+struct Config {
+  std::string backend, arm_pkg, v81_pkg;
+  std::string provider = "exampleInterfaceProvider";
+  std::string model_fp16_decode, model_fp16_prefill;
+  std::string model_tq4_decode, model_tq4_prefill;
+  // Shared-handle mode: the host process already owns a QNN backend/device
+  // (the full-model runner's linear runtime).  The adapter then only creates
+  // its own context + graphs on those handles -- one backend, one device,
+  // N contexts -- instead of a second in-process backend/device, which the
+  // HTP stack rejects at QnnContext_create.
+  const QnnInterface_t* shared_provider = nullptr;
+  Qnn_BackendHandle_t shared_backend = nullptr;
+  Qnn_DeviceHandle_t shared_device = nullptr;
+  bool set = false;
+};
+Config g_cfg;
+
+// ---- counters (verification evidence; see docs for exact meaning) ----------
+struct Counters {
+  uint64_t htp_append_calls = 0;
+  uint64_t graph_executes = 0;
+  uint64_t input_copies = 0;            // FP32 host->rpcmem input copies
+  uint64_t input_copy_bytes = 0;
+  uint64_t kv_output_staging_copies = 0;  // structurally 0: never incremented
+  uint64_t persistent_mem_registrations = 0;  // input buffers, once per set
+  uint64_t transient_mem_registrations = 0;   // KV output slots, per append
+  uint64_t sessions_created = 0;
+  uint64_t rejected_calls = 0;
+  uint64_t execute_ns = 0;        // time inside QnnGraph_execute
+  uint64_t input_copy_ns = 0;     // time staging FP32 inputs into rpcmem
+  uint64_t append_total_ns = 0;   // whole tq_kv_append_htp body
+};
+
+using PerfClock = std::chrono::steady_clock;
+uint64_t ns_since(const PerfClock::time_point& start) {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(PerfClock::now() - start)
+          .count());
+}
+Counters g_counters;
+
+// ---- fault injection (verification builds only) ----------------------------
+// TQ_KV_APPEND_HTP_FAIL_AFTER_EXECUTES=N reports a failure after exactly N
+// successful graphExecute calls.  This exercises the "partial uncommitted slot
+// write, no application commit, byte-exact retry" contract without making the
+// physical HTP execute count disagree with the counter.  The production runner
+// is compiled without TQ_KV_APPEND_FAULT_INJECTION, so environment variables
+// cannot perturb a deployed append.
+#ifdef TQ_KV_APPEND_FAULT_INJECTION
+int64_t fail_after_executes() {
+  const char* raw = getenv("TQ_KV_APPEND_HTP_FAIL_AFTER_EXECUTES");
+  if (raw == nullptr || raw[0] == '\0') return -1;
+  char* end = nullptr;
+  const long long parsed = std::strtoll(raw, &end, 10);
+  if (end == nullptr || *end != '\0' || parsed <= 0) return -1;
+  return static_cast<int64_t>(parsed);
+}
+#endif
+
+// ---- rpcmem ----------------------------------------------------------------
+void* g_rpc = nullptr;
+RpcAllocFn g_alloc = nullptr;
+RpcFreeFn g_free = nullptr;
+RpcToFdFn g_tofd = nullptr;
+
+bool ensure_rpc() {
+  // dlopen at most once: a second dlopen would overwrite (and leak) g_rpc if a
+  // previous attempt loaded the library but failed to resolve a symbol.
+  if (g_rpc == nullptr) {
+    g_rpc = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+    if (g_rpc == nullptr) return false;
+    g_alloc = reinterpret_cast<RpcAllocFn>(dlsym(g_rpc, "rpcmem_alloc"));
+    g_free = reinterpret_cast<RpcFreeFn>(dlsym(g_rpc, "rpcmem_free"));
+    g_tofd = reinterpret_cast<RpcToFdFn>(dlsym(g_rpc, "rpcmem_to_fd"));
+  }
+  return g_alloc != nullptr && g_free != nullptr && g_tofd != nullptr;
+}
+
+// RAII rpcmem allocation.
+class RpcBuf {
+ public:
+  RpcBuf() = default;
+  RpcBuf(const RpcBuf&) = delete;
+  RpcBuf& operator=(const RpcBuf&) = delete;
+  ~RpcBuf() { reset(); }
+  void reset() {
+    if (ptr_ != nullptr && g_free != nullptr) g_free(ptr_);
+    ptr_ = nullptr;
+    bytes_ = 0;
+  }
+  bool alloc(uint64_t bytes) {
+    reset();
+    if (bytes == 0 ||
+        bytes > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+      return false;
+    }
+    if (!ensure_rpc()) return false;
+    ptr_ = g_alloc(kRpcHeapSystem, kRpcFlags, static_cast<int>(bytes));
+    if (ptr_ == nullptr) return false;
+    bytes_ = bytes;
+    return true;
+  }
+  void* get() const { return ptr_; }
+  uint64_t bytes() const { return bytes_; }
+  int fd() const { return (ptr_ != nullptr && g_tofd != nullptr) ? g_tofd(ptr_) : -1; }
+
+ private:
+  void* ptr_ = nullptr;
+  uint64_t bytes_ = 0;
+};
+
+struct Session;  // fwd
+
+// RAII memhandle: deregisters on every exit path, including exceptions.
+class MemHandle {
+ public:
+  MemHandle() = default;
+  MemHandle(const MemHandle&) = delete;
+  MemHandle& operator=(const MemHandle&) = delete;
+  ~MemHandle() { reset(); }
+  void adopt(const QNN_INTERFACE_VER_TYPE* q, Qnn_MemHandle_t h) {
+    reset();          // never overwrite (and leak) a live handle
+    q_ = q;
+    h_ = h;
+  }
+  void reset() {
+    if (q_ != nullptr && h_ != nullptr) {
+      Qnn_MemHandle_t tmp = h_;
+      q_->memDeRegister(&tmp, 1);
+    }
+    h_ = nullptr;
+  }
+  Qnn_MemHandle_t get() const { return h_; }
+  bool valid() const { return h_ != nullptr; }
+
+ private:
+  const QNN_INTERFACE_VER_TYPE* q_ = nullptr;
+  Qnn_MemHandle_t h_ = nullptr;
+};
+
+// One composed graph, its own context, and the model library that produced it.
+// The context is per-graph because every append model declares the same graph
+// name: composing two row shapes into a single context is rejected by QNN.
+struct Graph {
+  void* dl = nullptr;
+  GraphInfoPtr* list = nullptr;
+  uint32_t count = 0;
+  GraphInfo* gi = nullptr;
+  FreeGraphsFn freeFn = nullptr;
+  Qnn_ContextHandle_t ctx = nullptr;
+};
+
+// Persistent FP32 input buffers + memhandles for one {encoding, rows} shape.
+struct InputSet {
+  RpcBuf values;
+  MemHandle h_values;
+  // TQ4 only: signs_in/signs_out/codebook for K then V.
+  RpcBuf transform[6];
+  MemHandle h_transform[6];
+  bool tq4 = false;
+  bool ready = false;
+
+  InputSet() = default;
+  InputSet(const InputSet&) = delete;
+  InputSet& operator=(const InputSet&) = delete;
+  // Explicit, not relying on member declaration order: every handle is
+  // deregistered while the context is alive, and only then is its rpcmem freed.
+  ~InputSet() {
+    for (int i = 0; i < 6; ++i) h_transform[i].reset();
+    h_values.reset();
+    for (int i = 0; i < 6; ++i) transform[i].reset();
+    values.reset();
+  }
+};
+
+// Per-KV-allocation QNN session.
+struct Session {
+  QNN_INTERFACE_VER_TYPE q{};
+  void* backendDl = nullptr;
+  Qnn_LogHandle_t log = nullptr;
+  Qnn_BackendHandle_t backend = nullptr;
+  Qnn_DeviceHandle_t device = nullptr;
+  Qnn_ContextHandle_t ctx = nullptr;
+  std::map<std::string, Graph> graphs;
+  std::map<std::string, InputSet> inputs;
+
+  Session() = default;
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+
+  // Teardown order follows the QAIRT samples and header lifetime rules:
+  // deregister memory (context still alive) -> free the client buffers ->
+  // free host-side graph metadata -> QnnContext_free (releases graphs/tensors)
+  // -> QnnDevice_free (contexts must be gone first) -> QnnBackend_free ->
+  // QnnLog_free (nothing owns the logger) -> dlclose the libraries last.
+  ~Session() {
+    // 1+2. every memhandle is deregistered before its rpcmem is released, and
+    //      both happen while the context is still valid (InputSet::~InputSet).
+    inputs.clear();
+    // 3. host-side GraphInfo (plain malloc; the free symbol lives in the model .so).
+    for (auto& entry : graphs) {
+      Graph& g = entry.second;
+      if (g.freeFn != nullptr && g.list != nullptr) g.freeFn(&g.list, g.count);
+      g.list = nullptr;
+      g.gi = nullptr;
+    }
+    // 4. contexts: each releases the graph, ops and tensors created in it.
+    for (auto& entry : graphs) {
+      if (entry.second.ctx != nullptr) q.contextFree(entry.second.ctx, nullptr);
+      entry.second.ctx = nullptr;
+    }
+    if (ctx != nullptr) q.contextFree(ctx, nullptr);
+    ctx = nullptr;
+    // 5. the model libraries are safe to unload now that no graph survives.
+    for (auto& entry : graphs) {
+      if (entry.second.dl != nullptr) dlclose(entry.second.dl);
+      entry.second.dl = nullptr;
+    }
+    graphs.clear();
+    // 6. device (only if created), backend, logger -- owned sessions only; a
+    //    shared-handle session must never free the host's backend or device.
+    if (owns_backend) {
+      if (device != nullptr && q.deviceFree != nullptr) q.deviceFree(device);
+      if (backend != nullptr && q.backendFree != nullptr) q.backendFree(backend);
+      if (log != nullptr && q.logFree != nullptr) q.logFree(log);
+      // 7. the backend library holds the interface pointers: unload last.
+      if (backendDl != nullptr) dlclose(backendDl);
+    }
+    device = nullptr;
+    backend = nullptr;
+    log = nullptr;
+    backendDl = nullptr;
+  }
+
+  bool owns_backend = true;
+
+  bool init(std::string* why) {
+    if (g_cfg.shared_provider != nullptr) {
+      // Attach to the host's backend/device.  Nothing backend-level is owned:
+      // teardown must only free the context/graphs/memhandles created here.
+      owns_backend = false;
+      q = g_cfg.shared_provider->QNN_INTERFACE_VER_NAME;
+      backend = g_cfg.shared_backend;
+      device = g_cfg.shared_device;
+      if (q.contextCreate == nullptr || q.contextFree == nullptr ||
+          q.graphFinalize == nullptr || q.graphExecute == nullptr ||
+          q.memRegister == nullptr || q.memDeRegister == nullptr ||
+          q.backendRegisterOpPackage == nullptr || backend == nullptr) {
+        *why = "shared QNN interface is missing required entry points";
+        return false;
+      }
+      // The host registers both op packages on this backend BEFORE creating
+      // any context (an HTP requirement).  Re-registering here reports
+      // QNN_BACKEND_ERROR_OP_PACKAGE_DUPLICATE (4009), which is the expected
+      // confirmation; any other failure -- including REGISTRATION_FAILED from
+      // a late registration attempt -- stays fatal.
+      constexpr Qnn_ErrorHandle_t kOpPackageDuplicate = 4009;
+      Qnn_ErrorHandle_t rc = q.backendRegisterOpPackage(
+          backend, g_cfg.arm_pkg.c_str(), g_cfg.provider.c_str(), "CPU");
+      if (rc != QNN_SUCCESS && rc != kOpPackageDuplicate) {
+        *why = "registerOpPackage(ARM prepare, shared backend) failed rc=" +
+               std::to_string(static_cast<unsigned long long>(rc));
+        return false;
+      }
+      rc = q.backendRegisterOpPackage(backend, g_cfg.v81_pkg.c_str(),
+                                      g_cfg.provider.c_str(), "HTP");
+      if (rc != QNN_SUCCESS && rc != kOpPackageDuplicate) {
+        *why = "registerOpPackage(V81 HTP skel, shared backend) failed rc=" +
+               std::to_string(static_cast<unsigned long long>(rc));
+        return false;
+      }
+      rc = q.contextCreate(backend, device, nullptr, &ctx);
+      if (rc != QNN_SUCCESS) {
+        *why = "QnnContext_create (shared backend) failed rc=" +
+               std::to_string(static_cast<unsigned long long>(rc));
+        return false;
+      }
+      return true;
+    }
+    backendDl = dlopen(g_cfg.backend.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (backendDl == nullptr) { *why = "dlopen(QNN backend) failed"; return false; }
+    auto getProviders = reinterpret_cast<Qnn_ErrorHandle_t (*)(
+        const QnnInterface_t***, uint32_t*)>(
+        dlsym(backendDl, "QnnInterface_getProviders"));
+    const QnnInterface_t** providers = nullptr;
+    uint32_t count = 0;
+    if (getProviders == nullptr || getProviders(&providers, &count) != QNN_SUCCESS ||
+        count == 0 || providers == nullptr) {
+      *why = "QnnInterface_getProviders failed"; return false;
+    }
+    q = providers[0]->QNN_INTERFACE_VER_NAME;
+    if (q.backendCreate == nullptr || q.backendFree == nullptr ||
+        q.contextCreate == nullptr || q.contextFree == nullptr ||
+        q.graphFinalize == nullptr || q.graphExecute == nullptr ||
+        q.memRegister == nullptr || q.memDeRegister == nullptr ||
+        q.backendRegisterOpPackage == nullptr) {
+      *why = "QNN interface is missing required entry points"; return false;
+    }
+    if (q.logCreate != nullptr) q.logCreate(qnnLogCb, QNN_LOG_LEVEL_ERROR, &log);
+    if (q.backendCreate(log, nullptr, &backend) != QNN_SUCCESS) {
+      *why = "QnnBackend_create failed"; return false;
+    }
+    if (q.backendRegisterOpPackage(backend, g_cfg.arm_pkg.c_str(),
+                                   g_cfg.provider.c_str(), "CPU") != QNN_SUCCESS) {
+      *why = "registerOpPackage(ARM prepare) failed"; return false;
+    }
+    if (q.backendRegisterOpPackage(backend, g_cfg.v81_pkg.c_str(),
+                                   g_cfg.provider.c_str(), "HTP") != QNN_SUCCESS) {
+      *why = "registerOpPackage(V81 HTP skel) failed"; return false;
+    }
+    if (q.deviceCreate != nullptr) q.deviceCreate(log, nullptr, &device);
+    const Qnn_ErrorHandle_t context_rc =
+        q.contextCreate(backend, device, nullptr, &ctx);
+    if (context_rc != QNN_SUCCESS) {
+      *why = "QnnContext_create failed rc=" +
+             std::to_string(static_cast<unsigned long long>(context_rc));
+      return false;
+    }
+    return true;
+  }
+
+  bool reg(Qnn_ContextHandle_t context, int fd, uint64_t total, uint64_t offset,
+           const Qnn_Tensor_t& tmpl, MemHandle* out) {
+    QnnMemHtp_Descriptor_t htp;
+    std::memset(&htp, 0, sizeof(htp));
+    htp.type = QNN_HTP_MEM_SHARED_BUFFER;
+    htp.size = total;
+    htp.sharedBufferConfig.fd = fd;
+    htp.sharedBufferConfig.offset = offset;
+    Qnn_MemDescriptor_t desc;
+    std::memset(&desc, 0, sizeof(desc));
+    desc.memShape.numDim = tRank(tmpl);
+    desc.memShape.dimSize = tDims(tmpl);
+    desc.memShape.shapeConfig = nullptr;
+    desc.dataType = tDataType(tmpl);
+    desc.memType = QNN_MEM_TYPE_CUSTOM;
+    desc.customInfo = &htp;
+    Qnn_MemHandle_t handle = nullptr;
+    if (q.memRegister(context, &desc, 1, &handle) != QNN_SUCCESS || handle == nullptr) {
+      return false;
+    }
+    out->adopt(&q, handle);
+    return true;
+  }
+
+  Graph* graph_for(bool tq4, uint32_t rows, std::string* why) {
+    const std::string key = std::string(tq4 ? "tq4:" : "fp16:") + std::to_string(rows);
+    auto found = graphs.find(key);
+    if (found != graphs.end()) return &found->second;
+    const std::string& path = tq4 ? (rows == 1 ? g_cfg.model_tq4_decode
+                                               : g_cfg.model_tq4_prefill)
+                                  : (rows == 1 ? g_cfg.model_fp16_decode
+                                               : g_cfg.model_fp16_prefill);
+    if (path.empty()) { *why = "no append model configured for this shape"; return nullptr; }
+    // Create the map entry first: if this throws, no resource has been acquired
+    // yet. Every failure below tears down what it built and erases the entry.
+    Graph& g = graphs[key];
+    auto abandon = [&](const char* message) -> Graph* {
+      if (g.freeFn != nullptr && g.list != nullptr) g.freeFn(&g.list, g.count);
+      if (g.ctx != nullptr) q.contextFree(g.ctx, nullptr);
+      if (g.dl != nullptr) dlclose(g.dl);
+      graphs.erase(key);
+      *why = message;
+      return nullptr;
+    };
+    const Qnn_ErrorHandle_t graph_ctx_rc =
+        q.contextCreate(backend, device, nullptr, &g.ctx);
+    if (graph_ctx_rc != QNN_SUCCESS) {
+      g.ctx = nullptr;
+      return abandon("QnnContext_create for the append graph failed");
+    }
+    g.dl = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (g.dl == nullptr) return abandon("dlopen(append model) failed");
+    auto compose = reinterpret_cast<ComposeFn>(dlsym(g.dl, "QnnModel_composeGraphs"));
+    g.freeFn = reinterpret_cast<FreeGraphsFn>(dlsym(g.dl, "QnnModel_freeGraphsInfo"));
+    if (compose == nullptr) return abandon("append model has no QnnModel_composeGraphs");
+    if (compose(backend, q, g.ctx, nullptr, 0, &g.list, &g.count, false, qnnLogCb,
+                QNN_LOG_LEVEL_ERROR) != 0 || g.count == 0 || g.list == nullptr) {
+      g.list = nullptr;
+      return abandon("composeGraphs failed for the append model");
+    }
+    g.gi = g.list[0];
+    if (g.gi == nullptr) return abandon("composeGraphs returned no graph");
+    const uint32_t expect_in = tq4 ? 4u : 1u;
+    const uint32_t expect_out = tq4 ? 2u : 1u;
+    if (g.gi->numInputTensors != expect_in || g.gi->numOutputTensors != expect_out) {
+      return abandon("append model I/O arity does not match the encoding");
+    }
+    if (tDims(g.gi->inputTensors[0])[2] != rows) {
+      return abandon("append model token dimension does not match rows");
+    }
+    if (q.graphFinalize(g.gi->graph, nullptr, nullptr) != QNN_SUCCESS) {
+      return abandon("graphFinalize failed for the append model");
+    }
+    return &g;
+  }
+
+  // Persistent input buffers/handles for one {encoding, rows}.
+  InputSet* inputs_for(bool tq4, uint32_t rows, uint32_t head_dim,
+                       const Graph& g, std::string* why) {
+    const std::string key = std::string(tq4 ? "tq4:" : "fp16:") + std::to_string(rows);
+    auto found = inputs.find(key);
+    if (found != inputs.end() && found->second.ready) return &found->second;
+    InputSet& set = inputs[key];
+    set.tq4 = tq4;
+    const uint64_t value_bytes = static_cast<uint64_t>(rows) * head_dim * sizeof(float);
+    if (!set.values.alloc(value_bytes)) { *why = "rpcmem alloc(values) failed"; return nullptr; }
+    const int vfd = set.values.fd();
+    if (vfd < 0) { *why = "rpcmem_to_fd(values) failed"; return nullptr; }
+    if (!reg(g.ctx, vfd, value_bytes, 0, g.gi->inputTensors[0], &set.h_values)) {
+      *why = "memRegister(values) failed"; return nullptr;
+    }
+    ++g_counters.persistent_mem_registrations;
+    if (tq4) {
+      // 0,1,2 = K signs_in/signs_out/codebook ; 3,4,5 = V
+      const uint64_t sizes[6] = {head_dim * sizeof(float), head_dim * sizeof(float),
+                                 16 * sizeof(float), head_dim * sizeof(float),
+                                 head_dim * sizeof(float), 16 * sizeof(float)};
+      const uint32_t tensor_index[6] = {1, 2, 3, 1, 2, 3};
+      for (int i = 0; i < 6; ++i) {
+        if (!set.transform[i].alloc(sizes[i])) { *why = "rpcmem alloc(transform) failed"; return nullptr; }
+        const int fd = set.transform[i].fd();
+        if (fd < 0) { *why = "rpcmem_to_fd(transform) failed"; return nullptr; }
+        if (!reg(g.ctx, fd, sizes[i], 0, g.gi->inputTensors[tensor_index[i]],
+                 &set.h_transform[i])) {
+          *why = "memRegister(transform) failed"; return nullptr;
+        }
+        ++g_counters.persistent_mem_registrations;
+      }
+    }
+    set.ready = true;
+    return &set;
+  }
+};
+
+std::map<uint64_t, std::unique_ptr<Session>> g_sessions;
+
+void set_error(const TqKvAppendInvocation* inv, const char* message) {
+  if (inv == nullptr || inv->error_message == nullptr || inv->error_message_bytes == 0) return;
+  const uint64_t capacity = inv->error_message_bytes;
+  const size_t limit = static_cast<size_t>(
+      capacity > 1 ? (capacity - 1 > 4095 ? 4095 : capacity - 1) : 0);
+  const size_t length = std::strlen(message);
+  const size_t copied = length < limit ? length : limit;
+  std::memcpy(inv->error_message, message, copied);
+  inv->error_message[copied] = '\0';
+}
+
+uint32_t reject(const TqKvAppendInvocation* inv, const char* message) {
+  ++g_counters.rejected_calls;
+  std::string text = "tq_kv_append_htp: ";
+  text += message;
+  set_error(inv, text.c_str());
+  return TQ_STATUS_EXECUTION_ERROR;
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+extern "C" uint32_t tq_kv_append_htp_configure(
+    const char* backend, const char* arm_pkg, const char* v81_pkg,
+    const char* fp16_decode, const char* fp16_prefill, const char* tq4_decode,
+    const char* tq4_prefill) {
+  try {
+    if (backend == nullptr || arm_pkg == nullptr || v81_pkg == nullptr ||
+        backend[0] == '\0' || arm_pkg[0] == '\0' || v81_pkg[0] == '\0') {
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    // Re-configuring invalidates every session built from the previous paths.
+    g_sessions.clear();
+    g_cfg.shared_provider = nullptr;
+    g_cfg.shared_backend = nullptr;
+    g_cfg.shared_device = nullptr;
+    g_cfg.backend = backend;
+    g_cfg.arm_pkg = arm_pkg;
+    g_cfg.v81_pkg = v81_pkg;
+    g_cfg.model_fp16_decode = fp16_decode != nullptr ? fp16_decode : "";
+    g_cfg.model_fp16_prefill = fp16_prefill != nullptr ? fp16_prefill : "";
+    g_cfg.model_tq4_decode = tq4_decode != nullptr ? tq4_decode : "";
+    g_cfg.model_tq4_prefill = tq4_prefill != nullptr ? tq4_prefill : "";
+    g_cfg.set = true;
+    return TQ_STATUS_OK;
+  } catch (...) {
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+// Shared-handle configuration: the host process passes its own QNN provider
+// interface plus live backend/device handles; the adapter builds only its
+// context/graphs/memhandles on them.  qnn_provider must be the QnnInterface_t
+// the backend library returned to the host.
+extern "C" uint32_t tq_kv_append_htp_configure_shared(
+    const void* qnn_provider, void* backend_handle, void* device_handle,
+    const char* arm_pkg, const char* v81_pkg, const char* fp16_decode,
+    const char* fp16_prefill, const char* tq4_decode, const char* tq4_prefill) {
+  try {
+    if (qnn_provider == nullptr || backend_handle == nullptr ||
+        arm_pkg == nullptr || v81_pkg == nullptr || arm_pkg[0] == '\0' ||
+        v81_pkg[0] == '\0') {
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    g_sessions.clear();
+    g_cfg.backend.clear();
+    g_cfg.arm_pkg = arm_pkg;
+    g_cfg.v81_pkg = v81_pkg;
+    g_cfg.model_fp16_decode = fp16_decode != nullptr ? fp16_decode : "";
+    g_cfg.model_fp16_prefill = fp16_prefill != nullptr ? fp16_prefill : "";
+    g_cfg.model_tq4_decode = tq4_decode != nullptr ? tq4_decode : "";
+    g_cfg.model_tq4_prefill = tq4_prefill != nullptr ? tq4_prefill : "";
+    g_cfg.shared_provider = static_cast<const QnnInterface_t*>(qnn_provider);
+    g_cfg.shared_backend = static_cast<Qnn_BackendHandle_t>(backend_handle);
+    g_cfg.shared_device = static_cast<Qnn_DeviceHandle_t>(device_handle);
+    g_cfg.set = true;
+    return TQ_STATUS_OK;
+  } catch (...) {
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+// Build the session, graph and persistent input buffers up front, before the
+// host runs any graph on its own backend. The two-backend probe
+// (device/tq_two_backend_probe.cpp) shows a second backend created BEFORE any
+// execute coexists with eight resident Phase-2 contexts; creating it lazily at
+// the first append -- after linear graphs have already executed -- is what
+// failed with QnnContext_create.
+extern "C" uint32_t tq_kv_append_htp_prepare(uint64_t allocation_identity,
+                                             uint32_t encoding, uint32_t rows,
+                                             uint32_t head_dim,
+                                             char* error_message,
+                                             uint64_t error_message_bytes) {
+  auto report = [&](const char* message) {
+    if (error_message != nullptr && error_message_bytes > 0) {
+      const size_t limit = static_cast<size_t>(error_message_bytes - 1);
+      const size_t length = std::strlen(message);
+      const size_t copied = length < limit ? length : limit;
+      std::memcpy(error_message, message, copied);
+      error_message[copied] = '\0';
+    }
+  };
+  try {
+    if (!g_cfg.set) { report("adapter is not configured"); return TQ_STATUS_INVALID_ARGUMENT; }
+    if (rows == 0 || head_dim == 0) { report("bad prepare geometry"); return TQ_STATUS_INVALID_ARGUMENT; }
+    const bool tq4 = (encoding == TQ_KV_ENCODING_TURBOQUANT4);
+    if (!tq4 && encoding != TQ_KV_ENCODING_FLOAT16) {
+      report("unsupported KV encoding");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    auto found = g_sessions.find(allocation_identity);
+    if (found == g_sessions.end()) {
+      auto created = std::unique_ptr<Session>(new Session());
+      std::string why = "session init failed";
+      if (!created->init(&why)) { report(why.c_str()); return TQ_STATUS_EXECUTION_ERROR; }
+      found = g_sessions.emplace(allocation_identity, std::move(created)).first;
+      ++g_counters.sessions_created;
+    }
+    Session& session = *found->second;
+    std::string why = "graph unavailable";
+    Graph* graph = session.graph_for(tq4, rows, &why);
+    if (graph == nullptr) { report(why.c_str()); return TQ_STATUS_EXECUTION_ERROR; }
+    if (session.inputs_for(tq4, rows, head_dim, *graph, &why) == nullptr) {
+      report(why.c_str());
+      return TQ_STATUS_EXECUTION_ERROR;
+    }
+    return TQ_STATUS_OK;
+  } catch (...) {
+    report("unknown HTP KV append prepare failure");
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+extern "C" void tq_kv_append_htp_counters(
+    uint64_t* calls, uint64_t* executes, uint64_t* input_copies,
+    uint64_t* input_copy_bytes, uint64_t* kv_output_staging,
+    uint64_t* persistent_regs, uint64_t* transient_regs, uint64_t* rejected) {
+  if (calls != nullptr) *calls = g_counters.htp_append_calls;
+  if (executes != nullptr) *executes = g_counters.graph_executes;
+  if (input_copies != nullptr) *input_copies = g_counters.input_copies;
+  if (input_copy_bytes != nullptr) *input_copy_bytes = g_counters.input_copy_bytes;
+  if (kv_output_staging != nullptr) *kv_output_staging = g_counters.kv_output_staging_copies;
+  if (persistent_regs != nullptr) *persistent_regs = g_counters.persistent_mem_registrations;
+  if (transient_regs != nullptr) *transient_regs = g_counters.transient_mem_registrations;
+  if (rejected != nullptr) *rejected = g_counters.rejected_calls;
+}
+
+// Session-reuse evidence: how many QNN sessions this process created.  A
+// full-model run over one KV allocation must report exactly 1 -- the session,
+// its context and its graphs are reused across every append.
+extern "C" void tq_kv_append_htp_sessions(uint64_t* sessions_created) {
+  if (sessions_created != nullptr) *sessions_created = g_counters.sessions_created;
+}
+
+extern "C" void tq_kv_append_htp_timings(uint64_t* execute_ns, uint64_t* input_copy_ns,
+                                         uint64_t* append_total_ns) {
+  if (execute_ns != nullptr) *execute_ns = g_counters.execute_ns;
+  if (input_copy_ns != nullptr) *input_copy_ns = g_counters.input_copy_ns;
+  if (append_total_ns != nullptr) *append_total_ns = g_counters.append_total_ns;
+}
+
+extern "C" void tq_kv_append_htp_reset_counters(void) { g_counters = Counters{}; }
+
+extern "C" void tq_kv_append_htp_shutdown(void) {
+  try {
+    g_sessions.clear();   // Session dtors free QNN state (and their rpcmem)
+  } catch (...) {
+    // never propagate out of shutdown
+  }
+  if (g_rpc != nullptr) {
+    dlclose(g_rpc);
+    g_rpc = nullptr;
+    g_alloc = nullptr;
+    g_free = nullptr;
+    g_tofd = nullptr;
+  }
+}
+
+extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation* invocation) {
+  if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
+  const PerfClock::time_point append_started = PerfClock::now();
+  try {
+    // ---- 1. exactly the CPU contract (also null-checks/validates transforms) ----
+    const uint32_t validation = tq_kv_append_validate(invocation);
+    if (validation != TQ_STATUS_OK) {
+      ++g_counters.rejected_calls;
+      return validation;   // error_message already filled by the shared validator
+    }
+    const TqKvAppendInvocation& inv = *invocation;
+    const TqKvBufferDescriptor& b = *inv.kv_buffer;
+
+    // ---- 2. adapter preconditions ----
+    if (!g_cfg.set) return reject(invocation, "adapter is not configured");
+    if (b.struct_version != TQ_CUSTOM_OP_API_VERSION)
+      return reject(invocation, "unexpected KV descriptor struct_version");
+    if (b.semantics != TQ_CUSTOM_OP_SEMANTICS_CURRENT_PACKED)
+      return reject(invocation, "unexpected KV semantics (expected CURRENT_PACKED)");
+    const bool tq4 = (b.encoding == TQ_KV_ENCODING_TURBOQUANT4);
+    if (!tq4 && b.encoding != TQ_KV_ENCODING_FLOAT16)
+      return reject(invocation, "unsupported KV encoding for the HTP backend");
+    if (b.allocation_base == nullptr)
+      return reject(invocation, "KV descriptor has no allocation base");
+
+    // ---- 3. finiteness: fail closed BEFORE any device write ----
+    const uint64_t elements =
+        static_cast<uint64_t>(inv.rows) * inv.kv_heads * inv.head_dim;
+    for (uint64_t i = 0; i < elements; ++i) {
+      if (!std::isfinite(inv.k_new.data[i]) || !std::isfinite(inv.v_new.data[i])) {
+        return reject(invocation, "non-finite KV input");
+      }
+    }
+    // Transform pointers/counts/codebook order were validated above for TQ4.
+    if (tq4) {
+      for (uint32_t i = 0; i < inv.head_dim; ++i) {
+        if (!std::isfinite(inv.k_transform.signs_in[i]) ||
+            !std::isfinite(inv.k_transform.signs_out[i]) ||
+            !std::isfinite(inv.v_transform.signs_in[i]) ||
+            !std::isfinite(inv.v_transform.signs_out[i])) {
+          return reject(invocation, "non-finite transform signs");
+        }
+      }
+      for (uint32_t j = 0; j < 16; ++j) {
+        if (!std::isfinite(inv.k_transform.codebook[j]) ||
+            !std::isfinite(inv.v_transform.codebook[j])) {
+          return reject(invocation, "non-finite codebook entry");
+        }
+      }
+    }
+
+    // ---- 4. the KV allocation must be rpcmem/ION backed ----
+    if (!ensure_rpc()) return reject(invocation, "rpcmem (libcdsprpc.so) unavailable");
+    const int kv_fd = g_tofd(b.allocation_base);
+    if (kv_fd < 0)
+      return reject(invocation, "KV allocation is not an rpcmem/ION buffer");
+
+    // ---- 5. session / graph / persistent inputs ----
+    auto session_it = g_sessions.find(b.allocation_identity);
+    if (session_it == g_sessions.end()) {
+      auto created = std::unique_ptr<Session>(new Session());
+      std::string why = "session init failed";
+      if (!created->init(&why)) return reject(invocation, why.c_str());
+      session_it = g_sessions.emplace(b.allocation_identity, std::move(created)).first;
+      ++g_counters.sessions_created;
+    }
+    Session& session = *session_it->second;
+    std::string why = "graph unavailable";
+    Graph* graph = session.graph_for(tq4, inv.rows, &why);
+    if (graph == nullptr) return reject(invocation, why.c_str());
+    InputSet* inputs = session.inputs_for(tq4, inv.rows, inv.head_dim, *graph, &why);
+    if (inputs == nullptr) return reject(invocation, why.c_str());
+
+    // ---- 6. stage this layer's transforms into the persistent input buffers ----
+    if (tq4) {
+      const float* sources[6] = {
+          inv.k_transform.signs_in, inv.k_transform.signs_out, inv.k_transform.codebook,
+          inv.v_transform.signs_in, inv.v_transform.signs_out, inv.v_transform.codebook};
+      const PerfClock::time_point copy_started = PerfClock::now();
+      for (int i = 0; i < 6; ++i) {
+        const uint64_t bytes = inputs->transform[i].bytes();
+        std::memcpy(inputs->transform[i].get(), sources[i], static_cast<size_t>(bytes));
+        ++g_counters.input_copies;
+        g_counters.input_copy_bytes += bytes;
+      }
+      g_counters.input_copy_ns += ns_since(copy_started);
+    }
+
+    // ---- 7. one execute per (head, K|V); output slot handles are per-append ----
+    const uint64_t value_bytes = inputs->values.bytes();
+    float* staged = static_cast<float*>(inputs->values.get());
+#ifdef TQ_KV_APPEND_FAULT_INJECTION
+    // Re-read for each append so a failed invocation can clear the variable and
+    // retry on the same live session.
+    const int64_t fail_after = fail_after_executes();
+    uint32_t execute_count = 0;
+#endif
+    for (uint32_t head = 0; head < inv.kv_heads; ++head) {
+      for (int key = 1; key >= 0; --key) {
+        const float* source = (key != 0) ? inv.k_new.data : inv.v_new.data;
+        const PerfClock::time_point gather_started = PerfClock::now();
+        for (uint32_t row = 0; row < inv.rows; ++row) {
+          for (uint32_t channel = 0; channel < inv.head_dim; ++channel) {
+            staged[row * inv.head_dim + channel] =
+                source[(static_cast<uint64_t>(row) * inv.kv_heads + head) * inv.head_dim +
+                       channel];
+          }
+        }
+        g_counters.input_copy_ns += ns_since(gather_started);
+        ++g_counters.input_copies;
+        g_counters.input_copy_bytes += value_bytes;
+
+        const uint32_t token = inv.position;
+        const uint64_t packed_offset =
+            (key != 0 ? b.packed_k_offset : b.packed_v_offset) +
+            static_cast<uint64_t>(inv.layer) * b.packed_layer_stride +
+            static_cast<uint64_t>(head) * b.packed_head_stride +
+            static_cast<uint64_t>(token) * b.packed_token_bytes;
+
+        MemHandle packed;   // RAII: deregistered on every exit path below
+        if (!session.reg(graph->ctx, kv_fd, b.allocation_bytes, packed_offset,
+                         graph->gi->outputTensors[0], &packed)) {
+          return reject(invocation, "memRegister(packed KV slot) failed");
+        }
+        ++g_counters.transient_mem_registrations;
+
+        Qnn_Tensor_t in0 = graph->gi->inputTensors[0];
+        Qnn_Tensor_t out0 = graph->gi->outputTensors[0];
+        tSetMem(in0, inputs->h_values.get());
+        tSetMem(out0, packed.get());
+
+        Qnn_ErrorHandle_t rc = QNN_SUCCESS;
+        const PerfClock::time_point execute_started = PerfClock::now();
+        if (tq4) {
+          const uint64_t norm_offset =
+              (key != 0 ? b.k_metadata_offset : b.v_metadata_offset) +
+              static_cast<uint64_t>(inv.layer) * b.metadata_layer_stride +
+              static_cast<uint64_t>(head) * b.metadata_head_stride +
+              static_cast<uint64_t>(token) * b.metadata_token_bytes;
+          MemHandle norm;
+          if (!session.reg(graph->ctx, kv_fd, b.allocation_bytes, norm_offset,
+                           graph->gi->outputTensors[1], &norm)) {
+            return reject(invocation, "memRegister(norm metadata slot) failed");
+          }
+          ++g_counters.transient_mem_registrations;
+          const int base = (key != 0) ? 0 : 3;
+          Qnn_Tensor_t in1 = graph->gi->inputTensors[1];
+          Qnn_Tensor_t in2 = graph->gi->inputTensors[2];
+          Qnn_Tensor_t in3 = graph->gi->inputTensors[3];
+          Qnn_Tensor_t out1 = graph->gi->outputTensors[1];
+          tSetMem(in1, inputs->h_transform[base + 0].get());
+          tSetMem(in2, inputs->h_transform[base + 1].get());
+          tSetMem(in3, inputs->h_transform[base + 2].get());
+          tSetMem(out1, norm.get());
+          Qnn_Tensor_t ins[4] = {in0, in1, in2, in3};
+          Qnn_Tensor_t outs[2] = {out0, out1};
+          rc = session.q.graphExecute(graph->gi->graph, ins, 4, outs, 2, nullptr, nullptr);
+        } else {
+          rc = session.q.graphExecute(graph->gi->graph, &in0, 1, &out0, 1, nullptr, nullptr);
+        }
+        g_counters.execute_ns += ns_since(execute_started);
+        if (rc != QNN_SUCCESS) return reject(invocation, "QnnGraph_execute failed");
+        ++g_counters.graph_executes;
+#ifdef TQ_KV_APPEND_FAULT_INJECTION
+        ++execute_count;
+        if (fail_after > 0 && static_cast<int64_t>(execute_count) == fail_after) {
+          // Verification path: exactly N HTP executes completed and their
+          // target slots remain uncommitted.  The application must not run
+          // attention or advance sequence metadata after this non-OK return.
+          return reject(
+              invocation,
+              "injected failure after HTP executes "
+              "(TQ_KV_APPEND_HTP_FAIL_AFTER_EXECUTES; "
+              "TQ_KV_APPEND_FAULT_HOOK_ACTIVE)");
+        }
+#endif
+      }
+    }
+
+    // ---- 8. payload metrics only; the application commits sequence metadata ----
+    *inv.metrics = TqKvAppendMetrics{};
+    inv.metrics->logical_append_bytes =
+        static_cast<uint64_t>(inv.rows) * inv.kv_heads * 2 *
+        (static_cast<uint64_t>(b.packed_token_bytes) + b.metadata_token_bytes);
+    ++g_counters.htp_append_calls;
+    const uint64_t elapsed = ns_since(append_started);
+    g_counters.append_total_ns += elapsed;
+    if (inv.collect_performance != 0) inv.metrics->append_ns = elapsed;
+    return TQ_STATUS_OK;
+  } catch (const std::bad_alloc&) {
+    return reject(invocation, "out of memory");
+  } catch (const std::exception& error) {
+    return reject(invocation, error.what());
+  } catch (...) {
+    return reject(invocation, "unknown HTP KV append failure");
+  }
+}

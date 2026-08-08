@@ -684,6 +684,74 @@ std::array<uint8_t, 32> parse_abi_id(const std::string& text) {
   return result;
 }
 
+// ---- rpcmem/ION backing for the application-owned KV allocation -------------
+// The HTP KV-append adapter registers the allocation with QnnMem via
+// QnnMemHtp_Descriptor_t{QNN_HTP_MEM_SHARED_BUFFER, fd, offset}, which requires
+// rpcmem/ION memory; a file-backed mmap has no rpcmem fd and is rejected.  The
+// helpers below are self-contained (dlopen at first use) so every build of this
+// translation unit compiles without libcdsprpc present; requesting rpcmem
+// backing on a host without it fails closed.
+enum class KvBacking { kFile, kRpcmem };
+
+using KvRpcAllocFn = void* (*)(int, uint32_t, int);
+using KvRpcFreeFn = void (*)(void*);
+using KvRpcToFdFn = int (*)(void*);
+constexpr int kKvRpcHeapSystem = 25;   // RPCMEM_HEAP_ID_SYSTEM
+constexpr uint32_t kKvRpcFlags = 1;    // RPCMEM_DEFAULT_FLAGS
+
+void* g_kv_rpc_library = nullptr;
+KvRpcAllocFn g_kv_rpc_alloc = nullptr;
+KvRpcFreeFn g_kv_rpc_free = nullptr;
+KvRpcToFdFn g_kv_rpc_to_fd = nullptr;
+
+bool ensure_kv_rpcmem() {
+  if (g_kv_rpc_library == nullptr) {
+    g_kv_rpc_library = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+    if (g_kv_rpc_library == nullptr) return false;
+    g_kv_rpc_alloc = reinterpret_cast<KvRpcAllocFn>(
+        dlsym(g_kv_rpc_library, "rpcmem_alloc"));
+    g_kv_rpc_free = reinterpret_cast<KvRpcFreeFn>(
+        dlsym(g_kv_rpc_library, "rpcmem_free"));
+    g_kv_rpc_to_fd = reinterpret_cast<KvRpcToFdFn>(
+        dlsym(g_kv_rpc_library, "rpcmem_to_fd"));
+  }
+  return g_kv_rpc_alloc != nullptr && g_kv_rpc_free != nullptr &&
+         g_kv_rpc_to_fd != nullptr;
+}
+
+// Post-run snapshot of an rpcmem-backed KV allocation.  This is explicitly a
+// verification artifact written once after execution completes -- it is not
+// runtime staging, and nothing reads it during the run.
+void write_kv_snapshot(const std::string& path, const uint8_t* data,
+                       size_t bytes) {
+  const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                      0600);
+  if (fd < 0) {
+    fail("cannot create KV snapshot " + path + ": " + std::strerror(errno));
+  }
+  size_t written = 0;
+  while (written < bytes) {
+    const ssize_t chunk = write(fd, data + written, bytes - written);
+    if (chunk < 0) {
+      if (errno == EINTR) continue;
+      const int write_error = errno;
+      close(fd);
+      fail("cannot write KV snapshot " + path + ": " +
+           std::strerror(write_error));
+    }
+    written += static_cast<size_t>(chunk);
+  }
+  if (fsync(fd) != 0) {
+    const int sync_error = errno;
+    close(fd);
+    fail("cannot persist KV snapshot " + path + ": " +
+         std::strerror(sync_error));
+  }
+  if (close(fd) != 0) {
+    fail("cannot close KV snapshot " + path + ": " + std::strerror(errno));
+  }
+}
+
 int sync_mapping(void* address, size_t bytes, int flags) {
   int result = 0;
   do {
@@ -695,11 +763,43 @@ int sync_mapping(void* address, size_t bytes, int flags) {
 class MappedKvCache {
  public:
   MappedKvCache(const std::string& path, uint32_t layers, uint32_t heads, uint32_t head_dim,
-                uint32_t max_tokens, const std::array<uint8_t, 32>& abi_id)
-      : path_(path), geometry_(cache_geometry(layers, heads, head_dim, max_tokens)) {
+                uint32_t max_tokens, const std::array<uint8_t, 32>& abi_id,
+                KvBacking backing = KvBacking::kFile)
+      : path_(path), geometry_(cache_geometry(layers, heads, head_dim, max_tokens)),
+        backing_(backing) {
     const uint16_t endian_probe = 1;
     if (*reinterpret_cast<const uint8_t*>(&endian_probe) != 1) {
       fail("device KV ABI requires a little-endian CPU");
+    }
+    if (backing_ == KvBacking::kRpcmem) {
+      // Application-owned rpcmem/ION allocation: same layout, same header and
+      // sequence metadata, but registerable with the HTP via its rpcmem fd.
+      // Always freshly created; durability is a post-run snapshot, not msync.
+      if (!ensure_kv_rpcmem()) {
+        fail("rpcmem KV backing requires libcdsprpc.so (rpcmem_alloc)");
+      }
+      if (geometry_.total_bytes >
+          static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        fail("KV cache exceeds the rpcmem allocation limit");
+      }
+      bytes_ = static_cast<size_t>(geometry_.total_bytes);
+      mapping_ = static_cast<uint8_t*>(g_kv_rpc_alloc(
+          kKvRpcHeapSystem, kKvRpcFlags, static_cast<int>(bytes_)));
+      if (mapping_ == nullptr) fail("rpcmem_alloc failed for the KV cache");
+      try {
+        if (reinterpret_cast<uintptr_t>(mapping_) % kCacheAlignment != 0) {
+          fail("rpcmem KV base is not 64-byte aligned");
+        }
+        const int rpc_fd = g_kv_rpc_to_fd(mapping_);
+        if (rpc_fd < 0) fail("rpcmem_to_fd failed for the KV cache");
+        inode_ = static_cast<uint64_t>(rpc_fd);
+        initialize(layers, heads, head_dim, max_tokens, abi_id);
+        validate(layers, heads, head_dim, max_tokens, abi_id);
+      } catch (...) {
+        release();
+        throw;
+      }
+      return;
     }
     fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd_ < 0) fail("cannot open cache " + path + ": " + std::strerror(errno));
@@ -787,10 +887,14 @@ class MappedKvCache {
   }
 
   void flush() {
+    if (backing_ == KvBacking::kRpcmem) return;   // durability is the snapshot
     if (sync_mapping(mapping_, bytes_, MS_SYNC) != 0) {
       fail("failed flushing full-model KV cache: " + std::string(std::strerror(errno)));
     }
   }
+
+  KvBacking backing() const { return backing_; }
+  const uint8_t* data() const { return mapping_; }
 
  private:
   CacheHeader* header() { return reinterpret_cast<CacheHeader*>(mapping_); }
@@ -837,10 +941,12 @@ class MappedKvCache {
     value.total_bytes = geometry_.total_bytes;
     std::memcpy(value.abi_id, abi_id.data(), abi_id.size());
     std::memcpy(mapping_, &value, sizeof(value));
-    const size_t metadata_bytes = static_cast<size_t>(geometry_.key_indices_offset);
-    if (sync_mapping(mapping_, metadata_bytes, MS_SYNC) != 0) {
-      fail("failed to initialize full-model KV metadata: " +
-           std::string(std::strerror(errno)));
+    if (backing_ == KvBacking::kFile) {
+      const size_t metadata_bytes = static_cast<size_t>(geometry_.key_indices_offset);
+      if (sync_mapping(mapping_, metadata_bytes, MS_SYNC) != 0) {
+        fail("failed to initialize full-model KV metadata: " +
+             std::string(std::strerror(errno)));
+      }
     }
   }
 
@@ -886,7 +992,11 @@ class MappedKvCache {
 
   void release() noexcept {
     if (mapping_ != nullptr) {
-      munmap(mapping_, bytes_);
+      if (backing_ == KvBacking::kRpcmem) {
+        if (g_kv_rpc_free != nullptr) g_kv_rpc_free(mapping_);
+      } else {
+        munmap(mapping_, bytes_);
+      }
       mapping_ = nullptr;
     }
     if (fd_ >= 0) {
@@ -898,6 +1008,7 @@ class MappedKvCache {
 
   std::string path_;
   CacheGeometry geometry_;
+  KvBacking backing_ = KvBacking::kFile;
   int fd_ = -1;
   uint8_t* mapping_ = nullptr;
   size_t bytes_ = 0;
@@ -909,12 +1020,41 @@ class MappedFp16KvCache {
  public:
   MappedFp16KvCache(const std::string& path, uint32_t layers, uint32_t heads,
                     uint32_t head_dim, uint32_t max_tokens,
-                    const std::array<uint8_t, 32>& abi_id)
+                    const std::array<uint8_t, 32>& abi_id,
+                    KvBacking backing = KvBacking::kFile)
       : path_(path),
-        geometry_(fp16_cache_geometry(layers, heads, head_dim, max_tokens)) {
+        geometry_(fp16_cache_geometry(layers, heads, head_dim, max_tokens)),
+        backing_(backing) {
     const uint16_t endian_probe = 1;
     if (*reinterpret_cast<const uint8_t*>(&endian_probe) != 1) {
       fail("FP16 device KV ABI requires a little-endian CPU");
+    }
+    if (backing_ == KvBacking::kRpcmem) {
+      if (!ensure_kv_rpcmem()) {
+        fail("rpcmem KV backing requires libcdsprpc.so (rpcmem_alloc)");
+      }
+      if (geometry_.total_bytes >
+          static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        fail("FP16 KV cache exceeds the rpcmem allocation limit");
+      }
+      bytes_ = static_cast<size_t>(geometry_.total_bytes);
+      mapping_ = static_cast<uint8_t*>(g_kv_rpc_alloc(
+          kKvRpcHeapSystem, kKvRpcFlags, static_cast<int>(bytes_)));
+      if (mapping_ == nullptr) fail("rpcmem_alloc failed for the FP16 KV cache");
+      try {
+        if (reinterpret_cast<uintptr_t>(mapping_) % kCacheAlignment != 0) {
+          fail("rpcmem FP16 KV base is not 64-byte aligned");
+        }
+        const int rpc_fd = g_kv_rpc_to_fd(mapping_);
+        if (rpc_fd < 0) fail("rpcmem_to_fd failed for the FP16 KV cache");
+        inode_ = static_cast<uint64_t>(rpc_fd);
+        initialize(layers, heads, head_dim, max_tokens, abi_id);
+        validate(layers, heads, head_dim, max_tokens, abi_id);
+      } catch (...) {
+        release();
+        throw;
+      }
+      return;
     }
     fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd_ < 0) fail("cannot open FP16 cache " + path + ": " + std::strerror(errno));
@@ -999,10 +1139,14 @@ class MappedFp16KvCache {
   }
 
   void flush() {
+    if (backing_ == KvBacking::kRpcmem) return;   // durability is the snapshot
     if (sync_mapping(mapping_, bytes_, MS_SYNC) != 0) {
       fail("failed flushing FP16 KV cache: " + std::string(std::strerror(errno)));
     }
   }
+
+  KvBacking backing() const { return backing_; }
+  const uint8_t* data() const { return mapping_; }
 
  private:
   CacheHeader* header() { return reinterpret_cast<CacheHeader*>(mapping_); }
@@ -1046,10 +1190,12 @@ class MappedFp16KvCache {
     value.total_bytes = geometry_.total_bytes;
     std::memcpy(value.abi_id, abi_id.data(), abi_id.size());
     std::memcpy(mapping_, &value, sizeof(value));
-    const size_t metadata_bytes = static_cast<size_t>(geometry_.key_indices_offset);
-    if (sync_mapping(mapping_, metadata_bytes, MS_SYNC) != 0) {
-      fail("failed initializing FP16 KV metadata: " +
-           std::string(std::strerror(errno)));
+    if (backing_ == KvBacking::kFile) {
+      const size_t metadata_bytes = static_cast<size_t>(geometry_.key_indices_offset);
+      if (sync_mapping(mapping_, metadata_bytes, MS_SYNC) != 0) {
+        fail("failed initializing FP16 KV metadata: " +
+             std::string(std::strerror(errno)));
+      }
     }
   }
 
@@ -1093,7 +1239,11 @@ class MappedFp16KvCache {
 
   void release() noexcept {
     if (mapping_ != nullptr) {
-      munmap(mapping_, bytes_);
+      if (backing_ == KvBacking::kRpcmem) {
+        if (g_kv_rpc_free != nullptr) g_kv_rpc_free(mapping_);
+      } else {
+        munmap(mapping_, bytes_);
+      }
       mapping_ = nullptr;
     }
     if (fd_ >= 0) {
@@ -1105,6 +1255,7 @@ class MappedFp16KvCache {
 
   std::string path_;
   CacheGeometry geometry_;
+  KvBacking backing_ = KvBacking::kFile;
   int fd_ = -1;
   uint8_t* mapping_ = nullptr;
   size_t bytes_ = 0;
@@ -1123,14 +1274,21 @@ class KvCacheStore {
   virtual size_t logical_vector_bytes() const = 0;
   virtual TqKvBufferDescriptor buffer_descriptor() = 0;
   virtual void flush() = 0;
+  // Whether msync durability applies (file backing).  rpcmem backing persists
+  // through the explicit post-run snapshot instead.
+  virtual bool durable_sync() const = 0;
+  virtual KvBacking backing() const = 0;
+  // Post-run verification snapshot of the whole allocation (rpcmem backing).
+  virtual void snapshot_to(const std::string& path) const = 0;
 };
 
 class TurboQuantKvStore final : public KvCacheStore {
  public:
   TurboQuantKvStore(const std::string& path, uint32_t layers, uint32_t heads,
                     uint32_t head_dim, uint32_t max_tokens,
-                    const std::array<uint8_t, 32>& abi_id)
-      : cache_(path, layers, heads, head_dim, max_tokens, abi_id) {}
+                    const std::array<uint8_t, 32>& abi_id,
+                    KvBacking backing = KvBacking::kFile)
+      : cache_(path, layers, heads, head_dim, max_tokens, abi_id, backing) {}
 
   const char* mode() const override { return "tq4-lm-wht"; }
   uint32_t sequence(size_t layer) const override { return cache_.sequence(layer); }
@@ -1142,6 +1300,11 @@ class TurboQuantKvStore final : public KvCacheStore {
   }
   TqKvBufferDescriptor buffer_descriptor() override { return cache_.descriptor(); }
   void flush() override { cache_.flush(); }
+  bool durable_sync() const override { return cache_.backing() == KvBacking::kFile; }
+  KvBacking backing() const override { return cache_.backing(); }
+  void snapshot_to(const std::string& path) const override {
+    write_kv_snapshot(path, cache_.data(), cache_.bytes());
+  }
 
  private:
   MappedKvCache cache_;
@@ -1151,8 +1314,9 @@ class Fp16KvStore final : public KvCacheStore {
  public:
   Fp16KvStore(const std::string& path, uint32_t layers, uint32_t heads,
               uint32_t head_dim, uint32_t max_tokens,
-              const std::array<uint8_t, 32>& abi_id)
-      : cache_(path, layers, heads, head_dim, max_tokens, abi_id) {}
+              const std::array<uint8_t, 32>& abi_id,
+              KvBacking backing = KvBacking::kFile)
+      : cache_(path, layers, heads, head_dim, max_tokens, abi_id, backing) {}
 
   const char* mode() const override { return "fp16"; }
   uint32_t sequence(size_t layer) const override { return cache_.sequence(layer); }
@@ -1164,10 +1328,44 @@ class Fp16KvStore final : public KvCacheStore {
   }
   TqKvBufferDescriptor buffer_descriptor() override { return cache_.descriptor(); }
   void flush() override { cache_.flush(); }
+  bool durable_sync() const override { return cache_.backing() == KvBacking::kFile; }
+  KvBacking backing() const override { return cache_.backing(); }
+  void snapshot_to(const std::string& path) const override {
+    write_kv_snapshot(path, cache_.data(), cache_.bytes());
+  }
 
  private:
   MappedFp16KvCache cache_;
 };
+
+#ifdef TQ_WITH_HTP_APPEND
+// Production HTP KV-append adapter (device/tq_kv_append_htp.cpp).  Linked only
+// into builds that define TQ_WITH_HTP_APPEND so the Phase-3B/3C probe builds,
+// which compile this translation unit standalone, stay unchanged.
+extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation* invocation);
+extern "C" uint32_t tq_kv_append_htp_configure(const char*, const char*,
+                                               const char*, const char*,
+                                               const char*, const char*,
+                                               const char*);
+extern "C" uint32_t tq_kv_append_htp_prepare(uint64_t, uint32_t, uint32_t,
+                                             uint32_t, char*, uint64_t);
+extern "C" void tq_kv_append_htp_counters(uint64_t*, uint64_t*, uint64_t*,
+                                          uint64_t*, uint64_t*, uint64_t*,
+                                          uint64_t*, uint64_t*);
+extern "C" void tq_kv_append_htp_timings(uint64_t*, uint64_t*, uint64_t*);
+extern "C" void tq_kv_append_htp_reset_counters(void);
+extern "C" void tq_kv_append_htp_sessions(uint64_t*);
+extern "C" void tq_kv_append_htp_shutdown(void);
+
+// RAII: the adapter's QNN session is torn down on every exit path, including
+// failures thrown out of the run loop.
+struct HtpAppendAdapterGuard {
+  bool active = false;
+  ~HtpAppendAdapterGuard() {
+    if (active) tq_kv_append_htp_shutdown();
+  }
+};
+#endif  // TQ_WITH_HTP_APPEND
 
 void head_norm_rope(std::vector<float>* states, size_t rows, size_t heads,
                     size_t head_dim, const std::vector<float>& norm_weight,
@@ -1658,7 +1856,8 @@ std::vector<float> tq_load_vector_cpu(
 }
 
 void tq_commit_application_buffer(const TqKvBufferDescriptor& buffer,
-                                  size_t layer, uint32_t committed_tokens) {
+                                  size_t layer, uint32_t committed_tokens,
+                                  bool durable_sync = true) {
   validate_tq_kv_buffer_descriptor(buffer);
   if (layer >= buffer.num_layers || committed_tokens > buffer.max_tokens) {
     fail("application KV commit exceeds its buffer geometry");
@@ -1668,7 +1867,7 @@ void tq_commit_application_buffer(const TqKvBufferDescriptor& buffer,
     fail("application KV commit cannot move backwards");
   }
 
-  if (buffer.encoding == TQ_KV_ENCODING_TURBOQUANT4) {
+  if (durable_sync && buffer.encoding == TQ_KV_ENCODING_TURBOQUANT4) {
     if (sync_mapping(buffer.allocation_base,
                      static_cast<size_t>(buffer.allocation_bytes), MS_SYNC) != 0) {
       fail("failed to persist full-model KV payload: " +
@@ -1686,7 +1885,7 @@ void tq_commit_application_buffer(const TqKvBufferDescriptor& buffer,
   state->generation = next;
   state->committed_tokens = committed_tokens;
 
-  if (buffer.encoding == TQ_KV_ENCODING_TURBOQUANT4) {
+  if (durable_sync && buffer.encoding == TQ_KV_ENCODING_TURBOQUANT4) {
     const size_t metadata_bytes =
         static_cast<size_t>(buffer.packed_k_offset);
     if (sync_mapping(buffer.allocation_base, metadata_bytes, MS_SYNC) != 0) {
@@ -1708,7 +1907,12 @@ void tq_commit_application_buffer(const TqKvBufferDescriptor& buffer,
   }
 }
 
-void tq_kv_append_cpu_impl(const TqKvAppendInvocation& invocation) {
+// Single source of truth for KV-append invocation validation. Both the CPU
+// kernel below and the HTP adapter (device/tq_kv_append_htp.cpp, through the
+// tq_kv_append_validate entry point) run exactly these checks, so the two
+// backends cannot drift apart. Messages are unchanged from the original CPU
+// implementation so existing log consumers keep matching.
+void tq_validate_kv_append_invocation(const TqKvAppendInvocation& invocation) {
   if (invocation.kv_buffer == nullptr || invocation.metrics == nullptr ||
       invocation.k_new.data == nullptr || invocation.v_new.data == nullptr ||
       invocation.rows == 0 || invocation.collect_performance > 1) {
@@ -1740,6 +1944,11 @@ void tq_kv_append_cpu_impl(const TqKvAppendInvocation& invocation) {
     validate_tq_transform(invocation.k_transform, invocation.head_dim);
     validate_tq_transform(invocation.v_transform, invocation.head_dim);
   }
+}
+
+void tq_kv_append_cpu_impl(const TqKvAppendInvocation& invocation) {
+  tq_validate_kv_append_invocation(invocation);
+  const TqKvBufferDescriptor& buffer = *invocation.kv_buffer;
 
   *invocation.metrics = TqKvAppendMetrics{};
   PerformanceTimePoint append_started{};
@@ -2583,6 +2792,7 @@ class QnnRuntime {
   size_t graph_count() const { return graph_count_; }
   size_t execute_count() const { return execute_count_; }
   const A16Saturation& saturation_stats() const { return saturation_; }
+
   const QnnPerformance& performance_stats() const { return performance_stats_; }
 
  private:
@@ -2834,6 +3044,13 @@ struct RunnerOptions {
   std::string cache_path;
   bool dump_intermediates = false;
   bool performance = false;
+  // Phase-3D: which backend executes TQ_KV_APPEND.  Attention is always the
+  // CPU kernel; both backends write the same application-owned allocation.
+  std::string kv_append_backend = "cpu";
+  std::string kv_append_adapter_dir;
+  // Negative-control override: "file" forces a file-backed store even under
+  // the HTP backend, which the adapter must reject (not rpcmem/ION).
+  std::string kv_store = "auto";
 };
 
 size_t parse_size_option(const std::string& text, const std::string& name) {
@@ -2871,9 +3088,35 @@ RunnerOptions read_runner_options(const CliArgs& args) {
     if (value != "0" && value != "1") fail("--performance must be 0 or 1");
     result.performance = value == "1";
   }
+  if (args.count("kv-append-backend") != 0) {
+    result.kv_append_backend = args.at("kv-append-backend");
+  }
+  if (args.count("kv-append-adapter-dir") != 0) {
+    result.kv_append_adapter_dir = args.at("kv-append-adapter-dir");
+  }
+  if (args.count("kv-store") != 0) result.kv_store = args.at("kv-store");
   if (result.kv_mode != "fp16" && result.kv_mode != "tq4-lm-wht") {
     fail("--kv-mode must be fp16 or tq4-lm-wht");
   }
+  if (result.kv_append_backend != "cpu" && result.kv_append_backend != "htp") {
+    fail("--kv-append-backend must be cpu or htp");
+  }
+  if (result.kv_store != "auto" && result.kv_store != "file" &&
+      result.kv_store != "rpcmem") {
+    fail("--kv-store must be auto, file or rpcmem");
+  }
+  if (result.kv_append_backend == "htp" && result.kv_append_adapter_dir.empty()) {
+    fail("--kv-append-backend htp requires --kv-append-adapter-dir");
+  }
+  if (result.kv_append_backend == "cpu" && !result.kv_append_adapter_dir.empty()) {
+    fail("--kv-append-adapter-dir requires --kv-append-backend htp");
+  }
+#ifndef TQ_WITH_HTP_APPEND
+  if (result.kv_append_backend == "htp") {
+    fail("this build does not include the HTP KV append backend "
+         "(compile with -DTQ_WITH_HTP_APPEND and device/tq_kv_append_htp.cpp)");
+  }
+#endif
   if (result.token_mode != "teacher" && result.token_mode != "greedy") {
     fail("--token-mode must be teacher or greedy");
   }
@@ -3192,7 +3435,85 @@ class FullModelRunner {
                 << " total_ns=" << model_load_total_ns << " pid=" << getpid() << '\n';
     }
 
+#ifdef TQ_WITH_HTP_APPEND
+    HtpAppendAdapterGuard adapter_guard;
+    if (options_.kv_append_backend == "htp") {
+      // One configure for the whole run; the guard shuts the adapter down on
+      // every exit path.  The adapter reuses one QNN session per allocation
+      // identity, verified by the sessions counter at the end of the run.
+      const std::string& adapter_dir = options_.kv_append_adapter_dir;
+      const std::string arm_pkg = adapter_dir + "/libOpPkgExample_arm.so";
+      // The prefill append model is row-shape specific (its token dimension is
+      // baked in), so it is selected by the row count this profile actually
+      // issues: chunk_size for chunk_ppl_128, prefill_tokens otherwise.
+      const std::string prefill_rows = std::to_string(
+          chunk_ppl_mode() ? config_.chunk_size : config_.prefill_tokens);
+      const std::string fp16_decode = adapter_dir + "/libqnn_tqkv_decode.so";
+      const std::string fp16_prefill =
+          adapter_dir + "/libqnn_tqkv_prefill_r" + prefill_rows + ".so";
+      const std::string tq4_decode = adapter_dir + "/libqnn_tq4_decode.so";
+      const std::string tq4_prefill =
+          adapter_dir + "/libqnn_tq4_prefill_r" + prefill_rows + ".so";
+      // The adapter owns a SECOND backend handle from the same (single)
+      // libQnnHtp.so, with its own op-package registrations and context.
+      // device/tq_two_backend_probe.cpp proves on hardware that this coexists
+      // with all eight resident Phase-2 contexts in both creation orders, so
+      // the prebuilt contexts are NOT regenerated.  The V81 skel is resolved by
+      // basename through ADSP_LIBRARY_PATH, which the device script extends
+      // with the adapter directory.
+      if (tq_kv_append_htp_configure(
+              backend_path_.c_str(), arm_pkg.c_str(),
+              "libOpPkgExample_v81skel.so", fp16_decode.c_str(),
+              fp16_prefill.c_str(), tq4_decode.c_str(),
+              tq4_prefill.c_str()) != TQ_STATUS_OK) {
+        fail("HTP KV append adapter configuration failed");
+      }
+      adapter_guard.active = true;
+      tq_kv_append_htp_reset_counters();
+      std::cout << "KV_APPEND_ADAPTER_READY backend=htp adapter_dir="
+                << adapter_dir << " v81_package=libOpPkgExample_v81skel.so"
+                << " pid=" << getpid() << '\n';
+    }
+#endif  // TQ_WITH_HTP_APPEND
     std::unique_ptr<KvCacheStore> cache = make_cache();
+    kv_durable_sync_ = cache->durable_sync();
+#ifdef TQ_WITH_HTP_APPEND
+    if (options_.kv_append_backend == "htp") {
+      // Build the adapter's backend, context, graph and persistent input
+      // buffers NOW -- before the decode loop runs a single linear graph.
+      // Creating the second backend after HTP execution has started fails at
+      // QnnContext_create; device/tq_two_backend_probe.cpp shows the
+      // pre-execution order is the one that works.
+      const TqKvBufferDescriptor prepare_buffer = cache->buffer_descriptor();
+      // Every append row shape this run will issue must have its graph and
+      // input buffers built now, while no linear graph has executed yet.
+      std::vector<size_t> prepare_rows;
+      if (chunk_ppl_mode()) {
+        prepare_rows.push_back(config_.chunk_size);
+      } else {
+        prepare_rows.push_back(config_.prefill_tokens);
+        if (decode_steps_ != 0) prepare_rows.push_back(1);
+      }
+      for (const size_t rows : prepare_rows) {
+        if (rows == 0) fail("HTP KV append preparation got an empty row shape");
+        std::array<char, 512> prepare_error{};
+        const uint32_t prepare_status = tq_kv_append_htp_prepare(
+            prepare_buffer.allocation_identity, prepare_buffer.encoding,
+            static_cast<uint32_t>(rows),
+            static_cast<uint32_t>(config_.head_dim), prepare_error.data(),
+            prepare_error.size());
+        if (prepare_status != TQ_STATUS_OK) {
+          fail("HTP KV append adapter preparation failed (rows=" +
+               std::to_string(rows) + "): " + std::string(prepare_error.data()));
+        }
+        std::cout << "KV_APPEND_ADAPTER_PREPARED backend=htp encoding="
+                  << prepare_buffer.encoding << " rows=" << rows
+                  << " head_dim=" << config_.head_dim << " allocation_identity="
+                  << prepare_buffer.allocation_identity << " pid=" << getpid()
+                  << '\n';
+      }
+    }
+#endif  // TQ_WITH_HTP_APPEND
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       if (cache->sequence(layer) != 0) {
         fail("full-model run requires a fresh zero-length KV cache; remove cache-path");
@@ -3217,8 +3538,11 @@ class FullModelRunner {
     }
     std::cout << "TQ_CUSTOM_OP_ABI identity=" << kExpectedKvAttentionAbi
               << " version=" << TQ_CUSTOM_OP_API_VERSION
-              << " semantics=current_packed append_backend=cpu"
+              << " semantics=current_packed append_backend="
+              << options_.kv_append_backend
               << " attention_backend=cpu single_allocation=1"
+              << " kv_backing="
+              << (cache->backing() == KvBacking::kRpcmem ? "rpcmem" : "file")
               << " allocation_identity="
               << initial_kv_buffer.allocation_identity << " pid=" << getpid()
               << '\n';
@@ -3340,6 +3664,15 @@ class FullModelRunner {
 
     const PerformanceTimePoint flush_started = PerformanceClock::now();
     cache->flush();
+    if (cache->backing() == KvBacking::kRpcmem) {
+      // Post-run verification snapshot: written once after execution, clearly
+      // separated from runtime staging (which stays at zero copies).  It makes
+      // the rpcmem allocation pullable/hashable exactly like the file store.
+      cache->snapshot_to(cache_path_);
+      std::cout << "KV_POST_RUN_SNAPSHOT path=" << cache_path_relative_
+                << " bytes=" << cache->bytes()
+                << " runtime_staging_copies=0 pid=" << getpid() << '\n';
+    }
     const PerformanceTimePoint flush_finished = PerformanceClock::now();
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       if (cache->sequence(layer) != final_tokens) {
@@ -3348,6 +3681,77 @@ class FullModelRunner {
     }
     if (runtime.execute_count() != expected_executes) {
       fail("HTP graph execution count mismatch");
+    }
+    // ---- Phase-3D KV append backend evidence (fail-closed) ----------------
+    const uint64_t appends_expected = kv_append_stats_.cpu_append_calls +
+                                      kv_append_stats_.htp_append_calls;
+    if (kv_append_stats_.cpu_attention_calls != appends_expected) {
+      fail("CPU attention call count differs from KV append call count");
+    }
+    if (options_.kv_append_backend == "htp") {
+#ifdef TQ_WITH_HTP_APPEND
+      if (kv_append_stats_.cpu_append_calls != 0) {
+        fail("HTP append backend fell back to the CPU kernel");
+      }
+      uint64_t adapter_calls = 0, adapter_executes = 0, adapter_input_copies = 0;
+      uint64_t adapter_input_copy_bytes = 0, adapter_staging = 0;
+      uint64_t adapter_persistent_regs = 0, adapter_transient_regs = 0;
+      uint64_t adapter_rejected = 0, adapter_sessions = 0;
+      tq_kv_append_htp_counters(&adapter_calls, &adapter_executes,
+                                &adapter_input_copies, &adapter_input_copy_bytes,
+                                &adapter_staging, &adapter_persistent_regs,
+                                &adapter_transient_regs, &adapter_rejected);
+      tq_kv_append_htp_sessions(&adapter_sessions);
+      const uint64_t expected_executes_htp = checked_mul_u64(
+          kv_append_stats_.htp_append_calls,
+          checked_mul_u64(static_cast<uint64_t>(config_.kv_heads), UINT64_C(2),
+                          "adapter executes per append"),
+          "expected adapter graph executes");
+      if (adapter_calls != kv_append_stats_.htp_append_calls ||
+          adapter_executes != expected_executes_htp || adapter_staging != 0 ||
+          adapter_rejected != 0 || adapter_sessions != 1) {
+        fail("HTP KV append adapter counters do not match the executed schedule");
+      }
+      uint64_t adapter_execute_ns = 0, adapter_input_copy_ns = 0;
+      uint64_t adapter_append_total_ns = 0;
+      tq_kv_append_htp_timings(&adapter_execute_ns, &adapter_input_copy_ns,
+                               &adapter_append_total_ns);
+      std::cout << "KV_APPEND_BACKEND_SUMMARY backend=htp"
+                << " htp_append_calls=" << kv_append_stats_.htp_append_calls
+                << " cpu_append_calls=" << kv_append_stats_.cpu_append_calls
+                << " cpu_attention_calls=" << kv_append_stats_.cpu_attention_calls
+                << " adapter_graph_executes=" << adapter_executes
+                << " adapter_input_copies=" << adapter_input_copies
+                << " adapter_input_copy_bytes=" << adapter_input_copy_bytes
+                << " kv_output_staging_copies=" << adapter_staging
+                << " adapter_sessions_created=" << adapter_sessions
+                << " adapter_persistent_mem_registrations="
+                << adapter_persistent_regs
+                << " adapter_transient_mem_registrations="
+                << adapter_transient_regs
+                << " adapter_rejected_calls=" << adapter_rejected
+                << " host_fallback=0 pid=" << getpid() << '\n';
+      std::cout << "KV_APPEND_BACKEND_TIMING backend=htp"
+                << " execute_ns=" << adapter_execute_ns
+                << " input_copy_ns=" << adapter_input_copy_ns
+                << " append_total_ns=" << adapter_append_total_ns
+                << " pid=" << getpid() << '\n';
+#endif  // TQ_WITH_HTP_APPEND
+    } else {
+      if (kv_append_stats_.htp_append_calls != 0) {
+        fail("CPU append backend unexpectedly executed HTP appends");
+      }
+      std::cout << "KV_APPEND_BACKEND_SUMMARY backend=cpu"
+                << " htp_append_calls=0"
+                << " cpu_append_calls=" << kv_append_stats_.cpu_append_calls
+                << " cpu_attention_calls=" << kv_append_stats_.cpu_attention_calls
+                << " adapter_graph_executes=0 adapter_input_copies=0"
+                << " adapter_input_copy_bytes=0 kv_output_staging_copies=0"
+                << " adapter_sessions_created=0"
+                << " adapter_persistent_mem_registrations=0"
+                << " adapter_transient_mem_registrations=0"
+                << " adapter_rejected_calls=0"
+                << " host_fallback=0 pid=" << getpid() << '\n';
     }
     if (require_prior_reads &&
         (read_totals_.key_vectors == 0 || read_totals_.value_vectors == 0)) {
@@ -3429,6 +3833,17 @@ class FullModelRunner {
     const auto heads = static_cast<uint32_t>(config_.kv_heads);
     const auto dimension = static_cast<uint32_t>(config_.head_dim);
     const std::array<uint8_t, 32> abi_id = parse_abi_id(config_.cache_abi_id);
+    // The HTP append backend requires an rpcmem/ION allocation the adapter can
+    // register with QnnMem.  --kv-store file overrides this as a deliberate
+    // negative control: the adapter must then reject the allocation.
+    // auto: rpcmem when the HTP backend needs it, file otherwise. Explicit
+    // file/rpcmem override it, so the CPU backend can be run on rpcmem for a
+    // backing-controlled comparison, and the HTP backend can be pointed at a
+    // file allocation as a negative control.
+    KvBacking backing = options_.kv_append_backend == "htp" ? KvBacking::kRpcmem
+                                                            : KvBacking::kFile;
+    if (options_.kv_store == "file") backing = KvBacking::kFile;
+    if (options_.kv_store == "rpcmem") backing = KvBacking::kRpcmem;
     if (options_.kv_mode == "fp16") {
       const size_t capacity =
           chunk_ppl_mode() ? config_.input_tokens
@@ -3437,14 +3852,15 @@ class FullModelRunner {
         fail("FP16 KV schedule exceeds the native ABI");
       }
       return std::make_unique<Fp16KvStore>(
-          cache_path_, layers, heads, dimension, static_cast<uint32_t>(capacity), abi_id);
+          cache_path_, layers, heads, dimension, static_cast<uint32_t>(capacity),
+          abi_id, backing);
     }
     if (config_.max_cache_tokens > std::numeric_limits<uint32_t>::max()) {
       fail("TurboQuant KV capacity exceeds the native ABI");
     }
     return std::make_unique<TurboQuantKvStore>(
         cache_path_, layers, heads, dimension,
-        static_cast<uint32_t>(config_.max_cache_tokens), abi_id);
+        static_cast<uint32_t>(config_.max_cache_tokens), abi_id, backing);
   }
 
   void load_resident_assets() {
@@ -3662,9 +4078,22 @@ class FullModelRunner {
       append_invocation.metrics = &append_metrics;
       append_invocation.error_message = append_error.data();
       append_invocation.error_message_bytes = append_error.size();
-      const uint32_t append_status = kv_append_kernel_(&append_invocation);
+      uint32_t append_status = TQ_STATUS_EXECUTION_ERROR;
+      if (options_.kv_append_backend == "htp") {
+#ifdef TQ_WITH_HTP_APPEND
+        append_status = tq_kv_append_htp(&append_invocation);
+        ++kv_append_stats_.htp_append_calls;
+#else
+        fail("HTP KV append requested from a build without the adapter");
+#endif
+      } else {
+        append_status = kv_append_kernel_(&append_invocation);
+        ++kv_append_stats_.cpu_append_calls;
+      }
       if (append_status != TQ_STATUS_OK) {
-        fail("TQ_KV_APPEND_CPU failed: " + std::string(append_error.data()));
+        // Fail closed: no CPU fallback, no attention, no metadata commit.
+        fail("TQ_KV_APPEND failed (backend=" + options_.kv_append_backend +
+             "): " + std::string(append_error.data()));
       }
       if (tq_kv_layer_metadata(kv_buffer)[layer].committed_tokens !=
           position_u32) {
@@ -3697,6 +4126,7 @@ class FullModelRunner {
       attention_invocation.error_message_bytes = attention_error.size();
       const uint32_t attention_status =
           decode_attention_kernel_(&attention_invocation);
+      ++kv_append_stats_.cpu_attention_calls;
       if (attention_status != TQ_STATUS_OK) {
         fail("TQ_DECODE_ATTENTION_CPU failed: " +
              std::string(attention_error.data()));
@@ -3708,7 +4138,8 @@ class FullModelRunner {
 
       PerformanceTimePoint commit_started{};
       if (options_.performance) commit_started = PerformanceClock::now();
-      tq_commit_application_buffer(kv_buffer, layer, sequence_length);
+      tq_commit_application_buffer(kv_buffer, layer, sequence_length,
+                                   kv_durable_sync_);
       uint64_t commit_ns = 0;
       PerformanceTimePoint attention_finished{};
       if (options_.performance) {
@@ -3925,6 +4356,15 @@ class FullModelRunner {
   TqKvAppendKernel kv_append_kernel_ = &tq_kv_append_cpu;
   TqDecodeAttentionKernel decode_attention_kernel_ =
       &tq_decode_attention_cpu;
+  // Phase-3D backend evidence: which kernel executed every append, and that
+  // attention stayed on the CPU.  Checked fail-closed at the end of the run.
+  struct KvAppendBackendStats {
+    uint64_t cpu_append_calls = 0;
+    uint64_t htp_append_calls = 0;
+    uint64_t cpu_attention_calls = 0;
+  };
+  KvAppendBackendStats kv_append_stats_;
+  bool kv_durable_sync_ = true;
 };
 
 void usage() {
@@ -3934,7 +4374,8 @@ void usage() {
                "[--decode-steps N] [--chunk-size 128] [--input-ids PATH] "
                "[--output-dir RELATIVE] "
                "[--cache-path RELATIVE] [--dump-intermediates 0|1] "
-               "[--performance 0|1]\n";
+               "[--performance 0|1] [--kv-append-backend cpu|htp] "
+               "[--kv-append-adapter-dir DIR] [--kv-store auto|file|rpcmem]\n";
 }
 
 }  // namespace
@@ -3973,6 +4414,32 @@ extern "C" uint32_t tq_kv_append_cpu(
                        invocation->error_message_bytes,
                        "unknown CPU KV append failure");
     return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+// Validation-only entry point shared with the HTP adapter. It performs exactly
+// the checks tq_kv_append_cpu performs before writing (descriptor, geometry,
+// element counts, committed position, capacity overflow, TQ4 transforms) and
+// writes nothing. The HTP adapter calls this first so both backends enforce one
+// contract; it returns INVALID_ARGUMENT so callers can distinguish a malformed
+// invocation from an execution failure.
+extern "C" uint32_t tq_kv_append_validate(
+    const TqKvAppendInvocation* invocation) {
+  if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
+  tq_write_abi_error(invocation->error_message, invocation->error_message_bytes,
+                     "");
+  try {
+    tq_validate_kv_append_invocation(*invocation);
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes, error.what());
+    return TQ_STATUS_INVALID_ARGUMENT;
+  } catch (...) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes,
+                       "unknown KV append validation failure");
+    return TQ_STATUS_INVALID_ARGUMENT;
   }
 }
 
@@ -4067,7 +4534,8 @@ int main(int argc, char** argv) {
     const std::unordered_set<std::string> allowed = {
         "plan",          "backend",      "system",       "kv-mode",
         "token-mode",    "decode-steps", "chunk-size",   "input-ids",    "output-dir",
-        "cache-path",    "dump-intermediates", "performance"};
+        "cache-path",    "dump-intermediates", "performance",
+        "kv-append-backend", "kv-append-adapter-dir", "kv-store"};
     for (const auto& argument : args) {
       if (allowed.find(argument.first) == allowed.end()) {
         fail("unknown CLI argument --" + argument.first);

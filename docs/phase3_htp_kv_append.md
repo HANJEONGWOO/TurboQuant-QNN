@@ -36,21 +36,33 @@ fp16 = 10.7100, tq4-lm-wht = 22.9564
 | **3B conversion primitive** — HTP fp16 conversion (built-in Cast) == CPU `float_to_half` | **PASS (hardware)** | Cast fp32→fp16: in-range byte-exact 7669/7669 (ties/denormals/negatives) |
 | **3B full op** — `TqKvAppendFp16` custom op + full-buffer parity vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0` over 524672 bytes; M=1 decode + M=16 prefill incl. capacity boundary; guards intact; NaN/Inf fail-closed; negative control + kernel match |
 | **3C** — `TqKvAppendTq4` custom op + full-buffer parity (packed + FP16 norm) vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0`; M=1 decode + M=16 prefill; random/zero/impulse/outlier/boundary; guards; NaN/Inf; negative control + kernel match |
-| **3D** — `phase2_full_model` integration, `--kv-append-backend cpu\|htp`, fail-closed completion-fence verifier, gates | not started | — |
+| **3D-A** — production `tq_kv_append_htp` adapter (both encodings) vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | 15 positive + 21 pre-execute negative + 2 mid-execute/retry cases; whole-allocation parity and 3B/3C regressions green |
+| **3D-B** — `phase2_full_model` integration, rpcmem KV store, `--kv-append-backend cpu\|htp`, 28-layer parity + PPL gate | **PASS (hardware)** | both profiles: chunk_ppl_128 (224 appends, 3584 executes) and default prefill+decode (84 appends, M=16 then M=1, 1344 executes); 0 CPU appends and 0 staging copies throughout; fp16 and tq4-lm-wht `BYTE_EXACT` in both; both PPL baselines exact; 3 fail-closed negative controls + mid-execute failure/retry proven |
 
 The 3A gates answered the genuine unknowns — **can a custom op-package load and
 execute on a production S26 CDSP, and can an HTP op write into
 application-managed KV memory that the CPU then reads without a copy?** — both
-**yes** on hardware. **3B and 3C are now complete**: the `TqKvAppendFp16` and
+**yes** on hardware. **3B and 3C are complete**: the `TqKvAppendFp16` and
 `TqKvAppendTq4` custom ops are full-buffer byte-exact vs the real
 `tq_kv_append_cpu` (FP16, and the full tq4-lm-wht packed indices + FP16 norm
-metadata), writing the correct strided KV slots in one shared allocation. **3D
-remains** (integration + gates), so Phase 3 as a whole is **substantially in
-progress, not complete.**
+metadata), writing the correct strided KV slots in one shared allocation.
+**3D-A is complete**: the production `tq_kv_append_htp` adapter is hardened and
+hardware-verified for both encodings with 21 rejected-before-execute controls
+and two partial-write/retry controls.
+**3D-B is complete for both execution profiles**: the full-model runner drives
+every KV append — 224 in a chunk128 run, 84 in a prefill+decode run — through
+the HTP adapter over one application-owned rpcmem/ION allocation, byte-exact
+against the CPU backend for both KV policies and reproducing both Phase-2
+perplexity baselines exactly. Phase 3 is therefore **complete for its stated
+scope**; what it does not cover is listed at the end of the 3D-B section.
 
-Full machine-readable receipt (SHA256s, toolchain versions, exact commands):
-`benchmarks/phase3_htp_feasibility_receipt.json`.
-Reproduce: `scripts/phase3_htp_canary.sh all`.
+Final machine-readable receipts (source/artifact SHA256s, correctness and
+performance evidence):
+`benchmarks/phase3d_kv_append_adapter_receipt.json` and
+`benchmarks/qwen3-1.7b-phase3-kv-append-final.json`. The earlier
+`benchmarks/phase3_htp_feasibility_receipt.json` is retained only as the
+historical 3A/3B checkpoint. Reproduce the adapter gate with
+`scripts/phase3_kv_append_adapter.sh all`.
 
 ---
 
@@ -195,8 +207,9 @@ HTP op wrote. There **is** a small per-head **FP32 input copy** (gathering
 not the KV read path.
 
 Not covered here (→ 3D): batched multi-slot execution (one `graphExecute` per
-slot in the harness) and wiring the op into `phase2_full_model` with a persistent
-KV memhandle and the `--kv-append-backend cpu|htp` switch.
+slot in the harness) and wiring the op into `phase2_full_model` with the
+`--kv-append-backend cpu|htp` switch. Persistent whole-plane output registration
+is a later performance optimization, not a 3B correctness claim.
 
 ## 3C — tq4-lm-wht append: `TqKvAppendTq4` + full-buffer byte parity
 
@@ -248,8 +261,309 @@ transform); the harness prints the exact count each run.
 
 Not covered here (→ 3D): the deployed per-layer signs/codebook come from the
 manifest (the harness uses deterministic valid test transforms), and integration
-into `phase2_full_model` with a persistent KV memhandle + `--kv-append-backend`
-+ completion-fence verifier + PPL gates.
+into `phase2_full_model` with `--kv-append-backend`, a completion-fence verifier
+and PPL gates. Persistent whole-plane output registration is tracked separately
+as a performance optimization.
+
+## 3D-A — production `tq_kv_append_htp` adapter
+
+`device/tq_kv_append_htp.cpp` implements the public entry point
+
+```c
+extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation* invocation);
+```
+
+It dispatches on the descriptor's encoding to the byte-exact 3B/3C kernels
+(`TqKvAppendFp16` / `TqKvAppendTq4`), writing packed payload — and, for TQ4, the
+FP16 norm metadata — in place into the application-owned rpcmem/ION KV
+allocation through `QnnMemHtp` shared-buffer memhandles at the CURRENT_PACKED
+slot offsets. It never calls `tq_kv_append_cpu`, never falls back to CPU, and
+never touches `sequence_length` / `committed_tokens` / `generation`.
+
+**One contract, no drift.** The CPU kernel's validation block was factored into
+`tq_validate_kv_append_invocation()` and exposed as
+`extern "C" tq_kv_append_validate(...)`; `tq_kv_append_cpu` now calls it and so
+does the adapter, *before* it dereferences any transform. That is why the
+negative controls below are rejected with the CPU contract's own message strings
+(`TQ_KV_APPEND_CPU exceeds KV capacity`, `TurboQuant codebook is invalid`, …)
+rather than an adapter-local approximation. On top of it the adapter adds:
+encoding support, value/transform finiteness **before** the first execute (so a
+rejected append writes nothing at all), and the rpcmem/ION backing check.
+
+**Resource safety.** Memhandles and rpcmem are RAII (`MemHandle`, `RpcBuf`), so
+every early return — including an exception — deregisters before it frees. Each
+`extern "C"` entry point has a top-level catch-all. Teardown follows the QAIRT
+header/sample rules: deregister memhandles while the context is alive → free
+their rpcmem → `QnnModel_freeGraphsInfo` → `QnnContext_free` → `dlclose` model
+libs → `QnnDevice_free` → `QnnBackend_free` → `QnnLog_free` → `dlclose` backend.
+
+**What is actually persistent** (stated precisely, because it is easy to
+overclaim): a `Session`, keyed by KV allocation identity, persistently owns the
+QNN backend, device, context, op-package registration, the composed+finalized
+graphs, and the FP32 **input** rpcmem buffers with their memhandles. The KV
+**output slot** memhandles are per-append: they are position-dependent, and
+persistent per-slot handles would mean ~458k live registrations over a
+1024-token 28-layer run. Persisting them needs a whole-plane tensor plus a
+position input — a separate change, not claimed here. No QNN handle, memhandle,
+fd or pointer is ever stored in the KV header.
+
+Verified on S26 (`scripts/phase3_kv_append_adapter.sh all`, exit 0):
+
+- **15 positive** cases — fp16 and tq4, decode M=1 and prefill M=16, categories
+  random/zero/impulse, layer 0/1, position 0/5/63 and the capacity boundary,
+  plus a repeat configure/shutdown cycle. Every one: whole-allocation
+  `mismatches=0` vs the **real** `tq_kv_append_cpu`, `calls=1`,
+  `executes=kv_heads*2`, `kv_output_staging=0`.
+- **21 pre-execute negative** cases — `nan`, `bad-descriptor`, `bad-struct-version`,
+  `bad-element-count`, `bad-collect-perf`, `bad-position`, `overflow-rows`,
+  `null-metrics`, `not-rpcmem`, `missing-package`, `missing-model`,
+  `bad-transform-null`, `bad-transform-count`, `bad-codebook-unsorted`,
+  `bad-codebook-nonfinite`. Each asserts, as a real check, that the status is
+  non-OK, the **entire** KV allocation (payload + TQ4 norm metadata + header +
+  sequence metadata) is byte-identical to the pre-call snapshot, and neither
+  `htp_append_calls` nor `graph_executes` advanced.
+
+**Copy accounting.** `kv_output_staging_copies` is 0 structurally — no
+KV-output staging, no full-cache copy, no HTP→CPU copy. The FP32 **input**
+copies are real and reported, never zeroed: 16 copies / 8,192 B for fp16 decode
+M=1, 22 / 10,368 B for tq4 decode M=1 (16 per-head value gathers + 6 per-layer
+transform stages), 22 / 133,248 B for tq4 prefill M=16.
+
+**Timing (single cold run).** `execute_ns` ≈ 14.6 ms (fp16 M=1), 17.2 ms (tq4
+M=1), 32.2 ms (tq4 M=16) for the 16 per-slot executes; `input_copy_ns` is
+5.8–43.8 µs. `append_total_ns` ≈ 0.34 s is dominated by one-time session setup
+in a cold single-append process and is amortized in a real decode loop. At
+~15 ms per append × 28 layers the current one-execute-per-(head, K|V) structure
+is functional but not fast; batching heads into one execute is a deliberately
+deferred optimization.
+
+Machine-readable receipt: `benchmarks/phase3d_kv_append_adapter_receipt.json`.
+
+## 3D-B full-model integration (complete, hardware-verified)
+
+`phase2_full_model` gains `--kv-append-backend cpu|htp` (default `cpu`),
+`--kv-append-adapter-dir DIR` and the negative-control override
+`--kv-store auto|file|rpcmem`. Attention stays `tq_decode_attention_cpu` in
+both cases.
+
+* **rpcmem/ION KV store.** `MappedKvCache` / `MappedFp16KvCache` take a
+  `KvBacking` (`kFile` | `kRpcmem`). The rpcmem variant allocates the *same*
+  geometry, header, sequence metadata and offset/stride table through
+  `rpcmem_alloc`, so `packed_K`, `packed_V`, the TQ4 norm metadata and the
+  sequence metadata still share one allocation that CPU attention reads
+  directly. `allocation_identity` becomes the rpcmem fd. No second cache, no
+  full-cache copy, no HTP→CPU copy. Durability differs by construction: the
+  file store msyncs; the rpcmem store writes one explicit **post-run snapshot**
+  (`KV_POST_RUN_SNAPSHOT`), a verification artifact, not runtime staging —
+  `kv_output_staging_copies` stays 0.
+* **Adapter lifetime.** The adapter owns a *second* backend handle from the
+  same single `libQnnHtp.so`. Its backend, context, graphs and persistent input
+  buffers are built once by `tq_kv_append_htp_prepare` **before any linear graph
+  executes**, and an RAII guard shuts it down on every exit path. One session
+  serves the whole run (`adapter_sessions_created=1`).
+* **Order.** append → HTP completion → CPU attention → application metadata
+  commit. An append failure aborts before attention and before the commit;
+  there is no CPU fallback.
+
+### What the earlier "mutually exclusive" claim got wrong
+
+An earlier revision of this document concluded that op-package registration and
+`contextCreateFromBinary` were mutually exclusive on this stack. That was a
+wrong generalisation from single-backend experiments.
+`device/tq_two_backend_probe.cpp` settles it: one `dlopen` of `libQnnHtp.so`,
+**two** backend handles — A deserializing the real Phase-2 context shards, B
+registering the op packages and composing, finalizing and *executing* an append
+into rpcmem. Both creation orders return `TWO_BACKENDS_COEXIST`, including with
+all eight shards (3,461,140,744 bytes) resident.
+
+The actual cause of the `4007` failures was mundane: **the CDSP resolves an
+op-package skel relative to the process working directory**, the device script
+runs the runner from the stage root, and the skel was staged only under
+`kv_append/`. Bisected with the probe holding everything else fixed —
+`cwd=<probe dir>` → `rc=0`, `cwd=<stage root>` → `rc=4007`, while backend path,
+ARM package path, `LD_LIBRARY_PATH` and `ADSP_LIBRARY_PATH` were each proven
+irrelevant. The fix is to stage `libOpPkgExample_v81skel.so` at the stage root
+beside `libQnnHtpV81Skel.so`. No context binary regeneration was required. The
+Phase-2 model inputs remain the same bytes; the historical execution-evidence
+correction is documented under Artifact isolation below.
+
+### Measured results (real S26, Qwen3-1.7B, 1024 tokens, `chunk_size=128`)
+
+Counters, identical for both KV policies and enforced fail-closed by the runner
+*and* re-derived independently by `scripts/phase2_full_model.py`:
+
+| counter | value |
+| --- | ---: |
+| `htp_append_calls` | 224 |
+| `cpu_append_calls` | 0 |
+| `cpu_attention_calls` | 224 |
+| HTP projection/MLP/LM-head calls | 1576 |
+| `adapter_graph_executes` | 3584 |
+| `kv_output_staging_copies` | 0 |
+| `adapter_sessions_created` | 1 |
+| `host_fallback` | false |
+
+28-layer CPU↔HTP byte parity (`scripts/phase3d_compare_kv.py`, no tolerance).
+Note what the two sides actually are: the CPU-append run uses the **file-backed**
+KV store and the HTP-append run uses the **rpcmem/ION** one, because the adapter
+requires an rpcmem fd. So this compares *append backend + KV backing together*,
+not the backend in isolation. `--kv-store rpcmem` exists to run the CPU backend
+on rpcmem as well if a backing-controlled comparison is wanted; the byte-exact
+result below already bounds the combined difference at zero:
+
+| policy | allocation | planes compared | verdict |
+| --- | ---: | --- | --- |
+| `fp16` | 117,442,560 B | allocation, packed K/V, sequence metadata, 8× logits, argmax | `BYTE_EXACT` |
+| `tq4-lm-wht` | 121,112,576 B | the above **plus** norm K/V metadata planes | `BYTE_EXACT` |
+
+S26 PPL gate against the Phase-2 CPU-append baseline (same model, artifact,
+tokens and scoring protocol):
+
+| policy | CPU append | HTP append | baseline | identical |
+| --- | ---: | ---: | ---: | :---: |
+| `fp16` | 10.709991109391739 | 10.709991109391739 | 10.709991109391739 | ✔ |
+| `tq4-lm-wht` | 22.95641327949997 | 22.95641327949997 | 22.95641327949997 | ✔ |
+
+Summed NLL matches too (`2425.714126586914` and `3205.670082092285`).
+
+### Failure contract (logical commit, not byte rollback)
+
+One append issues `kv_heads*2` sequential executes, so a failure reported after
+*N* successful executes can leave exactly those *N* target slots written. That
+is deliberate — undoing it would mean copying the plane. The guarantee is
+logical:
+
+* committed sequence metadata (`committed_tokens` / `generation`) is never
+  written by the append kernel at all;
+* already-committed token regions are never touched, because writes only target
+  slots at `position >= committed_tokens`;
+* on any append failure the application runs neither attention nor the commit;
+* a retry rewrites the whole target slot range, so a completed retry is
+  byte-identical to a clean first attempt.
+
+Everything checkable before the first execute *is* checked first (descriptor,
+geometry, capacity, transforms, and value/transform finiteness), so a *rejected*
+append writes no payload at all.
+
+### Fail-closed negative controls (real device)
+
+| control | status | effect |
+| --- | --- | --- |
+| non-rpcmem allocation (`--kv-store file`) | non-OK, "KV allocation is not an rpcmem/ION buffer" | no logits; `committed_tokens=0`, `generation=0` in every layer state; no CPU fallback |
+| missing append model | non-OK, "dlopen(append model) failed" | fails in prepare, before the run starts; no cache, no outputs |
+| missing op-package skel in cwd | non-OK, `QnnContext_create failed rc=4007` | fails in prepare; no cache, no outputs (this is the regression test for the root cause above) |
+
+### Artifact isolation
+
+The Phase-2 **model inputs** are currently pristine: weights, calibration,
+DLCs, context binaries and `manifest.json` retain their baseline bytes
+(`manifest.json` SHA-256
+`32f22aa58a5a912e34e75d998e1883972bee8e712c0786eb7be1c8b7c6485a24`, canonical
+`6481d7375a037ae0b0faa36acf08b21a131984228a510fc5b4ba682ce40d180d`).
+The Phase-3 derivative intentionally still shares immutable model payload
+inodes; its mutable manifest, runner logs and metrics are separate files.
+
+The original Phase-2 runner logs and metrics were overwritten through an
+earlier `cp -al` hardlink and cannot be recovered. They were replaced by
+CPU-append remeasurements that reproduce both PPL values bit-exactly, but the
+published receipt's original log hashes (`231e1e23…`, `576555ac…`) and metrics
+hashes (`2a655206…`, `318676de…`) no longer bind the replacement evidence. This
+loss is preserved explicitly rather than silently re-stamping the historical
+receipt.
+
+### Default prefill + decode profile
+
+The other execution profile (M=16 prefill then M=1 decode steps, 28 layers →
+84 appends) runs on HTP too, byte-exact against the CPU backend for both KV
+policies: `tq_cache.bin`, `prefill_logits.f32`, `decode_000_logits.f32` and
+`decode_001_logits.f32` all identical, with `htp_append_calls=84`,
+`cpu_append_calls=0`, `adapter_graph_executes=1344`,
+`kv_output_staging_copies=0`, `adapter_sessions_created=1`.
+
+Getting there exposed three real defects, all fixed:
+
+1. `prepare` was handed `config_.chunk_size`, which is **0** outside
+   `chunk_ppl_128`, and the adapter rejects `rows==0`. The default profile was
+   not merely unmeasured — it could not run. The runner now prepares every row
+   shape the profile issues (`chunk_size`, or `prefill_tokens` plus `1`).
+2. Every append model declares the same graph name, so composing two row shapes
+   into one context failed with `MODEL_GRAPH_ERROR`. Each `{encoding, rows}`
+   graph now owns its own QNN context.
+3. Prefill append models are row-shape specific, so the runner selects
+   `libqnn_*_prefill_r{rows}.so` and both `r16` and `r128` are staged.
+
+### Mid-execute failure and retry
+
+The script builds two probes: the normal 15 positive and 21 pre-execute
+negative cases use the production adapter, while only the two retry cases use
+a test adapter compiled with `TQ_KV_APPEND_FAULT_INJECTION`. That test adapter
+accepts `TQ_KV_APPEND_HTP_FAIL_AFTER_EXECUTES=N`; production builds contain no
+such hook. For both encodings the automated device test reports failure after
+exactly 8 of 16 successful HTP executes, requires `payload_touched=1`, verifies
+`outside_target_touched=0` and `committed_metadata_touched=0`, then clears the
+fault and retries on the same live session. The completed retry must report
+`mismatches=0` against `tq_kv_append_cpu`. The adapter probe proves the physical
+write/metadata/retry portion; the full-model runner's fail branch guarantees
+that a non-OK append returns before attention and application commit.
+
+### Exact-current-source re-verification
+
+The final production source and runner were rebuilt and rerun after the fault
+hook and test hardening changes, closing the earlier source/evidence identity
+gap. The run is bound to native-source SHA-256 `b3585134…`, runner SHA-256
+`cc0a5c26…`, and V81 op-package SHA-256 `876df4e6…`.
+
+- **chunk_ppl_128, fp16 and tq4-lm-wht:** 224 HTP appends, 0 CPU appends,
+  3,584 adapter graph executes, 0 KV-output staging copies. The entire KV
+  allocation, all eight logits files and argmax are byte-exact against the CPU
+  backend. PPL remains exactly `10.709991109391739` and
+  `22.95641327949997`.
+- **default M=16 + 2×M=1, both policies:** 84 HTP appends, 0 CPU appends,
+  1,344 adapter graph executes. The cache plus prefill/decode logits have the
+  same SHA-256 values as the CPU reference.
+
+All exact hashes are in
+`benchmarks/qwen3-1.7b-phase3-kv-append-final.json`.
+
+### Performance characterization and deferred output-handle optimization
+
+One prepared-process S26 performance run separated KV append time from context
+and graph setup. Values below are the sum across all 28 decoder layers; the
+decode value is the mean of two M=1 steps.
+
+| KV policy | M=16 prefill append | M=1 decode append | Per-layer decode append |
+| --- | ---: | ---: | ---: |
+| fp16 | 2,049.334 ms | 2,128.798 ms | 76.028 ms |
+| tq4-lm-wht | 3,322.147 ms | 3,473.277 ms | 124.046 ms |
+
+The current graph executes K/V separately for eight heads and registers
+position-specific output-slot memhandles per append. Backend/context/graphs and
+FP32 input memhandles are persistent, but KV output handles are deliberately
+transient. A genuine persistent design requires a whole-plane output tensor and
+an explicit position input; otherwise a 1,024-token, 28-layer decode would need
+hundreds of thousands of live registrations. This ABI change and head batching
+are therefore **deferred performance work**, not silently claimed as Phase-3
+functionality.
+
+For the same layer/head/token count, a head vector uses 256 B in fp16 versus
+66 B in tq4-lm-wht (64 B indices + 2 B norm): **3.879× compression and 74.219%
+less logical KV payload**. Across 1,024 tokens this is 117,440,512 B versus
+30,277,632 B. Total reserved cache allocations must not be compared directly,
+because the current fp16 and tq4 ABIs reserve different capacities.
+
+Physical DRAM traffic remains explicitly **unobserved**: the stock device shell
+cannot read the LLCC PMU (`Permission denied`), and system-wide `simpleperf`
+requires root. Logical payload bytes are not relabeled as hardware traffic.
+Exact timings, end-to-end TTFT/TPOT, log hashes, and the measurement boundary
+are preserved in the final benchmark JSON above.
+
+### Not covered
+
+Multi-allocation or threaded serving and a dedicated greedy-mode smoke are not
+part of the single-session teacher-forced acceptance scope. Performance is now
+measured, but not optimized: transient output-slot memhandle registration,
+head-wise dispatch and the FP32 input gather remain follow-up work. Therefore
+the implementation must not be described as production-performance-ready.
 
 ## Contracts to preserve in 3B–3D (unchanged)
 

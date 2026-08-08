@@ -1,0 +1,154 @@
+{
+  "schema": 1,
+  "scope": "phase3_htp_kv_append_final_current_source_reverification_and_performance",
+  "measured_at": "2026-08-08",
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850",
+    "dsp_arch": "hexagon-v81",
+    "serial": "R5KYB0654BW"
+  },
+  "production_identity": {
+    "full_model_native_source_sha256": "b35851344d9d9687c9e014fb3ba066547b17cb023074a0f3b0b2627bf78f4bd6",
+    "runner_sha256": "cc0a5c260c14578d548c3f7eae7bd889581c57478cc345b1607bf0108716bb35",
+    "v81_op_package_sha256": "876df4e65e6b5a0024badecc6802abf420e9033ffeecd5dd080153063115f571",
+    "chunk128_stage_provenance_sha256": "5aa4c7c77d8d8763bd7f8e3ab8308fc7d3f696d046a06f0880989439e854d8ab",
+    "default_stage_provenance_sha256": "d994424aeb29d849f5f73dca75812cf15a3e20c353a858b300a0ada7e40b3325"
+  },
+  "correctness_reverification": {
+    "chunk_ppl_128": {
+      "schedule": "8 x M=128 teacher-forced chunks, 28 layers, 1024 tokens, 1023 targets",
+      "fp16": {
+        "ppl": 10.709991109391739,
+        "summed_nll_fp32": 2425.714126586914,
+        "htp_append_calls": 224,
+        "cpu_append_calls": 0,
+        "cpu_attention_calls": 224,
+        "adapter_graph_executes": 3584,
+        "kv_output_staging_copies": 0,
+        "host_fallback": false,
+        "cpu_reference_parity": "BYTE_EXACT: full allocation, all 8 logits files and argmax",
+        "runner_log_sha256": "2327e869cfecd61af8cda5276b93490d7edaaf338cb515b375af089e7fe74ddc",
+        "metrics_sha256": "16bec0354e825b17a5706e93af97e71c0ab48ac08281bc2cfe4e89ae0183ee51",
+        "score_sha256": "d981424c2be7b49c3e3f8d58774a4b137cb918943d3f829d6defb067287fe78d",
+        "parity_sha256": "34305c4448df4f690341767cce5173d1683fd6f586578969a5d05cf919cfa877"
+      },
+      "tq4-lm-wht": {
+        "ppl": 22.95641327949997,
+        "summed_nll_fp32": 3205.670082092285,
+        "htp_append_calls": 224,
+        "cpu_append_calls": 0,
+        "cpu_attention_calls": 224,
+        "adapter_graph_executes": 3584,
+        "kv_output_staging_copies": 0,
+        "host_fallback": false,
+        "cpu_reference_parity": "BYTE_EXACT: full allocation including norm planes, all 8 logits files and argmax",
+        "runner_log_sha256": "65561e7f723e18df616f8a83d52f47d391d56fbaed3283fe9970a5daedaaf310",
+        "metrics_sha256": "9a26422963fee98bf86bc3ad83e87948ca25340a11d1d5792bf320f08e8d0b98",
+        "score_sha256": "6e533f887107c245888cd585ba3ac7c060735f034734acd445897733db223085",
+        "parity_sha256": "db75692f4be9622996a3a745eedcfcf8aec396f0a12db7c579d33018fa2594ef"
+      }
+    },
+    "default_prefill_decode": {
+      "schedule": "M=16 prefill + 2 x M=1 decode, 28 layers",
+      "counters_both_policies": {
+        "htp_append_calls": 84,
+        "cpu_append_calls": 0,
+        "cpu_attention_calls": 84,
+        "adapter_graph_executes": 1344,
+        "kv_output_staging_copies": 0,
+        "host_fallback": false
+      },
+      "fp16": {
+        "cpu_reference_parity": "BYTE_EXACT: full allocation plus prefill/decode_000/decode_001 logits",
+        "cache_sha256": "f69f4ec6101dd96a24b7ccaf31e09ee8ec27cfd9562fd5b3dab8d48fbab9d9bb",
+        "prefill_logits_sha256": "d3ca885af7cb01f94269ae047274dbff2d39482a4de9c5f4f1345a5a217dcc75",
+        "decode_000_logits_sha256": "d63c0009e07e263c48bcf75e26c9e4796b949329eab706aa7bc168f95cf1968f",
+        "decode_001_logits_sha256": "55eebb9712177e71e2199ccfa182414292e1114271ab45e9c9dce91b341ac663",
+        "runner_log_sha256": "b74be3d8431aed4788c8accb63c18cc7abd75a5010189d047ee0c1d7ebe18e2a",
+        "metrics_sha256": "1b687111a9e7951d109498b30c91ee42ac10cf356de2f7a3bf83b5031068c322"
+      },
+      "tq4-lm-wht": {
+        "cpu_reference_parity": "BYTE_EXACT: full allocation including norm planes plus prefill/decode_000/decode_001 logits",
+        "cache_sha256": "c1e804789cd1e591719e6148c53ac2da2a7c24e1669c02ad944f50d1fa7b47a1",
+        "prefill_logits_sha256": "36d6f03bdb2aa1c73e915eb1a5744abc381f67942ad717a72795e28e67cef035",
+        "decode_000_logits_sha256": "551a7c324a94400bdcaa573a5de4acaf16b371b83d0affd15e902d02d9c5322f",
+        "decode_001_logits_sha256": "e48ec1e34b95f168a8c162a40f8598ab293c157ab00f9452404d4065e595c089",
+        "runner_log_sha256": "efc699e5a3495128ddf93ce9c5e8de5e68a08f96cd24e4e9ec8133a756de998f",
+        "metrics_sha256": "232844bb3275e171c0847b1a4900db6d35fcc52849d37b00c04b676af0e4ead0"
+      }
+    }
+  },
+  "performance": {
+    "measurement_boundary": "one prepared full-model process per policy; contexts, op package, row-shape graphs and persistent input memhandles are prepared before PHASE7_RUN; values are one real-device run, not a statistical benchmark",
+    "fp16": {
+      "prefill_m16_append_ns_28_layers": 2049333904,
+      "prefill_m16_append_ms_per_layer": 73.190497,
+      "decode_m1_append_ns_28_layers": [
+        1956572507,
+        2301022607
+      ],
+      "decode_m1_append_mean_ms_28_layers": 2128.797557,
+      "decode_m1_append_mean_ms_per_layer": 76.028484,
+      "adapter_execute_ns_total": 1616430957,
+      "adapter_input_copy_ns_total": 767748,
+      "adapter_append_ns_total": 6306929018,
+      "end_to_end_ttft_ns": 11058693850,
+      "end_to_end_tpot_ns": 9768929371,
+      "performance_log_sha256": "e036d32532c35bac04a422f5d7c375dc565bb204b452f8e9992654a59f64d149"
+    },
+    "tq4-lm-wht": {
+      "prefill_m16_append_ns_28_layers": 3322147186,
+      "prefill_m16_append_ms_per_layer": 118.648114,
+      "decode_m1_append_ns_28_layers": [
+        3235036303,
+        3711517027
+      ],
+      "decode_m1_append_mean_ms_28_layers": 3473.276665,
+      "decode_m1_append_mean_ms_per_layer": 124.045595,
+      "adapter_execute_ns_total": 1685503725,
+      "adapter_input_copy_ns_total": 1131297,
+      "adapter_append_ns_total": 10268700516,
+      "end_to_end_ttft_ns": 12529397547,
+      "end_to_end_tpot_ns": 11662395177,
+      "performance_log_sha256": "67990ab271fbc99de9b8f2326ab793cc734b999dee3636c5d11f2b73098feb1c"
+    },
+    "interpretation": "HTP kernel execution is only part of append_total; 16 position-specific output memhandle registrations and head-wise graph dispatches per layer dominate the current path. This is a correctness implementation, not a performance-optimized one."
+  },
+  "kv_payload_and_traffic": {
+    "fp16_bytes_per_head_vector": 256,
+    "tq4_bytes_per_head_vector_including_fp16_norm": 66,
+    "compression_ratio_fp16_over_tq4": 3.878787879,
+    "tq4_fraction_of_fp16_percent": 25.78125,
+    "payload_reduction_percent": 74.21875,
+    "logical_append_bytes_all_28_layers_m1": {
+      "fp16": 114688,
+      "tq4-lm-wht": 29568
+    },
+    "logical_append_bytes_all_28_layers_m16": {
+      "fp16": 1835008,
+      "tq4-lm-wht": 473088
+    },
+    "logical_active_payload_bytes_1024_tokens": {
+      "fp16": 117440512,
+      "tq4-lm-wht": 30277632,
+      "saved": 87162880
+    },
+    "reserved_allocation_warning": "Do not compare the current total allocation sizes as a compression ratio: the fp16 run has capacity 1024 while the tq4 cache ABI reserves capacity 4096. The like-for-like active payload calculation above fixes tokens, layers, heads and K/V planes.",
+    "physical_dram_traffic": {
+      "status": "unobserved",
+      "reason": "The stock device shell is uid=2000 and cannot read the LLCC PMU; simpleperf system-wide profiling requires root. QNN internal/CDSP physical transactions are therefore not inferable from logical payload bytes.",
+      "device_probe": [
+        "cat /sys/bus/event_source/devices/llcc-pmu/type -> Permission denied",
+        "simpleperf stat -a -> System wide profiling needs root privilege"
+      ]
+    }
+  },
+  "persistent_kv_output_memhandle_decision": {
+    "status": "deferred_to_phase3_performance_optimization",
+    "reason": "The current append graph output tensor has rows-dependent shape and is bound to a position-specific slot offset. Persisting output handles without changing that ABI would require hundreds of thousands of live registrations. A correct persistent design needs a whole-plane output tensor plus an explicit position input, followed by the same byte-parity/PPL gates.",
+    "current_behavior": "backend, contexts, graphs, op-package and FP32 input memhandles persist per session; KV output slot memhandles are transient per append; KV-output/full-cache/HTP-to-CPU staging copies remain zero",
+    "phase3_completion_effect": "not a correctness blocker for the accepted single-session Phase 3 scope; it is a measured performance limitation and must not be described as implemented or production-performance-ready"
+  },
+  "verdict": "The exact current production source is hardware-reverified for both chunk128 and M16+M1 profiles. HTP KV append is byte-exact to the CPU reference and preserves both Phase-2 PPL baselines. Phase 3 is complete for its stated single-session correctness scope; persistent whole-plane output registration and head batching are explicitly deferred performance work."
+}

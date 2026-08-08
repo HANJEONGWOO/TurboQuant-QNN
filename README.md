@@ -3,9 +3,9 @@
 이 저장소는 정확성을 우선하는 CPU reference 구현부터 시작하여 TurboQuant를
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU
 reference cache를 연결합니다. Phase 2에는 QNN graph/offline context와 S26 native
-runtime도 포함되어 projection/MLP를 HTP에서 실행합니다. TurboQuant KV append와
-attention은 현재 S26 CPU kernel이며, 이를 대체할 HTP custom-op kernel은
-아직 포함하지 않습니다.
+runtime도 포함되어 projection/MLP를 HTP에서 실행합니다. Phase 3에서는 KV
+append/packing까지 HTP custom op로 옮겼으며, attention은 S26 CPU Native C++
+kernel에 남아 있습니다.
 
 > [!NOTE]
 > 현재 primary quality result는 **Qwen3-8B BF16/CUDA + WikiText-2 1,024

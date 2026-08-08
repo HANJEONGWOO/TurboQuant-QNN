@@ -48,6 +48,7 @@ from turboquant_qnn.phase2.full_model import (
     WEIGHT_PROFILE_W8A16,
     activation_transport_contract,
     assert_minimal_stage,
+    optional_stage_files,
     build_device_plan,
     build_receipt_id,
     chunk_ppl_calibration_source_fingerprint,
@@ -89,6 +90,7 @@ def _hash(character: str) -> str:
 def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path: Path):
     expected_files = (
         "device/phase2_full_model.cpp",
+        "device/tq_kv_append_htp.cpp",
         "device/turboquant_custom_op_api.h",
     )
     assert FULL_MODEL_NATIVE_SOURCE_FILES == expected_files
@@ -759,6 +761,153 @@ def test_chunk_ppl_manifest_rejects_hybrid_schedule_and_provenance():
     )
     with pytest.raises(ValueError, match="coverage"):
         validate_graph_coverage(broken)
+
+
+def test_optional_adapter_stage_files_are_all_or_nothing():
+    """A half-staged HTP adapter must not look like a valid stage."""
+
+    complete = expected_stage_files()
+    optional = optional_stage_files()
+    # The CDSP resolves an op-package skel from the process working directory,
+    # which is the stage root, so the skel must be staged there too.
+    assert "libOpPkgExample_v81skel.so" in optional
+    assert not (optional & complete)
+
+    assert_minimal_stage(complete, require_complete=True)
+    assert_minimal_stage(complete | optional, require_complete=True)
+
+    partial = sorted(optional)[:-1]
+    with pytest.raises(ValueError, match="partial HTP KV-append adapter"):
+        assert_minimal_stage(complete | set(partial), require_complete=True)
+    with pytest.raises(ValueError, match="forbidden non-runtime artifact"):
+        assert_minimal_stage(complete | {"kv_append/stray.so"})
+
+
+def test_declared_calibration_source_drift_is_accepted_only_when_exact():
+    """Reusing an artifact across a source edit must be declared, not implied."""
+
+    manifest = _chunk_manifest()
+    captured = copy.deepcopy(manifest["calibration_source"])
+    drifted = CHUNK_PPL_CALIBRATION_SOURCE_FILES[0]
+    captured["files"][drifted] = "0" * 64
+    captured["combined_sha256"] = hashlib.sha256(
+        full_model_contract.canonical_json(captured["files"])
+    ).hexdigest()
+    manifest["calibration_source"] = captured
+
+    evaluated = chunk_ppl_calibration_source_fingerprint(full_model_script.ROOT)
+    declaration = {
+        "schema_version": captured["schema_version"],
+        "reason": "artifact reused across an evaluation-infrastructure change",
+        "captured_combined_sha256": captured["combined_sha256"],
+        "evaluated_combined_sha256": evaluated["combined_sha256"],
+        "files": {
+            drifted: {"captured": "0" * 64, "evaluated": evaluated["files"][drifted]}
+        },
+    }
+    accepted = copy.deepcopy(manifest)
+    accepted["calibration_source_drift"] = declaration
+    validate_full_model_manifest(accepted)
+    validate_chunk_ppl_calibration_sources(accepted, full_model_script.ROOT)
+
+    # Undeclared drift stays fail-closed.
+    with pytest.raises(RuntimeError, match="rerun export"):
+        validate_chunk_ppl_calibration_sources(manifest, full_model_script.ROOT)
+
+    for mutate, message in (
+        (lambda d: d.__setitem__("reason", "  "), "needs a reason"),
+        (lambda d: d.__setitem__("captured_combined_sha256", "1" * 64), "captured sources"),
+        (lambda d: d.__setitem__("evaluated_combined_sha256", "1" * 64), "evaluated sources"),
+        (lambda d: d["files"].clear(), "exactly the"),
+        (
+            lambda d: d["files"].__setitem__(
+                CHUNK_PPL_CALIBRATION_SOURCE_FILES[1],
+                {"captured": "1" * 64, "evaluated": "2" * 64},
+            ),
+            "exactly the",
+        ),
+    ):
+        broken = copy.deepcopy(accepted)
+        mutate(broken["calibration_source_drift"])
+        with pytest.raises(ValueError, match=message):
+            validate_chunk_ppl_calibration_sources(broken, full_model_script.ROOT)
+
+
+def test_kv_append_backend_summary_is_re_derived_not_trusted():
+    """A patched runner must not be able to claim an HTP run it did not do."""
+
+    manifest = _chunk_manifest()
+    execution = {"kv_commits": 224, "htp_calls": 1576}
+    kv_heads = int(manifest["model"]["num_key_value_heads"])
+
+    def line(**overrides):
+        fields = {
+            "backend": "htp", "htp_append_calls": 224, "cpu_append_calls": 0,
+            "cpu_attention_calls": 224, "adapter_graph_executes": 224 * kv_heads * 2,
+            "adapter_input_copies": 3584, "adapter_input_copy_bytes": 234881024,
+            "kv_output_staging_copies": 0, "adapter_sessions_created": 1,
+            "adapter_persistent_mem_registrations": 1,
+            "adapter_transient_mem_registrations": 3584,
+            "adapter_rejected_calls": 0,
+        }
+        fields.update(overrides)
+        return (
+            "KV_APPEND_BACKEND_SUMMARY backend={backend} "
+            "htp_append_calls={htp_append_calls} cpu_append_calls={cpu_append_calls} "
+            "cpu_attention_calls={cpu_attention_calls} "
+            "adapter_graph_executes={adapter_graph_executes} "
+            "adapter_input_copies={adapter_input_copies} "
+            "adapter_input_copy_bytes={adapter_input_copy_bytes} "
+            "kv_output_staging_copies={kv_output_staging_copies} "
+            "adapter_sessions_created={adapter_sessions_created} "
+            "adapter_persistent_mem_registrations={adapter_persistent_mem_registrations} "
+            "adapter_transient_mem_registrations={adapter_transient_mem_registrations} "
+            "adapter_rejected_calls={adapter_rejected_calls} host_fallback=0 pid=7\n"
+        ).format(**fields)
+
+    parse = full_model_script._parse_kv_append_backend_summary
+    good = parse(line(), expected_backend="htp", execution=execution, manifest=manifest)
+    assert good["htp_append_calls"] == 224
+    assert good["adapter_graph_executes"] == 224 * kv_heads * 2
+    assert good["host_fallback"] is False
+
+    with pytest.raises(RuntimeError, match="exactly one"):
+        parse("", expected_backend="htp", execution=execution, manifest=manifest)
+    with pytest.raises(RuntimeError, match="exactly one"):
+        parse(line() + line(), expected_backend="htp", execution=execution, manifest=manifest)
+    with pytest.raises(RuntimeError, match="expected 'htp'"):
+        parse(line(backend="cpu", htp_append_calls=0, cpu_append_calls=224,
+                   adapter_graph_executes=0, adapter_sessions_created=0),
+              expected_backend="htp", execution=execution, manifest=manifest)
+
+    # Every counter that proves the claim is re-derived from the commit count.
+    for overrides in (
+        {"htp_append_calls": 223},
+        {"cpu_append_calls": 1},
+        {"cpu_attention_calls": 223},
+        {"adapter_graph_executes": 224 * kv_heads * 2 - 1},
+        {"kv_output_staging_copies": 1},
+        {"adapter_sessions_created": 2},
+        {"adapter_rejected_calls": 1},
+    ):
+        with pytest.raises(RuntimeError, match="counters differ"):
+            parse(line(**overrides), expected_backend="htp",
+                  execution=execution, manifest=manifest)
+
+    # host_fallback=1 is not even a syntactically valid summary.
+    with pytest.raises(RuntimeError, match="exactly one"):
+        parse(line().replace("host_fallback=0", "host_fallback=1"),
+              expected_backend="htp", execution=execution, manifest=manifest)
+
+    cpu = parse(
+        line(backend="cpu", htp_append_calls=0, cpu_append_calls=224,
+             adapter_graph_executes=0, adapter_input_copies=0,
+             adapter_input_copy_bytes=0, adapter_sessions_created=0,
+             adapter_persistent_mem_registrations=0,
+             adapter_transient_mem_registrations=0),
+        expected_backend="cpu", execution=execution, manifest=manifest,
+    )
+    assert cpu["cpu_append_calls"] == 224 and cpu["htp_append_calls"] == 0
 
 
 def test_chunk_ppl_calibration_source_validation_is_fail_closed():

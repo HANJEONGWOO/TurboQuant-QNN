@@ -13,7 +13,8 @@ fixed-width POD descriptor와 함수 포인터로만 구성됩니다.
 | Phase 3 | `tq_kv_append_htp` | `tq_decode_attention_cpu` |
 | Phase 4 | `tq_kv_append_htp` | `tq_decode_attention_htp` |
 
-Phase 3/4 함수는 아직 구현 대상입니다. 중요한 점은 두 함수가
+Phase 3의 `tq_kv_append_htp`는 구현과 S26 검증이 완료됐고, Phase 4의
+`tq_decode_attention_htp`는 이후 구현 대상입니다. 중요한 점은 이 함수들이
 `TqKvAppendKernel`과 `TqDecodeAttentionKernel` 계약을 그대로 구현한다는 것입니다.
 따라서 상위 decoder loop, position 관리와 KV byte layout을 다시 설계하지 않고
 dispatch 함수만 단계별로 바꿀 수 있습니다.
@@ -94,18 +95,18 @@ HTP kernel의 기능이나 향후 CPU↔HTP 동기화 fence를 뜻하지 않습�
 때문에, 상위 구조를 그대로 유지하려면 현재 token도 cache encoding을 거쳐야 합니다.
 Phase 6 host reference와 Phase 7 KV read 계수도 이 계약에 맞춰 갱신됩니다.
 
-## 현재와 다음 단계의 경계
+## Phase 2와 이후 단계의 경계
 
-이번 단계에서 완료되는 것은 API 모양, 단일 logical allocation, CPU kernel과
-application dispatch입니다. 현재 allocation은 S26 CPU의 file-backed `MAP_SHARED`
-mmap이며 아직 QNN memory handle로 등록되지 않았습니다.
+Phase 2에서 완료된 것은 API 모양, 단일 logical allocation, CPU kernel과
+application dispatch입니다. 당시 allocation은 S26 CPU의 file-backed `MAP_SHARED`
+mmap이었으며 아직 QNN memory handle로 등록되지 않았습니다.
 
-Phase 3에서는 logical layout을 바꾸지 않고 다음 작업을 추가해야 합니다.
+Phase 3에서는 logical layout을 바꾸지 않고 다음 작업을 완료했습니다.
 
 - HTP에서 접근할 수 있는 shared allocation으로 transport 교체
 - QNN context별 K/V 및 metadata plane memory 등록
 - `tq_kv_append_htp` adapter와 completion fence 구현
-- CPU append와 HTP append의 packed byte 및 metadata 일치 검증
+- CPU append와 HTP append의 packed byte 및 metadata byte-exact 검증
 
 Phase 4에서는 같은 descriptor와 sequence contract를 유지한 채
 `tq_decode_attention_htp`를 추가합니다. HTP handle이나 process-local pointer는

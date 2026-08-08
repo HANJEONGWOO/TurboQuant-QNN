@@ -1,0 +1,443 @@
+{
+  "schema": 1,
+  "scope": "phase3d_htp_kv_append_adapter_and_full_model_integration",
+  "report_updated": "2026-08-08",
+  "status": "3D-A PASS (adapter, re-verified 38/38: 15 positive and 21 pre-execute negative cases on the production adapter binary, plus 2 mid-execute/retry cases on a fault-enabled test binary). 3D-B PASS for both execution profiles: chunk_ppl_128 (M=128 appends) and the default prefill+decode profile (M=16 prefill then M=1 decode). The exact current production source/runner was rerun for fp16 and tq4-lm-wht on both profiles: all appends run on HTP with zero CPU appends and are byte-exact against the CPU backend.",
+  "summary": "extern \"C\" tq_kv_append_htp() drives the byte-exact 3B/3C HTP kernels over a single application-owned rpcmem/ION KV allocation and is byte-identical to the REAL tq_kv_append_cpu across fp16 and tq4-lm-wht, M=1 decode and M=16 prefill. Every malformed or hostile invocation is rejected fail-closed with the KV allocation left byte-identical (payload, TQ4 norm metadata, header and sequence metadata) and no graph execute.",
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850",
+    "board_platform": "canoe",
+    "dsp_arch": "hexagon-v81",
+    "serial": "R5KYB0654BW"
+  },
+  "toolchain": {
+    "qairt": "2.48.0.260626",
+    "hexagon_sdk": "6.6.0.0",
+    "hexagon_tools": "19.0.07",
+    "android_ndk": "r26c",
+    "ndk_clang": "17.0.2",
+    "strict_flags": "adapter and probe compile with -std=c++17 -Wall -Wextra -Wconversion -Werror; the deployed phase2_full_model runner still builds -O3 -Wall -Wextra -Werror -Wconversion clean"
+  },
+  "reproduce": "scripts/phase3_kv_append_adapter.sh all   (subcommands: oppkg | models | models128 | native | prodcheck | deploy | verify). Builds the op-package, decode plus r16/r128 prefill append models, the reference lib, a production adapter probe and a separately fault-enabled test probe from a clean clone; verify preserves all 38 device logs.",
+  "contract_enforcement": {
+    "mechanism": "Validation is delegated to tq_kv_append_validate() in device/phase2_full_model.cpp, a new entry point that calls the SAME tq_validate_kv_append_invocation() the CPU kernel calls. tq_kv_append_cpu was refactored to call it, so there is exactly one contract and the two backends cannot drift.",
+    "covers": [
+      "null kv_buffer / metrics / k_new.data / v_new.data, rows == 0, collect_performance > 1",
+      "full TqKvBufferDescriptor validation incl. struct_version, semantics, alignment and base alignment, allocation_identity != 0, header/allocation agreement, plane bounds and uint64 overflow",
+      "element_count == rows*kv_heads*head_dim for both K and V, kv_heads/head_dim/layer agreement",
+      "committed_tokens == position",
+      "position + rows overflow and > max_tokens",
+      "TQ4: transform pointers non-null, signs_count == head_dim, signs finite, codebook_count == 16, codebook finite and sorted"
+    ],
+    "adapter_specific_additional_checks": [
+      "encoding is FP16 or TQ4 only",
+      "value finiteness of k_new/v_new BEFORE any execute (the CPU kernel checks during its write loop; the adapter checks up-front so a rejected append performs no partial payload write)",
+      "transform signs and codebook finiteness",
+      "the KV allocation is rpcmem/ION backed (rpcmem_to_fd)"
+    ],
+    "never": "tq_kv_append_htp never calls tq_kv_append_cpu and never falls back to CPU; it never writes sequence_length / committed_tokens / generation."
+  },
+  "resource_safety": {
+    "memhandles": "RAII (MemHandle) -- deregistered on every exit path including exceptions; adopt() resets any live handle first",
+    "rpcmem": "RAII (RpcBuf) with an INT_MAX size guard and checked rpcmem_to_fd",
+    "exceptions": "every extern \"C\" entry point has a top-level catch-all; nothing escapes into C callers",
+    "teardown_order": "deregister memhandles (context alive) -> free their rpcmem -> QnnModel_freeGraphsInfo -> QnnContext_free -> dlclose model libs -> QnnDevice_free -> QnnBackend_free -> QnnLog_free -> dlclose backend. Ordering derived from the QAIRT headers/samples (QnnDevice_free returns ASSOCIATED_TO_CONTEXT if contexts are alive; the logger is owned by neither backend nor device).",
+    "graph_registry": "map entry is created before any resource is acquired and erased with full cleanup on every failure path",
+    "rpcmem_dlopen": "dlopen at most once (a second dlopen would overwrite and leak the handle)"
+  },
+  "lifetime_accuracy": {
+    "persistent_per_session": "QNN backend, device, context, op-package registration, composed+finalized graphs, and the FP32 input rpcmem buffers with their memhandles (one set per {encoding, rows}); sessions are keyed by KV allocation identity",
+    "per_append": "KV output slot memhandles only. They are position-dependent, so persistent per-slot handles would need ~458k live registrations for a 1024-token 28-layer run. Persisting them requires a whole-plane tensor plus a position input -- a separate change, NOT claimed as done.",
+    "never_persisted_in_kv_header": "no QNN handle, memhandle, fd or raw pointer is stored in the KV header; the KV fd is recovered on demand via rpcmem_to_fd(allocation_base)",
+    "scope_decision": "Persistent whole-plane KV output registration is explicitly deferred to performance optimization. The current position-specific output tensor ABI cannot safely persist output handles without either hundreds of thousands of live registrations or a whole-plane output plus explicit-position graph change. This is not a correctness blocker and is not claimed as implemented."
+  },
+  "positive_results": {
+    "count": 15,
+    "assertion": "rc=0 AND whole-allocation parity mismatches=0 AND calls=1 AND executes=kv_heads*2 AND kv_output_staging=0",
+    "matrix": {
+      "fp16": [
+        "decode L1P5 random/zero/impulse",
+        "decode L0P0",
+        "decode L1P63",
+        "prefill M=16 P0",
+        "prefill M=16 P48 (capacity boundary)"
+      ],
+      "tq4": [
+        "decode L1P5 random/zero/impulse",
+        "decode L0P0",
+        "decode L1P63",
+        "prefill M=16 P0",
+        "prefill M=16 P48",
+        "repeat configure/shutdown then parity"
+      ]
+    },
+    "counters_observed": {
+      "fp16_decode_M1": "calls=1 executes=16 input_copies=16 input_copy_bytes=8192 kv_output_staging=0 persistent_regs=1 transient_regs=16",
+      "tq4_decode_M1": "calls=1 executes=16 input_copies=22 input_copy_bytes=10368 kv_output_staging=0 persistent_regs=7 transient_regs=32",
+      "tq4_prefill_M16": "calls=1 executes=16 input_copies=22 input_copy_bytes=133248 kv_output_staging=0 persistent_regs=7 transient_regs=32"
+    }
+  },
+  "negative_results": {
+    "count": 21,
+    "assertion": "rc != TQ_STATUS_OK AND the ENTIRE KV allocation is byte-identical to the pre-call snapshot AND delta_calls=0 AND delta_execs=0 -- a real assertion, not a comment",
+    "cases_fp16": [
+      "nan",
+      "bad-descriptor",
+      "bad-struct-version",
+      "bad-element-count",
+      "bad-collect-perf",
+      "bad-position",
+      "overflow-rows",
+      "null-metrics",
+      "not-rpcmem",
+      "missing-package",
+      "missing-model"
+    ],
+    "cases_tq4": [
+      "nan",
+      "bad-transform-null",
+      "bad-transform-count",
+      "bad-codebook-unsorted",
+      "bad-codebook-nonfinite",
+      "bad-descriptor",
+      "bad-position",
+      "overflow-rows",
+      "not-rpcmem",
+      "missing-model"
+    ],
+    "representative_rejections": [
+      "bad-position -> rc=1 'TQ_KV_APPEND_CPU position differs from committed sequence length' (shared CPU validator)",
+      "overflow-rows -> rc=1 'TQ_KV_APPEND_CPU exceeds KV capacity' (shared CPU validator)",
+      "bad-transform-null -> rc=1 'TurboQuant transform metadata is incomplete' (shared CPU validator)",
+      "bad-codebook-nonfinite -> rc=1 'TurboQuant codebook is invalid' (shared CPU validator)",
+      "nan -> rc=2 'tq_kv_append_htp: non-finite KV input' (adapter pre-check, before any execute)",
+      "not-rpcmem -> rc=2 'tq_kv_append_htp: KV allocation is not an rpcmem/ION buffer'",
+      "missing-package -> rc=2 'tq_kv_append_htp: QnnContext_create failed'"
+    ],
+    "note": "rc=1 (INVALID_ARGUMENT) rejections carry the CPU contract's own message strings, which is direct evidence that the shared validator -- not a hand-copied subset -- is what rejects."
+  },
+  "copy_accounting": {
+    "kv_output_staging_copies": "0 (structural: the counter exists and is never incremented; the HTP writes the KV slots in place and the CPU reads the same allocation)",
+    "full_cache_copies": 0,
+    "htp_to_cpu_copies": 0,
+    "fp32_input_copies": "REAL and reported, not zero: fp16 decode M=1 = 16 copies / 8192 B; tq4 decode M=1 = 22 copies / 10368 B (16 per-head value gathers + 6 per-layer transform stages); tq4 prefill M=16 = 22 copies / 133248 B"
+  },
+  "timings_single_run_ns": {
+    "fp16_decode_M1": {
+      "execute_ns": 14644947,
+      "input_copy_ns": 5779,
+      "append_total_ns": 342473490
+    },
+    "tq4_decode_M1": {
+      "execute_ns": 17225157,
+      "input_copy_ns": 8438,
+      "append_total_ns": 320332448
+    },
+    "tq4_prefill_M16": {
+      "execute_ns": 32160053,
+      "input_copy_ns": 43801,
+      "append_total_ns": 349959166
+    },
+    "interpretation": "append_total_ns is measured in a cold single-append process, so it is dominated by one-time session setup (backend + op-package registration + context + graph compose/finalize, ~0.3 s); it is amortized across a real decode loop and is NOT a per-token cost. execute_ns is the honest per-append device cost: ~15-17 ms for 16 per-slot executes (~0.9-1.1 ms each). At 28 layers that is ~0.4 s/token, so the current one-execute-per-(head,K|V) structure is functional but not fast; batching heads into a single execute is a known, deliberately deferred optimization."
+  },
+  "regressions": {
+    "phase3b_fp16_parity": "PASS (scripts/phase3_kv_append_fp16.sh parity, rebuilt against the refactored phase2_full_model.cpp)",
+    "phase3c_tq4_parity": "PASS (scripts/phase3_kv_append_tq4.sh parity, rebuilt likewise)",
+    "cpu_backend": "tq_kv_append_cpu behavior is unchanged: the refactor only moved its validation block into tq_validate_kv_append_invocation with identical checks in identical order and identical fail() strings",
+    "production_runner": "device/phase2_full_model.cpp still builds -O3 -Wall -Wextra -Werror -Wconversion clean with main() enabled"
+  },
+  "sources_sha256": {
+    "device/phase2_full_model.cpp": "92120818c8cb1bc51d4fb934dbbc4ff52b677a64ca38b4a929e60264d90c65ac",
+    "device/tq_kv_append_htp.cpp": "29518ced3d4e84c8c6ff50d7d54b13184aeb43aebf160c3418145def32c4eb21",
+    "device/tq_kv_append_htp_probe.cpp": "87e16014668b80773a2bd5ffd72f6ddc0ef1d2f1bca550a851d382dd75bf0cfc",
+    "device/tq_two_backend_probe.cpp": "4a324aaf5b80c47364630eb544d90aa60de182893f35640c5229c0d110230d39",
+    "device/turboquant_custom_op_api.h": "4890ab24744d3b72342c0ccc17da111210efcb81425bb9a3bbbc5953a62e9620",
+    "scripts/phase3_kv_append_adapter.sh": "35325d4c2958c499ceff77f1edd4691772df8da1410465a21c9eb08d6574a8ad",
+    "scripts/phase2_full_model.py": "94c2f9d14f06c348b8a2dab72ce02c30199aa2a72c640b365d9ddeda12698481",
+    "scripts/phase3d_compare_kv.py": "dea11a70dbcbc5181eb740cd672b9ddceb337d250643b72f098e1c8bda769f3b",
+    "src/turboquant_qnn/phase2/full_model.py": "90f26e7f4ef5734c5e58a364a3530c758406a49dad3e350e0e21d6b64260bdbb"
+  },
+  "full_model_run_artifacts_sha256": {
+    "libOpPkgExample_arm.so": "1c5ebe26a9ece9e0c6c0aeb1feb9c1de36fcd928e1ec7745bc9323de5971fb42",
+    "libOpPkgExample_v81skel.so": "87c655b8e25c2d8786edfc4f73d1507844f42a5844f933dca3c05f71fc438e6d",
+    "libqnn_tq4_decode.so": "e4cf2b0881c1eee12522c944fc40696427833565af4ca3c45dcf9f0119518629",
+    "libqnn_tq4_prefill_r128.so": "26569ee10afd1df4bb5219b295f4ab1d855a99872ee129139b4f80b2b7f46525",
+    "libqnn_tq4_prefill_r16.so": "6b51309ecb5303c7e87d057dc16738a7b8d67f060f8a4483eacf99ee12b82337",
+    "libqnn_tqkv_decode.so": "d2525a01f78ea4c80c2e2119fbb0923d74ca202361d17e7d536ed1a664faed28",
+    "libqnn_tqkv_prefill_r128.so": "9ec3ae89d906a90679b62eab9e8996e15b8dc6e1b716bbf630cd7ab20f6d3c16",
+    "libqnn_tqkv_prefill_r16.so": "573f75d65f9d9f950b4c11cac0e2a6dfa3af4b7145e85da8ec0fb0cae190ec2f"
+  },
+  "full_model_run_artifact_retention": {
+    "source_of_record": "The hashes above are embedded in both preserved HTP metrics files, whose own SHA-256 values are bound in evidence_sha256.",
+    "exact_files_still_local": "The ARM package and six row-specific model libraries still match their recorded hashes.",
+    "exact_file_not_retained": "The full-model run's V81 skel with SHA-256 87c655b8... was replaced in the mutable stage by the final clean adapter-verification build (SHA-256 876df4e6...). Its run-time identity remains evidence-bound by the two metrics files, but the exact 87c655b8... binary is no longer locally available and is not claimed to be re-hashable."
+  },
+  "adapter_verification_artifacts_sha256": {
+    "note": "Exact clean-build artifacts used by the final 38-case adapter verification. The production probe runs all 15 positive and 21 pre-execute negative cases; the separate fault probe runs only the 2 mid-execute/retry cases. This is a separate build from the earlier full-model runs bound above.",
+    "libOpPkgExample_arm.so": "1c5ebe26a9ece9e0c6c0aeb1feb9c1de36fcd928e1ec7745bc9323de5971fb42",
+    "libOpPkgExample_v81skel.so": "876df4e65e6b5a0024badecc6802abf420e9033ffeecd5dd080153063115f571",
+    "libqnn_tqkv_decode.so": "d2525a01f78ea4c80c2e2119fbb0923d74ca202361d17e7d536ed1a664faed28",
+    "libqnn_tqkv_prefill_r16.so": "573f75d65f9d9f950b4c11cac0e2a6dfa3af4b7145e85da8ec0fb0cae190ec2f",
+    "libqnn_tq4_decode.so": "e4cf2b0881c1eee12522c944fc40696427833565af4ca3c45dcf9f0119518629",
+    "libqnn_tq4_prefill_r16.so": "6b51309ecb5303c7e87d057dc16738a7b8d67f060f8a4483eacf99ee12b82337",
+    "tq_kv_append_htp_probe": "fdddf1e380a5126531297b20ea9c9733d4d6103fee725a45d1a43f5746941d29",
+    "tq_kv_append_htp_fault_probe": "6f1f89dc009ff1758452160a4a0273560de7a647703d930892e7afe11d9a0977",
+    "production_runner_build_check": "cc0a5c260c14578d548c3f7eae7bd889581c57478cc345b1607bf0108716bb35"
+  },
+  "evidence_sha256": {
+    "adapter_verification_log_count": 38,
+    "adapter_verification_log_manifest_sha256": "d9a77925a9469f17e0e2ec8c537aa4ff5cacf14d8e68e5a89d6a274ad4b21ef0",
+    "adapter_verification_log_manifest_rule": "In the evidence directory, sort the basenames matching pos_*.log, neg_*.log and fault_*.log; emit `sha256sum BASENAME` for each; SHA-256 the resulting 38-line byte stream.",
+    "adapter_fault_mid_execute_fp16_log": "4ef3036bb389cfd0fb26823db22dbc73e670b69d92181084bae34fe557952b62",
+    "adapter_fault_mid_execute_tq4_log": "fb45f8c26cb2585ae3c1c0bbce34b753a801e1a4f165331eb8bfd900ef5e4ba2",
+    "chunk128_fp16_htp_runner_log": "b35053aae953c3aac71847ba5c201df800ecfafd4ebdb7e6d6d192434e05376e",
+    "chunk128_fp16_htp_metrics": "67ffee033ae0ce9505f7be3dfb02bd1d5062680b940b03daeb678cc5cdc3972e",
+    "chunk128_fp16_score": "8e0c24063319939ab3ed05dbee270f38aea30e05932e892a8be63e5b01610519",
+    "chunk128_fp16_parity": "34305c4448df4f690341767cce5173d1683fd6f586578969a5d05cf919cfa877",
+    "chunk128_tq4_htp_runner_log": "959320b9447db7bbca4eea9b473b99c3078435efe73671c309400906c1617e71",
+    "chunk128_tq4_htp_metrics": "1e72f4b985f53d76ab43574afae214b8a57a6832e3fca9527901baad953a409d",
+    "chunk128_tq4_score": "cdce9f2d747fe3c4bda87a7d3f2ef25eebdeabd1c4273019485573801c5ecf9e",
+    "chunk128_tq4_parity": "db75692f4be9622996a3a745eedcfcf8aec396f0a12db7c579d33018fa2594ef",
+    "default_fp16_cpu_runner_log": "27c7a1564060517a954a5818813047295e86fe9898b1eafb56238ea0054e2a29",
+    "default_fp16_htp_runner_log": "84da7289a88b7ae9ce2d586dfae472e4980d87b8919c9eb3f05dd15f56319bf5",
+    "default_tq4_cpu_runner_log": "29d4b324ab9cdc7cc3b9bdd430785b1660f6b7019f69530775755f0380c05ee0",
+    "default_tq4_htp_runner_log": "8903b46272c32b299d92bd82ba1879f229858e5158bceac9d400f277ed082482",
+    "exact_current_chunk128_fp16_runner_log": "2327e869cfecd61af8cda5276b93490d7edaaf338cb515b375af089e7fe74ddc",
+    "exact_current_chunk128_fp16_metrics": "16bec0354e825b17a5706e93af97e71c0ab48ac08281bc2cfe4e89ae0183ee51",
+    "exact_current_chunk128_tq4_runner_log": "65561e7f723e18df616f8a83d52f47d391d56fbaed3283fe9970a5daedaaf310",
+    "exact_current_chunk128_tq4_metrics": "9a26422963fee98bf86bc3ad83e87948ca25340a11d1d5792bf320f08e8d0b98",
+    "exact_current_default_fp16_runner_log": "b74be3d8431aed4788c8accb63c18cc7abd75a5010189d047ee0c1d7ebe18e2a",
+    "exact_current_default_fp16_metrics": "1b687111a9e7951d109498b30c91ee42ac10cf356de2f7a3bf83b5031068c322",
+    "exact_current_default_tq4_runner_log": "efc699e5a3495128ddf93ce9c5e8de5e68a08f96cd24e4e9ec8133a756de998f",
+    "exact_current_default_tq4_metrics": "232844bb3275e171c0847b1a4900db6d35fcc52849d37b00c04b676af0e4ead0",
+    "exact_current_fp16_performance_log": "e036d32532c35bac04a422f5d7c375dc565bb204b452f8e9992654a59f64d149",
+    "exact_current_tq4_performance_log": "67990ab271fbc99de9b8f2326ab793cc734b999dee3636c5d11f2b73098feb1c"
+  },
+  "evidence_location": "/mnt/d/TurboQuant-QNN/stages/phase3-htp-kv-append/full-model/evidence (pos_*.log, neg_*.log, fault_*.log), /mnt/d/TurboQuant-QNN/stages/phase3-final-current-chunk128, and /mnt/d/TurboQuant-QNN/stages/phase3-final-current-default-evidence; compact SHA bindings are stored in evidence_sha256 above",
+  "final_current_source_and_performance_receipt": "benchmarks/qwen3-1.7b-phase3-kv-append-final.json",
+  "remaining_for_phase3d": [],
+  "honest_verdict": "Phase 3D is complete for both execution profiles on real S26 hardware: chunk_ppl_128 (224 appends) and the default prefill+decode profile (84 appends, M=16 then M=1), each with zero CPU appends, byte-exact KV payload, TQ4 norm metadata, sequence metadata, logits and argmax versus the CPU backend, both perplexity baselines reproduced exactly, three fail-closed negative controls, and the mid-execute failure/retry contract demonstrated. The exact current source/runner was rerun for both policies and both profiles. Performance is measured but not optimized: persistent whole-plane output registration, head batching and FP32 gather removal are explicitly deferred. Multi-allocation/threaded serving and a dedicated greedy smoke remain outside the accepted single-session teacher-forced scope.",
+  "phase3a_reverification": {
+    "command": "scripts/phase3_kv_append_adapter.sh all",
+    "runs_on_production_and_fault_test_binaries": true,
+    "checks_per_run": 38,
+    "matrix": "production binary: 15 positive + 21 pre-execute negative; fault-enabled test binary: 2 mid-execute/retry",
+    "failures": 0,
+    "result": "ALL CHECKS PASSED; the production binary contains no fault hook and the fault-enabled binary is used only for the two injected-failure cases",
+    "phase3b_regression": "3B PARITY: ALL CHECKS PASSED (rc=0)",
+    "phase3c_regression": "3C PARITY: ALL CHECKS PASSED (rc=0)"
+  },
+  "phase2_baseline_reverified_with_the_3d_runner": {
+    "note": "Both CPU-append baselines were re-measured on the S26 with the Phase-3D runner (rpcmem store code present, --kv-append-backend cpu) and reproduce the recorded Phase-2 chunk128 values bit-exactly, so the 3D changes are numerically inert on the CPU path.",
+    "fp16": {
+      "perplexity": 10.709991109391739,
+      "baseline": 10.709991109391739,
+      "identical": true
+    },
+    "tq4-lm-wht": {
+      "perplexity": 22.95641327949997,
+      "baseline": 22.95641327949997,
+      "identical": true
+    },
+    "counters_each_run": {
+      "cpu_append_calls": 224,
+      "htp_append_calls": 0,
+      "cpu_attention_calls": 224,
+      "kv_output_staging_copies": 0,
+      "host_fallback": false,
+      "htp_linear_calls": 1576,
+      "kv_commits": 224
+    }
+  },
+  "root_cause_investigation": {
+    "initial_wrong_conclusion": "An earlier revision of this receipt claimed op-package registration and contextCreateFromBinary were mutually exclusive on one backend. That was wrong: it generalised from single-backend experiments only.",
+    "two_backend_experiment": {
+      "probe": "device/tq_two_backend_probe.cpp",
+      "design": "ONE dlopen of libQnnHtp.so, TWO backend handles: A deserializes the real prebuilt Phase-2 context shards, B registers the op packages and composes, finalizes and EXECUTES an append into rpcmem. Both creation orders tested.",
+      "result": "TWO_BACKENDS_COEXIST in both orders, including with all eight Phase-2 shards (3,461,140,744 bytes) resident: A contextCreateFromBinary rc=0 for every shard, B registerOpPackage rc=0, contextCreate rc=0, graphExecute rc=0, APPEND_CANARY wrote_output=1."
+    },
+    "actual_root_cause": "The CDSP resolves an op-package skel relative to the process working directory. The device script runs the runner from the stage root, but the skel was staged only under kv_append/, so QnnContext_create returned 4007 (OP_PACKAGE_REGISTRATION_FAILED). Bisected with the probe holding everything else fixed: cwd=<probe dir> rc=0 vs cwd=<stage root> rc=4007, while backend path, ARM package path, LD_LIBRARY_PATH and ADSP_LIBRARY_PATH were each proven irrelevant.",
+    "fix": "Stage libOpPkgExample_v81skel.so at the stage root beside libQnnHtpV81Skel.so (optional_stage_files()). No context binary was regenerated. Phase-2 model bytes remain unchanged; the separately disclosed hardlink incident affected historical runner logs and metrics.",
+    "regression_test": "Reproduced on hardware as a negative control: hiding the root skel restores the exact 4007 failure, fail-closed."
+  },
+  "full_model_integration": {
+    "runner_flags": "--kv-append-backend cpu|htp, --kv-append-adapter-dir DIR, --kv-store auto|file|rpcmem",
+    "kv_store": "Application-owned rpcmem/ION allocation with the SAME TqKvBufferDescriptor geometry, header, sequence metadata and offset/stride table as the file store. packed_K, packed_V, TQ4 norm metadata and sequence metadata share one allocation that CPU attention reads directly. No second cache, no full-cache copy, no HTP->CPU copy.",
+    "adapter_lifetime": "The adapter owns a second backend handle from the same single libQnnHtp.so. Its backend/context/graphs/input buffers are built once, BEFORE any linear graph executes (tq_kv_append_htp_prepare); an RAII guard shuts it down on every exit path. One session for the whole run (adapter_sessions_created=1).",
+    "durability": "rpcmem backing replaces msync with one explicit post-run snapshot (KV_POST_RUN_SNAPSHOT), which is a verification artifact, not runtime staging: kv_output_staging_copies stays 0.",
+    "counters_verified_both_policies": {
+      "htp_append_calls": 224,
+      "cpu_append_calls": 0,
+      "cpu_attention_calls": 224,
+      "htp_linear_calls": 1576,
+      "kv_commits": 224,
+      "adapter_graph_executes": 3584,
+      "kv_output_staging_copies": 0,
+      "adapter_sessions_created": 1,
+      "adapter_rejected_calls": 0,
+      "host_fallback": false
+    },
+    "counter_enforcement": "The runner asserts these internally AND scripts/phase2_full_model.py re-derives them from the commit count (appends == commits == attention calls, executes == appends * kv_heads * 2, staging == 0, sessions == 1), so a patched runner cannot claim an HTP run it did not perform."
+  },
+  "byte_parity_cpu_vs_htp": {
+    "tool": "scripts/phase3d_compare_kv.py (no tolerance; first mismatch reported as plane/layer/head/token/byte)",
+    "scope": "28 layers, 8 chunks, 1024 tokens, 1023 targets, chunk_size=128, CURRENT_PACKED",
+    "fp16": {
+      "verdict": "BYTE_EXACT",
+      "allocation_bytes": 117442560,
+      "compared": [
+        "kv_allocation",
+        "packed_K_plane",
+        "packed_V_plane",
+        "sequence_metadata",
+        "8 x chunk logits",
+        "argmax per chunk"
+      ]
+    },
+    "tq4-lm-wht": {
+      "verdict": "BYTE_EXACT",
+      "allocation_bytes": 121112576,
+      "compared": [
+        "kv_allocation",
+        "packed_K_plane",
+        "packed_V_plane",
+        "norm_K_plane",
+        "norm_V_plane",
+        "sequence_metadata",
+        "8 x chunk logits",
+        "argmax per chunk"
+      ]
+    },
+    "comparison_caveat": "The CPU-append side runs on the file-backed KV store and the HTP-append side on the rpcmem/ION store, because the adapter needs an rpcmem fd. The comparison therefore covers append backend AND KV backing together, not the backend in isolation. --kv-store rpcmem can put the CPU backend on rpcmem too; the byte-exact result already bounds the combined difference at zero."
+  },
+  "s26_ppl_gate": {
+    "protocol": "same model, artifact, tokens (SHA ae46131c...), scoring protocol as the Phase-2 CPU baseline",
+    "fp16": {
+      "cpu_append": 10.709991109391739,
+      "htp_append": 10.709991109391739,
+      "baseline": 10.709991109391739,
+      "identical": true,
+      "summed_nll_fp32": 2425.714126586914
+    },
+    "tq4-lm-wht": {
+      "cpu_append": 22.95641327949997,
+      "htp_append": 22.95641327949997,
+      "baseline": 22.95641327949997,
+      "identical": true,
+      "summed_nll_fp32": 3205.670082092285
+    }
+  },
+  "negative_controls_on_device": {
+    "non_rpcmem_allocation": {
+      "trigger": "--kv-store file",
+      "status": "non-OK",
+      "message": "KV allocation is not an rpcmem/ION buffer",
+      "effects": "no logits, committed_tokens=0 and generation=0 in every layer state, no CPU fallback"
+    },
+    "missing_append_model": {
+      "status": "non-OK",
+      "message": "dlopen(append model) failed",
+      "effects": "fails during prepare, before the run starts; no cache, no outputs"
+    },
+    "missing_op_package_skel": {
+      "status": "non-OK",
+      "message": "QnnContext_create failed rc=4007",
+      "effects": "fails during prepare; no cache, no outputs"
+    }
+  },
+  "failure_commit_contract": {
+    "model": "logical commit, not byte rollback",
+    "guarantees": [
+      "committed sequence metadata (committed_tokens/generation) is never written by the append kernel",
+      "already-committed token regions are never touched: writes only target slots at position >= committed_tokens",
+      "on any append failure the application runs neither attention nor the metadata commit",
+      "a retry rewrites the whole target slot range, so a completed retry is byte-identical to a clean first attempt"
+    ],
+    "explicitly_allowed": "A single append issues kv_heads*2 sequential executes; a failure reported after N successful executes may leave exactly those N target UNCOMMITTED slots written. Undoing that would require copying the plane, which costs more than the guarantee is worth.",
+    "checked_before_any_execute": "descriptor, geometry, capacity, transforms, and value/transform finiteness"
+  },
+  "artifact_isolation": {
+    "phase2_baseline": {
+      "path": ".phase2_full_model/qwen3-1.7b-all-w16a16-chunk128-v81",
+      "manifest_file_sha256": "32f22aa58a5a912e34e75d998e1883972bee8e712c0786eb7be1c8b7c6485a24",
+      "manifest_canonical_sha256": "6481d7375a037ae0b0faa36acf08b21a131984228a510fc5b4ba682ce40d180d",
+      "state": "model inputs and manifest currently match the baseline bytes and have no calibration_source_drift key; runner logs and metrics are replacement CPU remeasurements because the original evidence was overwritten through an earlier hardlink"
+    },
+    "phase3_derived": {
+      "path": ".phase3_full_model/qwen3-1.7b-chunk128-v81-phase3",
+      "relationship": "weights, calibration, DLCs, contexts and other immutable payloads still share hardlinked inodes; mutable manifest, runner logs and metrics are separate files. The derivative alone carries calibration_source_drift and derived_from_phase2_artifact.",
+      "contexts_regenerated": false
+    }
+  },
+  "artifacts_sha256_note": "full_model_run_artifacts_sha256 is bound by the preserved full-model metrics provenance; adapter_verification_artifacts_sha256 identifies the final clean rebuild used for the 38-case adapter suite. The mutable stage currently holds the latter build. Prefill models are row-shape specific: _r16 serves the default profile and _r128 serves chunk_ppl_128.",
+  "default_profile_prefill_decode": {
+    "artifact": ".phase3_full_model/qwen3-1.7b-all-w16a16-v81-phase3 (derived copy; Phase-2 model inputs are currently pristine, while the historical runner-log/metrics evidence loss is disclosed below)",
+    "schedule": "M=16 prefill + 2 x M=1 decode, 28 layers -> 84 appends",
+    "row_shapes_prepared": [
+      16,
+      1
+    ],
+    "counters_both_policies": {
+      "htp_append_calls": 84,
+      "cpu_append_calls": 0,
+      "cpu_attention_calls": 84,
+      "adapter_graph_executes": 1344,
+      "kv_output_staging_copies": 0,
+      "adapter_sessions_created": 1,
+      "host_fallback": false
+    },
+    "byte_parity": {
+      "fp16": "tq_cache.bin + prefill/decode_000/decode_001 logits all identical",
+      "tq4-lm-wht": "tq_cache.bin + prefill/decode_000/decode_001 logits all identical",
+      "byte_exact_sha256": {
+        "fp16_cache": "f69f4ec6101dd96a24b7ccaf31e09ee8ec27cfd9562fd5b3dab8d48fbab9d9bb",
+        "fp16_prefill_logits": "d3ca885af7cb01f94269ae047274dbff2d39482a4de9c5f4f1345a5a217dcc75",
+        "fp16_decode_000_logits": "d63c0009e07e263c48bcf75e26c9e4796b949329eab706aa7bc168f95cf1968f",
+        "fp16_decode_001_logits": "55eebb9712177e71e2199ccfa182414292e1114271ab45e9c9dce91b341ac663",
+        "tq4_cache": "c1e804789cd1e591719e6148c53ac2da2a7c24e1669c02ad944f50d1fa7b47a1",
+        "tq4_prefill_logits": "36d6f03bdb2aa1c73e915eb1a5744abc381f67942ad717a72795e28e67cef035",
+        "tq4_decode_000_logits": "551a7c324a94400bdcaa573a5de4acaf16b371b83d0affd15e902d02d9c5322f",
+        "tq4_decode_001_logits": "e48ec1e34b95f168a8c162a40f8598ab293c157ab00f9452404d4065e595c089"
+      }
+    },
+    "bugs_this_exposed": [
+      "prepare was handed config_.chunk_size, which is 0 outside chunk_ppl_128, and the adapter rejects rows==0 -- the default profile was not merely unmeasured, it could not run. Fixed by preparing every row shape the profile issues (chunk_size, or prefill_tokens plus 1 for decode).",
+      "Every append model declares the same graph name, so composing two row shapes into one context failed with MODEL_GRAPH_ERROR. Fixed by giving each {encoding, rows} graph its own QNN context.",
+      "Prefill append models are row-shape specific; the runner now selects libqnn_*_prefill_r{rows}.so and both r16 and r128 are staged."
+    ]
+  },
+  "mid_execute_failure_and_retry": {
+    "mechanism": "Fault-enabled test builds only: TQ_KV_APPEND_HTP_FAIL_AFTER_EXECUTES=N reports failure after exactly N successful HTP graph executes. It is read per append so a retry can clear it. The production adapter probe and production runner are built without TQ_KV_APPEND_FAULT_INJECTION and contain no fault-hook marker.",
+    "probe_case": "scripts/phase3_kv_append_adapter.sh verify -> tq_kv_append_htp_fault_probe --case mid-execute-retry, once for fp16 and once for tq4; the other 36 cases use tq_kv_append_htp_probe, and logs are preserved as evidence/fault_mid-execute-retry_{fp16,tq4}.log",
+    "result_fp16": {
+      "fail_after_executes": 8,
+      "of_total_executes": 16,
+      "status": "non-OK",
+      "executes_before_failure": 8,
+      "payload_touched": true,
+      "outside_target_touched": false,
+      "committed_metadata_touched": false,
+      "retry_status": "OK",
+      "retry_mismatches_vs_cpu": 0
+    },
+    "result_tq4": {
+      "fail_after_executes": 8,
+      "of_total_executes": 16,
+      "status": "non-OK",
+      "executes_before_failure": 8,
+      "payload_touched": true,
+      "outside_target_touched": false,
+      "committed_metadata_touched": false,
+      "retry_status": "OK",
+      "retry_mismatches_vs_cpu": 0
+    },
+    "conclusion": "The device probe demonstrates the adapter portion: after exactly eight physical HTP executes only target UNCOMMITTED slots differ, sequence metadata and all other bytes remain unchanged, and a clean retry on the same live session reproduces the CPU result byte for byte. The full-model runner separately guarantees by control flow that any non-OK append aborts before attention and application commit."
+  },
+  "evidence_integrity_correction": {
+    "what_went_wrong": "The Phase-3 derived artifact was created with `cp -al`, so its runner logs and the Phase-2 artifact's runner logs were the same inode. Later HTP runs therefore overwrote the Phase-2 CPU-append logs through the hardlink. An earlier claim in this receipt that the whole Phase-2 artifact was byte-for-byte immutable was WRONG: only manifest.json had been restored.",
+    "what_was_fixed": "The mutable Phase-2 runner logs and metrics were separated from the derivative and restored from re-measured CPU-append runs archived under .phase3d_results/*-cpu/, which reproduce the published perplexities bit-exactly. manifest.json is verified byte-for-byte pristine (file 32f22aa58a5a912e34e75d998e1883972bee8e712c0786eb7be1c8b7c6485a24, canonical 6481d7375a037ae0b0faa36acf08b21a131984228a510fc5b4ba682ce40d180d). Immutable model payloads remain deliberately hardlinked and must be treated read-only.",
+    "what_is_permanently_lost": "The ORIGINAL runner logs and metrics from the session that produced the published Phase-2 numbers. benchmarks/qwen3-1.7b-s26-w16a16-ppl.json records runner hashes 231e1e23... / 576555ac... and metrics hashes 2a655206... / 318676de..., which no longer match the replacement files. The perplexities themselves are unaffected and were reproduced bit-exactly, but those historical hash bindings are broken and are recorded here rather than quietly re-stamped.",
+    "also_fixed": ".phase3d_results/fp16-htp/metrics.json had been copied from the CPU run; it now holds the HTP metrics (backend=htp, htp_append_calls=224). The receipt now separates hashes from the full-model run (V81 skel 87c655b8...) from the final clean adapter-verification build (876df4e6...) and binds both prefill row shapes plus the ignored raw evidence."
+  }
+}

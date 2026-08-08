@@ -71,6 +71,7 @@ from turboquant_qnn.phase2.full_model import (
     StageProvenance,
     activation_transport_contract,
     assert_minimal_stage,
+    optional_stage_files,
     build_device_plan,
     build_receipt_id,
     canonical_json,
@@ -120,6 +121,7 @@ W16_BUILDER = (
     ROOT / "src" / "turboquant_qnn" / "phase2" / "_dlc_builder_w16.py"
 )
 RUNNER_SOURCE = ROOT / "device" / "phase2_full_model.cpp"
+HTP_APPEND_SOURCE = ROOT / "device" / "tq_kv_append_htp.cpp"
 QNN_OPTIONS = {
     "weight_bits": 8,
     "activation_bits": 16,
@@ -1666,6 +1668,8 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
         raise FileNotFoundError(f"Android NDK compiler missing: {compiler}")
     if not RUNNER_SOURCE.exists():
         raise FileNotFoundError(f"full-model native runner missing: {RUNNER_SOURCE}")
+    if not HTP_APPEND_SOURCE.exists():
+        raise FileNotFoundError(f"HTP KV append adapter missing: {HTP_APPEND_SOURCE}")
     subprocess.run(
         [
             str(compiler),
@@ -1676,9 +1680,11 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
             "-Werror",
             "-Wconversion",
             "-static-libstdc++",
+            "-DTQ_WITH_HTP_APPEND",
             "-I",
             str(sdk_root / "include" / "QNN"),
             str(RUNNER_SOURCE),
+            str(HTP_APPEND_SOURCE),
             "-ldl",
             "-o",
             str(output),
@@ -1718,13 +1724,19 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'export ADSP_LIBRARY_PATH="$ROOT:/vendor/dsp/cdsp:/vendor/lib/rfsa/adsp:/system/lib/rfsa/adsp:/dsp"',
                 'KV_MODE="${1:-tq4-lm-wht}"',
                 'case "$KV_MODE" in fp16|tq4-lm-wht) ;; *) echo "invalid KV mode" >&2; exit 64 ;; esac',
+                'KV_APPEND_BACKEND="${2:-cpu}"',
+                'case "$KV_APPEND_BACKEND" in cpu|htp) ;; *) echo "invalid KV append backend" >&2; exit 64 ;; esac',
+                'BACKEND_ARGS=""',
+                'if [ "$KV_APPEND_BACKEND" = htp ]; then '
+                'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
+                'BACKEND_ARGS="--kv-append-backend htp --kv-append-adapter-dir $ROOT/kv_append"; fi',
                 'OUTPUT_DIR="outputs_${KV_MODE}"',
                 'CACHE_PATH="tq_cache_${KV_MODE}.bin"',
                 'rm -rf "$ROOT/$OUTPUT_DIR"',
                 'rm -f "$ROOT/$CACHE_PATH"',
                 'exec "$ROOT/phase2_full_model" --plan "$ROOT/full_model.plan" '
                 '--kv-mode "$KV_MODE" --token-mode teacher --chunk-size 128 '
-                '--output-dir "$OUTPUT_DIR" --cache-path "$CACHE_PATH"',
+                '--output-dir "$OUTPUT_DIR" --cache-path "$CACHE_PATH" $BACKEND_ARGS',
                 "",
             )
         )
@@ -1738,10 +1750,16 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'export ADSP_LIBRARY_PATH="$ROOT:/vendor/dsp/cdsp:/vendor/lib/rfsa/adsp:/system/lib/rfsa/adsp:/dsp"',
             'KV_MODE="${1:-tq4-lm-wht}"',
             'case "$KV_MODE" in fp16|tq4-lm-wht) ;; *) echo "invalid KV mode" >&2; exit 64 ;; esac',
+            'KV_APPEND_BACKEND="${2:-cpu}"',
+            'case "$KV_APPEND_BACKEND" in cpu|htp) ;; *) echo "invalid KV append backend" >&2; exit 64 ;; esac',
+            'BACKEND_ARGS=""',
+            'if [ "$KV_APPEND_BACKEND" = htp ]; then '
+            'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
+            'BACKEND_ARGS="--kv-append-backend htp --kv-append-adapter-dir $ROOT/kv_append"; fi',
             'rm -rf "$ROOT/outputs"',
             'rm -f "$ROOT/tq_cache.bin"',
             'exec "$ROOT/phase2_full_model" --plan "$ROOT/full_model.plan" '
-            '--kv-mode "$KV_MODE"',
+            '--kv-mode "$KV_MODE" $BACKEND_ARGS',
             "",
         )
     )
@@ -1777,6 +1795,21 @@ def stage_artifacts(args: argparse.Namespace) -> None:
     (stage_dir / "contexts").mkdir()
     for shard in manifest["context_shards"]:
         shutil.copy2(artifact_dir / shard["binary"], stage_dir / shard["binary"])
+    adapter_dir = getattr(args, "kv_append_adapter_dir", None)
+    if adapter_dir is not None:
+        adapter_source = Path(adapter_dir).expanduser().resolve()
+        adapter_target = stage_dir / "kv_append"
+        adapter_target.mkdir()
+        for relative in sorted(optional_stage_files()):
+            name = relative.rsplit("/", 1)[-1]
+            source = adapter_source / name
+            if not source.is_file():
+                raise FileNotFoundError(
+                    f"KV append adapter artifact missing: {source}"
+                )
+            destination = stage_dir / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
     (stage_dir / "full_model.plan").write_text(plan)
     _compile_runner(env.sdk_root, ndk_root, stage_dir / "phase2_full_model")
     for source in _runtime_files(env):
@@ -1985,6 +2018,92 @@ def _push_stage_files(
         pushed += len(relative_paths)
 
 
+_KV_APPEND_SUMMARY_RE = re.compile(
+    r"^KV_APPEND_BACKEND_SUMMARY backend=(cpu|htp) htp_append_calls=(\d+) "
+    r"cpu_append_calls=(\d+) cpu_attention_calls=(\d+) "
+    r"adapter_graph_executes=(\d+) adapter_input_copies=(\d+) "
+    r"adapter_input_copy_bytes=(\d+) kv_output_staging_copies=(\d+) "
+    r"adapter_sessions_created=(\d+) adapter_persistent_mem_registrations=(\d+) "
+    r"adapter_transient_mem_registrations=(\d+) adapter_rejected_calls=(\d+) "
+    r"host_fallback=0 pid=(\d+)$",
+    re.MULTILINE,
+)
+
+
+def _parse_kv_append_backend_summary(
+    log: str,
+    *,
+    expected_backend: str,
+    execution: Mapping[str, object],
+    manifest: Mapping[str, object],
+) -> dict[str, object]:
+    """Fail closed on the runner's KV append backend evidence line.
+
+    The runner already asserts these counters internally; re-deriving the
+    expectations here means a silently patched runner cannot claim an HTP run
+    it did not perform.  Appends == commits == CPU attention calls, adapter
+    executes == appends * kv_heads * 2, zero staging copies, one session.
+    """
+
+    matches = _KV_APPEND_SUMMARY_RE.findall(log)
+    if len(matches) != 1:
+        raise RuntimeError("device log must carry exactly one KV append backend summary")
+    (backend, htp_calls, cpu_calls, attention_calls, executes, input_copies,
+     input_copy_bytes, staging, sessions, persistent_regs, transient_regs,
+     rejected, _pid) = matches[0]
+    summary = {
+        "backend": backend,
+        "htp_append_calls": int(htp_calls),
+        "cpu_append_calls": int(cpu_calls),
+        "cpu_attention_calls": int(attention_calls),
+        "adapter_graph_executes": int(executes),
+        "adapter_input_copies": int(input_copies),
+        "adapter_input_copy_bytes": int(input_copy_bytes),
+        "kv_output_staging_copies": int(staging),
+        "adapter_sessions_created": int(sessions),
+        "adapter_persistent_mem_registrations": int(persistent_regs),
+        "adapter_transient_mem_registrations": int(transient_regs),
+        "adapter_rejected_calls": int(rejected),
+        "host_fallback": False,
+    }
+    if backend != expected_backend:
+        raise RuntimeError(
+            f"device ran KV append backend {backend!r}, expected {expected_backend!r}"
+        )
+    appends = int(execution["kv_commits"])
+    kv_heads = int(manifest["model"]["num_key_value_heads"])
+    if backend == "htp":
+        expected = {
+            "htp_append_calls": appends,
+            "cpu_append_calls": 0,
+            "cpu_attention_calls": appends,
+            "adapter_graph_executes": appends * kv_heads * 2,
+            "kv_output_staging_copies": 0,
+            "adapter_sessions_created": 1,
+            "adapter_rejected_calls": 0,
+        }
+    else:
+        expected = {
+            "htp_append_calls": 0,
+            "cpu_append_calls": appends,
+            "cpu_attention_calls": appends,
+            "adapter_graph_executes": 0,
+            "kv_output_staging_copies": 0,
+            "adapter_sessions_created": 0,
+            "adapter_rejected_calls": 0,
+        }
+    mismatched = {
+        key: (summary[key], value)
+        for key, value in expected.items()
+        if summary[key] != value
+    }
+    if mismatched:
+        raise RuntimeError(
+            f"KV append backend counters differ from the executed schedule: {mismatched}"
+        )
+    return summary
+
+
 def run_device(args: argparse.Namespace) -> None:
     artifact_dir = args.artifact_dir.resolve()
     stage_dir = args.stage_dir.resolve()
@@ -2015,9 +2134,25 @@ def run_device(args: argparse.Namespace) -> None:
     _verify_pushed_stage(adb, remote_dir, provenance["files"])
     profile = manifest_execution_profile(manifest)
     kv_mode = str(args.kv_mode)
+    kv_append_backend = str(getattr(args, "kv_append_backend", "cpu"))
+    if kv_append_backend not in ("cpu", "htp"):
+        raise ValueError("--kv-append-backend must be cpu or htp")
+    if kv_append_backend == "htp":
+        missing_adapter = sorted(
+            name
+            for name in optional_stage_files()
+            if not (stage_dir / name).is_file()
+        )
+        if missing_adapter:
+            raise FileNotFoundError(
+                "HTP KV append backend requires the adapter artifacts in the "
+                f"stage; missing={missing_adapter} (stage with --kv-append-adapter-dir)"
+            )
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
         output_tag, remote_output_dir, remote_cache_name = _chunk_runtime_names(kv_mode)
         script_argument = " " + shlex.quote(kv_mode)
+        if kv_append_backend != "cpu":
+            script_argument += " " + shlex.quote(kv_append_backend)
         log_name = f"device_run.chunk_ppl_128.{output_tag}.log"
         metrics_name = f"device_phase5_metrics.chunk_ppl_128.{output_tag}.json"
     else:
@@ -2025,6 +2160,8 @@ def run_device(args: argparse.Namespace) -> None:
         remote_output_dir = "outputs"
         remote_cache_name = "tq_cache.bin"
         script_argument = " " + shlex.quote(kv_mode)
+        if kv_append_backend != "cpu":
+            script_argument += " " + shlex.quote(kv_append_backend)
         log_name = "device_run.log"
         metrics_name = "device_phase5_metrics.json"
     shell = (
@@ -2069,12 +2206,16 @@ def run_device(args: argparse.Namespace) -> None:
         cache_path,
         kv_mode=kv_mode,
     )
+    kv_append_summary = _parse_kv_append_backend_summary(
+        log, expected_backend=kv_append_backend, execution=execution, manifest=manifest
+    )
     manifest_path = artifact_dir / "manifest.json"
     stage_provenance_path = stage_dir / "stage_provenance.json"
     runner_log_path = artifact_dir / log_name
     metrics = {
         "device": device_identity,
         "kv_mode": kv_mode,
+        "kv_append_backend": kv_append_summary,
         "device_execution": execution,
         "provenance": {
             "manifest_canonical_sha256": sha256_bytes(canonical_json(manifest)),
@@ -2163,6 +2304,13 @@ def parse_args() -> argparse.Namespace:
     stage.add_argument("--sdk-root")
     stage.add_argument("--ndk-root")
     stage.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    stage.add_argument(
+        "--kv-append-adapter-dir",
+        type=Path,
+        default=None,
+        help="directory holding the HTP KV append op package and model libraries; "
+        "staged under kv_append/ for --kv-append-backend htp runs",
+    )
     stage.add_argument("--force", action="store_true")
     stage.set_defaults(func=stage_artifacts)
     run = subparsers.add_parser("run")
@@ -2175,6 +2323,12 @@ def parse_args() -> argparse.Namespace:
         choices=("fp16", "tq4-lm-wht"),
         default="tq4-lm-wht",
         help="KV policy; chunk_ppl_128 keeps policy outputs in separate paths",
+    )
+    run.add_argument(
+        "--kv-append-backend",
+        choices=("cpu", "htp"),
+        default="cpu",
+        help="which backend executes TQ_KV_APPEND; attention always stays on the CPU",
     )
     run.add_argument(
         "--resume-remote",

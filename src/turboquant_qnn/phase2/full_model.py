@@ -66,6 +66,7 @@ ACTIVATION_RANGE_GUARD = 2.0
 CALIBRATION_POLICIES = ("fp16", "tq4-lm-wht")
 FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/phase2_full_model.cpp",
+    "device/tq_kv_append_htp.cpp",
     "device/turboquant_custom_op_api.h",
 )
 CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA = 1
@@ -358,6 +359,61 @@ def _validate_chunk_ppl_calibration_source_fingerprint(
         raise ValueError("chunk PPL calibration source combined SHA-256 differs")
 
 
+def _validate_declared_calibration_source_drift(
+    declared: object,
+    recorded: Mapping[str, object],
+    expected: Mapping[str, object],
+) -> None:
+    """Accept only drift that the artifact itself names, file by file.
+
+    An artifact may legitimately outlive an edit to a calibration source --
+    reusing one calibration across an evaluation-infrastructure change is one
+    such case.  What must not happen is that drift going unnoticed: the
+    artifact has to declare the exact captured/evaluated hash pair for every
+    differing file and a reason; anything the declaration does not name,
+    including a later edit to an already-declared file, still fails closed.
+    """
+
+    if not isinstance(declared, Mapping) or set(declared) != {
+        "schema_version",
+        "reason",
+        "captured_combined_sha256",
+        "evaluated_combined_sha256",
+        "files",
+    }:
+        raise RuntimeError(
+            "chunk PPL calibration sources differ from the exported artifact; "
+            "rerun export, DLC build, and context generation, or record the "
+            "inherited calibration provenance in calibration_source_drift"
+        )
+    if int(declared.get("schema_version", -1)) != CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA:
+        raise ValueError("declared calibration source drift has an unsupported schema")
+    reason = declared.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("declared calibration source drift needs a reason")
+    if declared.get("captured_combined_sha256") != recorded["combined_sha256"]:
+        raise ValueError("declared calibration drift does not match the captured sources")
+    if declared.get("evaluated_combined_sha256") != expected["combined_sha256"]:
+        raise ValueError("declared calibration drift does not match the evaluated sources")
+
+    recorded_files = recorded["files"]
+    expected_files = expected["files"]
+    assert isinstance(recorded_files, Mapping) and isinstance(expected_files, Mapping)
+    actual_drift = {
+        relative: {
+            "captured": recorded_files[relative],
+            "evaluated": expected_files[relative],
+        }
+        for relative in CHUNK_PPL_CALIBRATION_SOURCE_FILES
+        if recorded_files[relative] != expected_files[relative]
+    }
+    if declared.get("files") != actual_drift:
+        raise ValueError(
+            "declared calibration source drift does not enumerate exactly the "
+            "sources that actually differ"
+        )
+
+
 def validate_chunk_ppl_calibration_sources(
     manifest: Mapping[str, object], repo_root: str | Path
 ) -> None:
@@ -371,12 +427,13 @@ def validate_chunk_ppl_calibration_sources(
         return
     recorded = manifest.get("calibration_source")
     _validate_chunk_ppl_calibration_source_fingerprint(recorded)
+    assert isinstance(recorded, Mapping)
     expected = chunk_ppl_calibration_source_fingerprint(repo_root)
-    if recorded != expected:
-        raise RuntimeError(
-            "chunk PPL calibration sources differ from the exported artifact; "
-            "rerun export, DLC build, and context generation"
-        )
+    if recorded == expected:
+        return
+    _validate_declared_calibration_source_drift(
+        manifest.get("calibration_source_drift"), recorded, expected
+    )
 
 
 def verify_file_descriptor(
@@ -1887,13 +1944,49 @@ def expected_stage_files() -> set[str]:
     return files
 
 
+def optional_stage_files() -> set[str]:
+    """Stage artifacts required only by --kv-append-backend htp.
+
+    The HTP KV-append adapter needs its op package (ARM prepare + V81 skel)
+    and the four append model libraries.  They are optional: a cpu-backend
+    stage stays byte-for-byte minimal without them, and a stage carrying them
+    must carry the complete set.
+    """
+
+    return {
+        # The CDSP resolves an op-package skel relative to the process working
+        # directory, and the device script runs the runner from the stage root.
+        # Staging the skel only under kv_append/ makes QnnContext_create fail
+        # with 4007, so it lives at the root beside libQnnHtpV81Skel.so.
+        "libOpPkgExample_v81skel.so",
+        "kv_append/libOpPkgExample_arm.so",
+        "kv_append/libOpPkgExample_v81skel.so",
+        "kv_append/libqnn_tqkv_decode.so",
+        "kv_append/libqnn_tq4_decode.so",
+        # Prefill append models are row-shape specific: r16 serves the default
+        # prefill+decode profile, r128 the chunk_ppl_128 profile.
+        "kv_append/libqnn_tqkv_prefill_r16.so",
+        "kv_append/libqnn_tq4_prefill_r16.so",
+        "kv_append/libqnn_tqkv_prefill_r128.so",
+        "kv_append/libqnn_tq4_prefill_r128.so",
+    }
+
+
 def assert_minimal_stage(paths: Iterable[str], *, require_complete: bool = False) -> None:
     actual = {str(value) for value in paths}
     allowed = expected_stage_files()
-    unexpected = sorted(actual - allowed)
+    optional = optional_stage_files()
+    unexpected = sorted(actual - allowed - optional)
     if unexpected:
         raise ValueError(f"forbidden non-runtime artifact in Phase-5 stage: {unexpected}")
-    if require_complete and actual != allowed:
+    present_optional = actual & optional
+    if present_optional and present_optional != optional:
+        missing_optional = sorted(optional - actual)
+        raise ValueError(
+            "Phase-5 stage carries a partial HTP KV-append adapter; "
+            f"missing={missing_optional}"
+        )
+    if require_complete and actual - optional != allowed:
         missing = sorted(allowed - actual)
         raise ValueError(f"Phase-5 stage is incomplete; missing={missing}")
 

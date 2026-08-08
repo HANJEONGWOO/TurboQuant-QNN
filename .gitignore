@@ -16,3 +16,5 @@ results/
 .phase2_performance/
 .phase2_chunk128_ppl/
 .phase1_current_packed/
+.phase3d_results/
+.phase3_full_model/
