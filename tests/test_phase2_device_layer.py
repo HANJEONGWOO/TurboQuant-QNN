@@ -260,8 +260,8 @@ def test_dlc_builder_uses_graph_name_as_converter_output_stem(
     )
     captured: dict[str, str] = {}
 
-    def fake_convert(onnx_path, dlc_path, sdk_root):
-        del sdk_root
+    def fake_convert(onnx_path, dlc_path, sdk_root, *, float_bitwidth=32):
+        del sdk_root, float_bitwidth
         captured["onnx_graph"] = _dlc_builder.onnx.load(onnx_path).graph.name
         captured["dlc_stem"] = dlc_path.stem
         dlc_path.write_bytes(b"dlc")

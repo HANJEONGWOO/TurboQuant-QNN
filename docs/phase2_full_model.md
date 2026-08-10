@@ -5,24 +5,24 @@ LM head로 확장합니다. 대표 baseline은 Qwen3-4B이고, Qwen3-1.7B도 같
 `--model Qwen/Qwen3-1.7B`와 별도 `--artifact-dir`로 유지합니다. 실행 중 호스트는
 모델 연산에 참여하지 않습니다. S26 CPU가 embedding,
 RMSNorm, RoPE, TurboQuant attention/KV cache, residual과 elementwise MLP를 실행하고,
-S26 HTP가 모든 projection/MLP와 LM head를 선택한 W8A16 또는 W16A16 graph로
+S26 HTP가 모든 projection/MLP와 LM head를 선택한 FP16, W8A16 또는 W16A16 graph로
 실행합니다.
 
-현재 Phase 2 S26 primary baseline profile은 모든 linear와 LM head를 W16A16으로
-실행하는 `all_w16a16_per_row_v1`입니다. 이 profile의 배포·실행 측정은 완료됐지만
-Phase 6 strict correctness gate는 아직 통과하지 못했습니다.
+현재 Phase 2 S26 기본 profile은 activation calibration이 필요 없는
+`all_fp16_v1`입니다. `all_w16a16_per_row_v1`을 포함한 A16 profile은 양자화
+비교를 위해 그대로 지원합니다.
 
 ## 고정된 실행 계약
 
 - 대표 모델: `Qwen/Qwen3-4B`, pinned revision, decoder layer 36개
 - 호환 모델: `Qwen/Qwen3-1.7B`, pinned revision, decoder layer 28개
-- QNN A16 encoding calibration: pinned WikiText-2 `train`, 4B 기본 32개
-  독립 sequence(1.7B는 16개), FP16/TurboQuant 두 KV policy
-- evaluation: 같은 pinned dataset의 `test`, calibration과 겹치면 즉시 실패
+- linear encoding: 기본 FP16은 calibration 없음; A16 profile만 pinned WikiText-2
+  `train`의 4B 32개 독립 sequence(1.7B는 16개)를 사용
+- evaluation: 같은 pinned dataset의 `test`; A16 calibration과 겹치면 즉시 실패
 - shape: prefill `M=16`, decode `M=1` 두 step
 - decoder graph: `36 layers × 7 linears × 2 shapes = 504`
 - LM head graph: `2 shapes`
-- 합계: 이름이 서로 다른 QNN A16 graph 506개
+- 합계: 이름이 서로 다른 QNN graph 506개
 - context: decoder layer 4개씩 9 shard(각 최대 56 graph)와 LM-head shard 1개
 - 기대 HTP 호출: `(36 × 7 + 1) × 3 steps = 759`
 - KV commit: `36 layers × 3 steps = 108`, 최종 committed length 18
@@ -32,18 +32,20 @@ Phase 6 strict correctness gate는 아직 통과하지 못했습니다.
 지원하는 HTP weight profile은 다음과 같습니다. KV policy의 FP16/TurboQuant 선택은
 이 표와 독립적입니다.
 
-| profile | Q/K/V | O projection | MLP | LM head | 상태/용도 |
-| --- | --- | --- | --- | --- | --- |
-| `all_w8a16_per_row_v1` | W8A16 | W8A16 | W8A16 | W8A16 | 기존 대조군 |
-| `qkv_w16a16_rest_w8a16_per_row_v1` | W16A16 | W8A16 | W8A16 | W8A16 | mixed-precision 원인 분리 |
-| `all_w16a16_per_row_v1` | W16A16 | W16A16 | W16A16 | W16A16 | 현재 S26 primary baseline |
+| profile | Q/K/V | O projection | MLP | LM head | activation calibration | 상태/용도 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `all_fp16_v1` | FP16 | FP16 | FP16 | FP16 | 불필요 | **기본값** |
+| `all_w8a16_per_row_v1` | W8A16 | W8A16 | W8A16 | W8A16 | 필요 | 기존 대조군 |
+| `qkv_w16a16_rest_w8a16_per_row_v1` | W16A16 | W8A16 | W8A16 | W8A16 | 필요 | mixed-precision 원인 분리 |
+| `all_w16a16_per_row_v1` | W16A16 | W16A16 | W16A16 | W16A16 | 필요 | 양자화 비교 baseline |
 
 Artifact는 기존 DLC hardlink 재사용을 위해 W8→mixed→all-W16 순서로 만들 수
 있습니다. 정확도 실험은 반대로 all-W16부터 시작하여 mixed, all-W8 순서로
 weight quantization을 늘립니다. 이때 profile 비교는 동일 KV policy, evaluation
 token, QAIRT/V81 target과 A16 transport를 유지해야 합니다.
 
-세 profile 모두 activation은 A16이며 native runner가 각 linear 입력 row를 abs-max
+FP16 profile은 IEEE FP16 graph boundary를 직접 사용하므로 activation scale·offset을
+정하지 않습니다. A16 profile은 native runner가 각 linear 입력 row를 abs-max
 1로 정규화한 뒤 출력을 같은 row scale로 복원합니다. held-out activation 표본은
 QAIRT가 이 QNN A16 input/output의 asymmetric min-max scale·offset을 정할 때
 사용합니다(`calibration_range_guard=2.0`). 이는 `tq4-lm-wht` KV quantizer가
@@ -61,17 +63,17 @@ calibration을 요구한다는 뜻이 아닙니다.
 S26 CPU  token IDs → BF16 embedding
   ├─ layer 0..35
   │    CPU RMSNorm
-  │    HTP q/k/v projection (profile별 W8/W16, A16)
+  │    HTP q/k/v projection (profile별 FP16 또는 W8/W16-A16)
   │    CPU q/k norm + RoPE
   │    CPU TQ_KV_APPEND → cache-only TQ_DECODE_ATTENTION
   │    application KV sequence commit
-  │    HTP o projection (profile별 W8/W16, A16)
+  │    HTP o projection (profile별 FP16 또는 W8/W16-A16)
   │    CPU residual + RMSNorm
-  │    HTP gate/up projection (profile별 W8/W16, A16)
+  │    HTP gate/up projection (profile별 FP16 또는 W8/W16-A16)
   │    CPU SiLU(gate) * up
-  │    HTP down projection (profile별 W8/W16, A16)
+  │    HTP down projection (profile별 FP16 또는 W8/W16-A16)
   │    CPU residual
-  └─ CPU final RMSNorm → HTP LM head (profile별 W8/W16, A16) → logits
+  └─ CPU final RMSNorm → HTP LM head (profile별 FP16 또는 W8/W16-A16) → logits
 ```
 
 한 native 프로세스가 10개 SM8850 offline context를 먼저 모두 불러오고, static CPU
@@ -102,31 +104,34 @@ source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 ```
 
-## 1. 전체 모델 export와 held-out QNN A16 calibration 수집
+## 1. 전체 모델 export와 선택적 QNN A16 calibration 수집
 
 ```bash
 python scripts/phase2_full_model.py export
 ```
 
-export는 BF16 모델을 한 번만 적재하여 embedding, 선택한 모델의 모든 layer에 대한
+기본 `all_fp16_v1` export는 BF16 모델을 한 번만 적재하여 embedding과 선택한
+모델의 모든 layer에 대한
 7개 linear weight,
-norm/rotation/codebook 상수와 실제 full-forward activation을 기록합니다. activation
-표본은 QNN A16 graph encoding에만 사용하며 첫 평가 입력을 재사용하지 않습니다.
+norm/rotation/codebook 상수를 기록하고 activation capture는 건너뜁니다. A16 profile을
+명시한 경우에만 실제 full-forward activation을 기록합니다. 그 표본은 QNN A16 graph
+encoding에만 사용하며 첫 평가 입력을 재사용하지 않습니다.
 dataset 이름/config/revision/split, Arrow 파일 SHA-256, 원문·token SHA-256과 source
 index가 manifest에 남고 calibration/evaluation 교집합은 fail-closed입니다.
 
 calibration forward도 device runner와 같은 `CURRENT_PACKED` 순서를 사용합니다. 즉 각
 layer에서 현재 K/V를 cache에 먼저 append한 뒤, attention이 별도의 exact-current
-operand 없이 그 cache를 읽어 다음 linear의 activation을 만듭니다. 이 의미는 structured
-Phase 5 manifest schema 4의 최상위와 calibration provenance 양쪽에
+operand 없이 그 cache를 읽어 다음 linear의 activation을 만듭니다. 이 의미는
+structured A16 Phase 5 manifest schema 4의 최상위와 calibration provenance 양쪽에
 `tq_custom_op_current_packed_v1`로 기록됩니다.
 
-기본 artifact 위치는 `.phase2_full_model/qwen3-4b`입니다. 1.7B를 선택하면
+기본 artifact 위치는 `.phase2_full_model/qwen3-4b-all-fp16-v81`입니다. 1.7B를 선택하면
 `.phase2_full_model/qwen3-1.7b`를 사용합니다. 기존 artifact를 다시
 만들 때만 `--force`를 사용합니다.
 
-> 현재 legacy W8 manifest는 schema 3, structured precision-profile manifest는
-> schema 4이며 DLC build/context receipt는 schema 3입니다. 그보다 오래된
+> 현재 legacy W8 manifest는 schema 3, structured A16 manifest는 schema 4,
+> calibration-free FP16 manifest는 schema 5이며 DLC build/context receipt는
+> schema 3입니다. 그보다 오래된
 > exact-current artifact는 호환되지 않으므로 `export --force`부터 다시 생성해야
 > 합니다. 기존 stage도 새 manifest/plan hash 검증에 실패합니다.
 
@@ -136,32 +141,23 @@ Phase 5 manifest schema 4의 최상위와 calibration provenance 양쪽에
 python scripts/phase2_full_model.py build
 ```
 
-기본 export artifact는 `all_w8a16_per_row_v1`입니다. 현재 primary all-W16 profile을
-실제 비교 ladder와 같은 순서로 만들려면 다음 명령을 사용합니다.
+기본 export artifact는 calibration-free `all_fp16_v1`입니다. A16 양자화 비교는
+별도 artifact에 profile을 명시하여 생성합니다.
 
 ```bash
-python scripts/phase2_full_model.py derive-precision \
-  --source-artifact-dir .phase2_full_model/qwen3-4b \
-  --artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81 \
-  --profile qkv_w16a16_rest_w8a16_per_row_v1
-python scripts/phase2_full_model.py build \
-  --artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81
-python scripts/phase2_full_model.py context \
-  --artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81
-
-python scripts/phase2_full_model.py derive-precision \
-  --source-artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81 \
+python scripts/phase2_full_model.py export \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
-  --profile all_w16a16_per_row_v1
+  --linear-profile all_w16a16_per_row_v1
 python scripts/phase2_full_model.py build \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81
 ```
 
-각 graph는 profile에 따라 static weight의 output-row axis 0별 signed symmetric
+FP16 graph는 static weight와 input/output 모두 native IEEE FP16이어야 합니다.
+A16 graph는 profile에 따라 static weight의 output-row axis 0별 signed symmetric
 int8 또는 int16과 native uFxp16 input/output을 가져야 합니다. W16 graph는
 SM8850/V81에서 검증한 `--restrict-quantization-steps "-0x8000 0x7F7F"` 계약도
 포함합니다. DLC inspection이 dtype, shape, scale/offset, weight axis와 scale 수를
-확인합니다. build receipt에는 raw weight, QNN A16 calibration, builder,
+확인합니다. build receipt에는 raw weight, 선택적인 QNN A16 calibration, builder,
 converter/quantizer SDK, 옵션 hash와 KV attention semantic ABI가 들어갑니다. raw
 weight나 calibration의 bytes/SHA가 export manifest와 다르면 새 receipt로 승인하지
 않고 빌드 전에 실패합니다.
@@ -173,11 +169,18 @@ weight나 calibration의 bytes/SHA가 export manifest와 다르면 새 receipt�
 빌드하도록 manifest를 만듭니다. 각 성공 graph 뒤 manifest와 receipt를 원자적으로
 갱신하므로, 정상 receipt와 DLC hash가 남아 있으면 재실행 시 그 graph를 재사용합니다.
 
+4B `chunk_ppl_128`의 calibration-free FP16 artifact를 기존 검증된 BF16
+weight/static에서 파생한 실측은 DLC 253개 25분 43초, context 10개 55초, stage
+구성 약 2분입니다. 기존 A16의 모델 적재·static export·32-sequence activation
+capture를 합친 export 구간은 약 1시간 54분이었습니다. FP16은 activation capture를
+생략하지만, 위 시간은 static 재사용 결과이므로 완전한 cold export 시간으로
+해석하지 않습니다.
+
 ## 3. SM8850 offline context 구성
 
 ```bash
 python scripts/phase2_full_model.py context \
-  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81
+  --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81
 ```
 
 `qnn-context-binary-generator`가 `--htp_socs sm8850`과 raw client-buffer I/O로
@@ -193,9 +196,9 @@ Windows `adb.exe`가 읽을 수 있는 `/mnt/c` 아래에 stage를 만듭니다.
 
 ```bash
 python scripts/phase2_full_model.py stage \
-  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
-  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
-  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81
+  --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
+  --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-fp16-v81
 ```
 
 stage 전에 평가 input ID SHA와 embedding/final norm 및 선택한 모델의 모든 CPU static
@@ -220,20 +223,20 @@ native runner가 이 값을 요구하므로 예전 plan을 새 binary와 수동 
 /mnt/c/adb/adb.exe devices
 
 python scripts/phase2_full_model.py run \
-  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
-  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
+  --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
   --adb /mnt/c/adb/adb.exe \
-  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81
+  --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-fp16-v81
 ```
 
 대용량 context/embedding push가 중단된 경우에는 다음처럼 재개합니다.
 
 ```bash
 python scripts/phase2_full_model.py run \
-  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
-  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
+  --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
   --adb /mnt/c/adb/adb.exe \
-  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81 \
+  --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-fp16-v81 \
   --resume-remote
 ```
 
@@ -261,24 +264,27 @@ length가 18인지 ABI 수준에서 다시 확인합니다. 성공 시 다음 �
 perplexity, 생성 품질, latency, token/s, peak memory와 CPU↔HTP 복사량의 최종 기준선은
 다음 실기기 correctness·성능 측정 단계에서 별도로 산출해야 합니다.
 
-## 현재 all-W16A16 실기기 측정 상태
+## 현재 FP16 / all-W16A16 실기기 측정 상태
 
-대표 `Qwen3-4B all_w16a16_per_row_v1` artifact를 S26 Ultra(SM8850/V81)의
-`chunk_ppl_128` 프로필로 실행한 결과는 다음과 같습니다.
+대표 Qwen3-4B artifact를 S26 Ultra(SM8850/V81)의 `chunk_ppl_128` 프로필로
+실행한 결과는 다음과 같습니다.
 
 | 항목 | 결과 |
 | --- | ---: |
 | resident graph / HTP 호출 | `253 / 2024` |
 | layer KV transition | `288` |
 | host fallback | `false` |
-| native A16 saturation counter | input/output 모두 `0` |
+| FP16 transport / A16 saturation | direct IEEE FP16, calibration 없음 / A16 input·output `0` |
 | file-backed context mmap | `10` |
-| FP16 / TQ4 PPL | `10.0002767 / 11.7211343` |
+| 기본 `all_fp16_v1`의 FP16 / TQ4 PPL | `9.9623108 / 10.9299883` |
+| 비교 `all_w16a16_per_row_v1`의 FP16 / TQ4 PPL | `10.0002767 / 11.7211343` |
 
-Phase 5 manifest SHA-256은
+FP16 / W16A16 manifest file SHA-256은 각각
+`b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284`와
 `9cddf3edd5c31c4a78112d212a3ce241d9f25c3747ef298e9c046693d8e483ba`입니다.
 이 표는 전체 graph의 실기기 배포와 실행이 측정됐다는 증거입니다. 출력 정확도가
 원 BF16 모델과 bit-exact라는 뜻은 아닙니다. Phase 3 HTP append와의 전체-buffer
 byte parity 및 PPL 보존은 별도 receipt
+`benchmarks/qwen3-4b-s26-fp16-phase23-baseline.json`과
 `benchmarks/qwen3-4b-phase3-kv-append-final.json`에 기록합니다. 이전 1.7B 기본
 프로필의 394 graph/591 HTP 호출 결과는 M=16/M=1 shape regression으로 보존합니다.

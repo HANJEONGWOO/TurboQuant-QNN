@@ -1,0 +1,143 @@
+{
+  "schema": 1,
+  "scope": "qwen3_4b_s26_fp16_phase2_phase3_baseline",
+  "measured_at": "2026-08-10",
+  "model": {
+    "id": "Qwen/Qwen3-4B",
+    "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+    "layers": 36,
+    "hidden_size": 2560,
+    "kv_heads": 8,
+    "head_dim": 128
+  },
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850",
+    "dsp_arch": "hexagon-v81"
+  },
+  "linear_profile": {
+    "name": "all_fp16_v1",
+    "projection_mlp_lm_head": "S26 HTP IEEE FP16",
+    "activation_transport": "fp16_ieee_direct_v1",
+    "activation_calibration_required": false,
+    "default": true
+  },
+  "workload": {
+    "profile": "chunk_ppl_128",
+    "schedule": "8 x M=128 teacher-forced chunks",
+    "input_tokens": 1024,
+    "target_count": 1023,
+    "scored_rows": [128, 128, 128, 128, 128, 128, 128, 127],
+    "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f",
+    "kv_read_contract": "current_packed",
+    "htp_linear_calls": 2024,
+    "cpu_attention_calls": 288,
+    "graphs_resident": 253,
+    "contexts_resident": 10
+  },
+  "build_efficiency": {
+    "source_static_reused": true,
+    "activation_capture_performed": false,
+    "dlc_graph_count": 253,
+    "dlc_build_seconds": 1543.010656118393,
+    "context_count": 10,
+    "context_generation_seconds": 55.3612003326416,
+    "stage_assembly_seconds_approx": 120,
+    "stage_files_excluding_provenance": 355,
+    "stage_directory_bytes": 8954547921,
+    "caveat": "These are measured reuse-build timings. A complete cold model download and BF16 weight/static export was not timed."
+  },
+  "artifact_identity": {
+    "manifest_file_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284",
+    "manifest_canonical_sha256": "acf543905edcfe6bb0258084764a3d290247ed6a14e9b6b2603e6b3f3773f16b",
+    "stage_provenance_sha256": "c184c1ffb6d7e699aedfe11f426178b8b48c2f8f790f9ff7aa4359d93ca5c19c",
+    "runner_source_sha256": "c3ebba6a626625e1490c81afc721054c86c15b1cbb041ed142e13b5875b6703b",
+    "runner_sha256": "7da23d4d0e969b41b7319af8c80dfd2896e90dd9bf11b7efe178bd204860e267",
+    "v81_op_package_sha256": "876df4e65e6b5a0024badecc6802abf420e9033ffeecd5dd080153063115f571",
+    "arm_op_package_sha256": "1c5ebe26a9ece9e0c6c0aeb1feb9c1de36fcd928e1ec7745bc9323de5971fb42",
+    "fp16_rows128_model_sha256": "9ec3ae89d906a90679b62eab9e8996e15b8dc6e1b716bbf630cd7ab20f6d3c16",
+    "tq4_rows128_model_sha256": "26569ee10afd1df4bb5219b295f4ab1d855a99872ee129139b4f80b2b7f46525"
+  },
+  "results": {
+    "fp16": {
+      "phase2_cpu_append": {
+        "ppl": 9.962310750844026,
+        "summed_nll_fp32": 2351.681655883789,
+        "cpu_append_calls": 288,
+        "htp_append_calls": 0,
+        "score_sha256": "483c5ea1744a92f17ab02b1f9b00062f268822ea21df9189abcaa1674664492f",
+        "metrics_sha256": "490f12649bd9b7fbb6f6467717520c204e56f62dfbcc88bd0af69889c8c1b97a",
+        "runner_log_sha256": "168ed51b0653cdf6500f787c3c593409407a75b19f145e1656b37aa2b4682bcd"
+      },
+      "phase3_htp_append": {
+        "ppl": 9.962310750844026,
+        "summed_nll_fp32": 2351.681655883789,
+        "htp_append_calls": 288,
+        "cpu_append_calls": 0,
+        "adapter_graph_executes": 4608,
+        "cpu_attention_calls": 288,
+        "kv_output_staging_copies": 0,
+        "host_fallback": false,
+        "score_sha256": "6d9cefd8b2b86b73a17700da43926e6bee14655cbb10790985e8e651e969749f",
+        "metrics_sha256": "87ff2539e5a444c48903bc68aefdd4fddf0411b5f0eb4155d9301265b3aa9aab",
+        "runner_log_sha256": "a80f4fb8272f850bf11a43e57f57c396e099c54639a7dcd7311cc1386acedff7"
+      },
+      "cpu_htp_parity": {
+        "verdict": "BYTE_EXACT",
+        "allocation_bytes": 150997504,
+        "compared": "whole KV allocation, packed K/V, sequence metadata, all 8 logits and argmax",
+        "report_sha256": "13860bac9a295a8fe236d0b5227a5758a6f8275212cc6586641e8a7617e07a9f"
+      }
+    },
+    "tq4-lm-wht": {
+      "relative_ppl_delta_vs_fp16_percent": 9.713384701759885,
+      "phase2_cpu_append": {
+        "ppl": 10.929988319258289,
+        "summed_nll_fp32": 2446.5149688720703,
+        "cpu_append_calls": 288,
+        "htp_append_calls": 0,
+        "score_sha256": "90cd0b6d12632be219cc1484e2846f883d92c4ba41b9a2bfd07ab0a61239f0fa",
+        "metrics_sha256": "78fd4916a1e90b6cd7b16df7de46c48ab6fb6f8d71f6596d43165888e1a2802a",
+        "runner_log_sha256": "2ef418d604c06b20a269dc1df8337ce93bbaba84d3b9219fd51d17d3f94c0eb7"
+      },
+      "phase3_htp_append": {
+        "ppl": 10.929988319258289,
+        "summed_nll_fp32": 2446.5149688720703,
+        "htp_append_calls": 288,
+        "cpu_append_calls": 0,
+        "adapter_graph_executes": 4608,
+        "cpu_attention_calls": 288,
+        "kv_output_staging_copies": 0,
+        "host_fallback": false,
+        "score_sha256": "d9afa090b967a1fb6fa8a6106e64bbd5274736a227d5065f28b60458bcbb2715",
+        "metrics_sha256": "6be244ae27cbefcad0bf938d1babb5b6c0e671f75e4cbb269d248c257f7d9447",
+        "runner_log_sha256": "d6eaef9ca3ed77dd61225df23841c9b89a10bb87c0653138d2bb497da6dad42f"
+      },
+      "cpu_htp_parity": {
+        "verdict": "BYTE_EXACT",
+        "allocation_bytes": 155716096,
+        "compared": "whole KV allocation, packed K/V, norm K/V, sequence metadata, all 8 logits and argmax",
+        "report_sha256": "1bbd75eefb3bf4cd0586bd736a213bdc44b97444b0a360448a9a031917a983cf"
+      }
+    }
+  },
+  "comparison_to_w16a16": {
+    "fp16_kv_ppl": {
+      "all_fp16_v1": 9.962310750844026,
+      "all_w16a16_per_row_v1": 10.000276744639326,
+      "fp16_relative_delta_percent": -0.3796494313585086
+    },
+    "tq4_lm_wht_ppl": {
+      "all_fp16_v1": 10.929988319258289,
+      "all_w16a16_per_row_v1": 11.721134306292383,
+      "fp16_relative_delta_percent": -6.749739115346321
+    }
+  },
+  "limitations": [
+    "The Phase-2 CPU append uses file backing while the Phase-3 HTP append uses rpcmem backing; the combined path nevertheless compares byte-exact.",
+    "The full-model run remains single-session and teacher-forced; attention still executes on the S26 CPU.",
+    "FP16 removes activation calibration and shortens graph preparation, but it is not an inference-performance optimization.",
+    "A complete cold export/download timing and a Host FP16 graph-boundary emulator were not measured."
+  ],
+  "verdict": "PASS: all_fp16_v1 is the calibration-free default for Qwen3-4B Phase 2/3. Phase-3 HTP KV append preserves the Phase-2 CPU-append KV allocation, logits, NLL and PPL byte-exactly for fp16 and tq4-lm-wht."
+}

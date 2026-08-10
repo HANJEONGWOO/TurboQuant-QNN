@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure and score the Phase-2 128-row W16A16 PPL profile.
+"""Measure and score the Phase-2 128-row PPL profiles.
 
 The host command consumes the retained encodings from a dedicated
 ``chunk_ppl_128`` Phase-5 artifact.  It applies those encodings around every
@@ -8,9 +8,10 @@ seven 128-row calls plus one 127-row tail call.  The tail deliberately reuses
 the retained M=128 affine encoding; affine scale/offset do not depend on the
 number of rows and the activation transport itself is row-wise.
 
-The score-device command is a pure scorer for eight raw S26 logit files.  The
-device contract emits 128 rows for every file; only 127 rows from the final
-file are scored, giving exactly 1,023 targets.
+The host command remains the retained W16A16 graph-boundary emulator.  The
+score-device command is precision-profile agnostic and is a pure scorer for
+eight raw S26 logit files.  The device contract emits 128 rows for every file;
+only 127 rows from the final file are scored, giving exactly 1,023 targets.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from turboquant_qnn.phase2.full_model import (
     CHUNK_PPL_TARGETS,
     EXECUTION_PROFILE_CHUNK_PPL_128,
     LINEAR_NAMES,
+    WEIGHT_PROFILE_ALL_FP16,
     WEIGHT_PROFILE_ALL_W16A16,
     canonical_json,
     sha256_bytes,
@@ -46,6 +48,7 @@ from turboquant_qnn.phase2.full_model import (
     validate_chunk_ppl_calibration_sources,
     validate_full_model_manifest,
     verify_device_log,
+    manifest_weight_profile,
     weight_quantization_contract,
 )
 from turboquant_qnn.phase2.w16a16_emulation import (
@@ -137,11 +140,15 @@ def _source_hashes() -> dict[str, str]:
 def _report_scope(manifest: Mapping[str, object]) -> str:
     model_id = str(manifest["model"]["id"])
     slug = model_id.rsplit("/", 1)[-1].lower().replace(".", "_").replace("-", "_")
-    return f"{slug}_w16a16_chunk128_teacher_ppl"
+    profile = manifest_weight_profile(manifest)
+    if profile == WEIGHT_PROFILE_ALL_W16A16:
+        return f"{slug}_w16a16_chunk128_teacher_ppl"
+    profile = profile.replace("_v1", "")
+    return f"{slug}_{profile}_chunk128_teacher_ppl"
 
 
 def validate_chunk_manifest(manifest: Mapping[str, object]) -> None:
-    """Require the dedicated prefill-only M=128 all-W16A16 artifact contract."""
+    """Require a supported dedicated prefill-only M=128 artifact contract."""
 
     validate_full_model_manifest(manifest)
     if manifest.get("execution_profile") != EXECUTION_PROFILE:
@@ -168,10 +175,11 @@ def validate_chunk_manifest(manifest: Mapping[str, object]) -> None:
     model = manifest.get("model")
     if not isinstance(model, Mapping):
         raise ValueError("chunk_ppl_128 model identity is missing")
-    if manifest.get("weight_quantization") != weight_quantization_contract(
-        WEIGHT_PROFILE_ALL_W16A16
-    ):
-        raise ValueError("chunk_ppl_128 is not all-W16A16")
+    profile = manifest_weight_profile(manifest)
+    if profile not in (WEIGHT_PROFILE_ALL_FP16, WEIGHT_PROFILE_ALL_W16A16):
+        raise ValueError("chunk_ppl_128 precision profile is not supported")
+    if manifest.get("weight_quantization") != weight_quantization_contract(profile):
+        raise ValueError("chunk_ppl_128 precision contract differs")
 
     graphs = manifest.get("graphs")
     num_layers = int(model["num_hidden_layers"])
@@ -368,6 +376,8 @@ def run_host(args: argparse.Namespace) -> None:
 
     phase5_root = args.phase5_artifact_dir.expanduser().resolve()
     manifest, manifest_path = _load_manifest(phase5_root)
+    if manifest_weight_profile(manifest) != WEIGHT_PROFILE_ALL_W16A16:
+        raise ValueError("host emulation currently requires all_w16a16_per_row_v1")
     input_path = (
         args.input_ids.expanduser().resolve()
         if args.input_ids is not None
@@ -665,7 +675,7 @@ def run_score_device(args: argparse.Namespace) -> None:
         "schema_version": 1,
         "scope": _report_scope(manifest),
         "execution_environment": "S26",
-        "linear_path": "HTP all_w16a16_per_row_v1",
+        "linear_path": f"HTP {manifest_weight_profile(manifest)}",
         "policy": args.policy,
         "evaluation": {
             "input_tokens": INPUT_TOKENS,
@@ -721,7 +731,7 @@ def _common(parser: argparse.ArgumentParser) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Measure or score a supported Qwen3 W16A16 chunk128 teacher PPL"
+        description="Measure or score a supported Qwen3 chunk128 teacher PPL"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     host = subparsers.add_parser("host")

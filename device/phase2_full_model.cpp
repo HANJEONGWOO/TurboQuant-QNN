@@ -60,6 +60,7 @@ constexpr uint32_t kCacheLayoutLhtc = 2;
 constexpr uint32_t kCacheLayoutLhtd = 3;
 constexpr char kExpectedKvAttentionAbi[] = TQ_CUSTOM_OP_ABI_ID;
 constexpr char kExpectedActivationTransportAbi[] = "a16_per_row_absmax_v1";
+constexpr char kExpectedFp16ActivationTransportAbi[] = "fp16_ieee_direct_v1";
 constexpr float kExpectedActivationNormalizedAbsmax = 1.0f;
 constexpr float kExpectedActivationRangeGuard = 2.0f;
 constexpr size_t kExpectedLayers = 28;
@@ -2177,6 +2178,9 @@ struct GraphSpec {
   std::string name;
   std::string input_name;
   std::string output_name;
+  uint32_t input_dtype = kQnnUfixedPoint16;
+  uint32_t output_dtype = kQnnUfixedPoint16;
+  std::string numeric_format = "fixed_point";
   float input_scale = 0.0f;
   int32_t input_offset = 0;
   float output_scale = 0.0f;
@@ -2235,26 +2239,33 @@ GraphSpec read_graph_spec(const Plan& plan, const std::string& prefix) {
   result.prefix = prefix;
   result.context = plan.size_value(prefix + ".context");
   result.name = plan.get(prefix + ".name");
-  result.input_scale = plan.float_value(prefix + ".input_scale");
-  result.input_offset = plan.int32_value(prefix + ".input_offset");
-  result.output_scale = plan.float_value(prefix + ".output_scale");
-  result.output_offset = plan.int32_value(prefix + ".output_offset");
+  result.input_dtype = static_cast<uint32_t>(plan.size_value(prefix + ".input_dtype"));
+  result.output_dtype = static_cast<uint32_t>(plan.size_value(prefix + ".output_dtype"));
+  if (plan.has(prefix + ".numeric_format")) {
+    result.numeric_format = plan.get(prefix + ".numeric_format");
+  }
+  if (result.numeric_format == "fixed_point") {
+    result.input_scale = plan.float_value(prefix + ".input_scale");
+    result.input_offset = plan.int32_value(prefix + ".input_offset");
+    result.output_scale = plan.float_value(prefix + ".output_scale");
+    result.output_offset = plan.int32_value(prefix + ".output_offset");
+  } else if (result.numeric_format != "fp16") {
+    fail(prefix + " has an unsupported numeric format");
+  }
   result.input_rows = plan.size_value(prefix + ".input_rows");
   result.input_features = plan.size_value(prefix + ".input_features");
   result.output_features = plan.size_value(prefix + ".output_features");
   if (plan.has(prefix + ".input_name")) result.input_name = plan.get(prefix + ".input_name");
   if (plan.has(prefix + ".output_name")) result.output_name = plan.get(prefix + ".output_name");
-  if (result.input_scale <= 0.0f || result.output_scale <= 0.0f ||
+  if ((result.numeric_format == "fixed_point" &&
+       (result.input_scale <= 0.0f || result.output_scale <= 0.0f)) ||
       result.input_rows == 0 || result.input_features == 0 || result.output_features == 0) {
     fail(prefix + " has invalid quantization or shape metadata");
   }
-  if (plan.has(prefix + ".input_dtype") &&
-      plan.size_value(prefix + ".input_dtype") != kQnnUfixedPoint16) {
-    fail(prefix + " input is not native QNN uFxp16");
-  }
-  if (plan.has(prefix + ".output_dtype") &&
-      plan.size_value(prefix + ".output_dtype") != kQnnUfixedPoint16) {
-    fail(prefix + " output is not native QNN uFxp16");
+  const uint32_t expected_dtype =
+      result.numeric_format == "fp16" ? kQnnFloat16 : kQnnUfixedPoint16;
+  if (result.input_dtype != expected_dtype || result.output_dtype != expected_dtype) {
+    fail(prefix + " graph dtype does not match its numeric format");
   }
   return result;
 }
@@ -2390,13 +2401,17 @@ TensorMetadata copy_tensor_metadata(const Qnn_Tensor_t& tensor) {
     result.data_type = value.dataType;
     result.encoding_definition = value.quantizeParams.encodingDefinition;
     result.quantization_encoding = value.quantizeParams.quantizationEncoding;
-    if (result.quantization_encoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
-      fail("full-model graph I/O requires per-tensor scale/offset encoding");
-    }
-    result.scale = value.quantizeParams.scaleOffsetEncoding.scale;
-    result.offset = value.quantizeParams.scaleOffsetEncoding.offset;
-    if (!(result.scale > 0.0f) || !std::isfinite(result.scale)) {
-      fail("QNN tensor has an invalid scale");
+    if (result.data_type == static_cast<Qnn_DataType_t>(kQnnUfixedPoint16)) {
+      if (result.quantization_encoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
+        fail("fixed-point full-model graph I/O requires scale/offset encoding");
+      }
+      result.scale = value.quantizeParams.scaleOffsetEncoding.scale;
+      result.offset = value.quantizeParams.scaleOffsetEncoding.offset;
+      if (!(result.scale > 0.0f) || !std::isfinite(result.scale)) {
+        fail("QNN tensor has an invalid scale");
+      }
+    } else if (result.data_type != static_cast<Qnn_DataType_t>(kQnnFloat16)) {
+      fail("full-model graph I/O must be uFxp16 or IEEE float16");
     }
     if (value.rank == 0 || value.dimensions == nullptr) {
       fail("QNN tensor has no dimensions");
@@ -2428,10 +2443,12 @@ Qnn_Tensor_t make_client_tensor(const TensorMetadata& metadata, void* data, uint
   Qnn_Tensor_t tensor = QNN_TENSOR_INIT;
   tensor.version = metadata.version;
   Qnn_QuantizeParams_t quant = QNN_QUANTIZE_PARAMS_INIT;
-  quant.encodingDefinition = metadata.encoding_definition;
-  quant.quantizationEncoding = metadata.quantization_encoding;
-  quant.scaleOffsetEncoding.scale = metadata.scale;
-  quant.scaleOffsetEncoding.offset = metadata.offset;
+  if (metadata.data_type == static_cast<Qnn_DataType_t>(kQnnUfixedPoint16)) {
+    quant.encodingDefinition = metadata.encoding_definition;
+    quant.quantizationEncoding = metadata.quantization_encoding;
+    quant.scaleOffsetEncoding.scale = metadata.scale;
+    quant.scaleOffsetEncoding.offset = metadata.offset;
+  }
   if (metadata.version == QNN_TENSOR_VERSION_1) {
     tensor.v1 = QNN_TENSOR_V1_INIT;
     tensor.v1.id = metadata.id;
@@ -2681,29 +2698,38 @@ class QnnRuntime {
     AlignedU16 native_output(output_count);
     std::vector<float> row_restore(spec.input_rows, 1.0f);
     A16Saturation local_saturation;
-    for (size_t row = 0; row < spec.input_rows; ++row) {
-      const size_t base = row * spec.input_features;
-      float absmax = 0.0f;
-      for (size_t feature = 0; feature < spec.input_features; ++feature) {
-        const float value = input[base + feature];
-        if (!std::isfinite(value)) fail(spec.prefix + " received a non-finite input");
-        absmax = std::max(absmax, std::abs(value));
-      }
-      const float restore = absmax > 0.0f ? absmax : 1.0f;
-      row_restore[row] = restore;
-      for (size_t feature = 0; feature < spec.input_features; ++feature) {
-        const size_t index = base + feature;
-        const double normalized =
-            static_cast<double>(input[index]) / static_cast<double>(restore);
-        const double transformed = normalized / graph.input.scale -
-                                   static_cast<double>(graph.input.offset);
-        if (transformed < 0.0) {
-          ++local_saturation.input_low;
-        } else if (transformed > 65535.0) {
-          ++local_saturation.input_high;
+    if (spec.numeric_format == "fp16") {
+      for (size_t index = 0; index < input_count; ++index) {
+        if (!std::isfinite(input[index])) {
+          fail(spec.prefix + " received a non-finite input");
         }
-        const double bounded = std::max(0.0, std::min(65535.0, transformed));
-        native_input.data()[index] = static_cast<uint16_t>(std::round(bounded));
+        native_input.data()[index] = float_to_half(input[index]);
+      }
+    } else {
+      for (size_t row = 0; row < spec.input_rows; ++row) {
+        const size_t base = row * spec.input_features;
+        float absmax = 0.0f;
+        for (size_t feature = 0; feature < spec.input_features; ++feature) {
+          const float value = input[base + feature];
+          if (!std::isfinite(value)) fail(spec.prefix + " received a non-finite input");
+          absmax = std::max(absmax, std::abs(value));
+        }
+        const float restore = absmax > 0.0f ? absmax : 1.0f;
+        row_restore[row] = restore;
+        for (size_t feature = 0; feature < spec.input_features; ++feature) {
+          const size_t index = base + feature;
+          const double normalized =
+              static_cast<double>(input[index]) / static_cast<double>(restore);
+          const double transformed = normalized / graph.input.scale -
+                                     static_cast<double>(graph.input.offset);
+          if (transformed < 0.0) {
+            ++local_saturation.input_low;
+          } else if (transformed > 65535.0) {
+            ++local_saturation.input_high;
+          }
+          const double bounded = std::max(0.0, std::min(65535.0, transformed));
+          native_input.data()[index] = static_cast<uint16_t>(std::round(bounded));
+        }
       }
     }
     Qnn_Tensor_t input_tensor = make_client_tensor(
@@ -2731,42 +2757,53 @@ class QnnRuntime {
     PerformanceTimePoint recover_started{};
     if (performance_) recover_started = PerformanceClock::now();
     std::vector<float> output(output_count);
-    for (size_t row = 0; row < spec.input_rows; ++row) {
-      const size_t base = row * spec.output_features;
-      for (size_t feature = 0; feature < spec.output_features; ++feature) {
-        const size_t index = base + feature;
-        const uint16_t quantized = native_output.data()[index];
-        if (quantized == 0) {
-          ++local_saturation.output_low;
-        } else if (quantized == std::numeric_limits<uint16_t>::max()) {
-          ++local_saturation.output_high;
-        }
-        output[index] =
-            (static_cast<float>(quantized) +
-             static_cast<float>(graph.output.offset)) *
-            graph.output.scale * row_restore[row];
+    if (spec.numeric_format == "fp16") {
+      for (size_t index = 0; index < output_count; ++index) {
+        output[index] = half_to_float(native_output.data()[index]);
         if (!std::isfinite(output[index])) {
-          fail(spec.prefix + " produced a non-finite output");
+          fail(spec.prefix + " produced a non-finite FP16 output");
+        }
+      }
+    } else {
+      for (size_t row = 0; row < spec.input_rows; ++row) {
+        const size_t base = row * spec.output_features;
+        for (size_t feature = 0; feature < spec.output_features; ++feature) {
+          const size_t index = base + feature;
+          const uint16_t quantized = native_output.data()[index];
+          if (quantized == 0) {
+            ++local_saturation.output_low;
+          } else if (quantized == std::numeric_limits<uint16_t>::max()) {
+            ++local_saturation.output_high;
+          }
+          output[index] =
+              (static_cast<float>(quantized) +
+               static_cast<float>(graph.output.offset)) *
+              graph.output.scale * row_restore[row];
+          if (!std::isfinite(output[index])) {
+            fail(spec.prefix + " produced a non-finite output");
+          }
         }
       }
     }
-    saturation_.input_low = checked_add_u64(
-        saturation_.input_low, local_saturation.input_low, "A16 input-low saturation");
-    saturation_.input_high = checked_add_u64(
-        saturation_.input_high, local_saturation.input_high, "A16 input-high saturation");
-    saturation_.output_low = checked_add_u64(
-        saturation_.output_low, local_saturation.output_low, "A16 output-low saturation");
-    saturation_.output_high = checked_add_u64(
-        saturation_.output_high, local_saturation.output_high, "A16 output-high saturation");
-    if (local_saturation.input_low != 0 || local_saturation.input_high != 0 ||
-        local_saturation.output_low != 0 || local_saturation.output_high != 0) {
-      std::cout << "A16_SATURATION step=" << step << " layer=" << layer
-                << " op=" << operation << " graph=" << graph.name
-                << " input_low=" << local_saturation.input_low
-                << " input_high=" << local_saturation.input_high
-                << " output_low=" << local_saturation.output_low
-                << " output_high=" << local_saturation.output_high
-                << " pid=" << getpid() << '\n';
+    if (spec.numeric_format == "fixed_point") {
+      saturation_.input_low = checked_add_u64(
+          saturation_.input_low, local_saturation.input_low, "A16 input-low saturation");
+      saturation_.input_high = checked_add_u64(
+          saturation_.input_high, local_saturation.input_high, "A16 input-high saturation");
+      saturation_.output_low = checked_add_u64(
+          saturation_.output_low, local_saturation.output_low, "A16 output-low saturation");
+      saturation_.output_high = checked_add_u64(
+          saturation_.output_high, local_saturation.output_high, "A16 output-high saturation");
+      if (local_saturation.input_low != 0 || local_saturation.input_high != 0 ||
+          local_saturation.output_low != 0 || local_saturation.output_high != 0) {
+        std::cout << "A16_SATURATION step=" << step << " layer=" << layer
+                  << " op=" << operation << " graph=" << graph.name
+                  << " input_low=" << local_saturation.input_low
+                  << " input_high=" << local_saturation.input_high
+                  << " output_low=" << local_saturation.output_low
+                  << " output_high=" << local_saturation.output_high
+                  << " pid=" << getpid() << '\n';
+      }
     }
     if (performance_) {
       const PerformanceTimePoint recover_finished = PerformanceClock::now();
@@ -2979,9 +3016,9 @@ class QnnRuntime {
   static void validate_graph(const GraphSpec& spec, const GraphMetadata& graph) {
     if (graph.input.data_format != QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER ||
         graph.output.data_format != QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER ||
-        graph.input.data_type != static_cast<Qnn_DataType_t>(kQnnUfixedPoint16) ||
-        graph.output.data_type != static_cast<Qnn_DataType_t>(kQnnUfixedPoint16)) {
-      fail(spec.prefix + " is not a dense native uFxp16 graph");
+        graph.input.data_type != static_cast<Qnn_DataType_t>(spec.input_dtype) ||
+        graph.output.data_type != static_cast<Qnn_DataType_t>(spec.output_dtype)) {
+      fail(spec.prefix + " is not a dense graph with the planned native dtype");
     }
     const std::vector<uint32_t> expected_input = {
         static_cast<uint32_t>(spec.input_rows), static_cast<uint32_t>(spec.input_features)};
@@ -2996,9 +3033,11 @@ class QnnRuntime {
     if (!spec.output_name.empty() && graph.output.name != spec.output_name) {
       fail(spec.prefix + " output tensor name mismatch");
     }
-    if (!close_scale(graph.input.scale, spec.input_scale) ||
-        !close_scale(graph.output.scale, spec.output_scale) ||
-        graph.input.offset != spec.input_offset || graph.output.offset != spec.output_offset) {
+    if (spec.numeric_format == "fixed_point" &&
+        (!close_scale(graph.input.scale, spec.input_scale) ||
+         !close_scale(graph.output.scale, spec.output_scale) ||
+         graph.input.offset != spec.input_offset ||
+         graph.output.offset != spec.output_offset)) {
       fail(spec.prefix + " scale/offset metadata does not match its context binary");
     }
   }
@@ -3152,6 +3191,7 @@ struct ModelConfig {
   float rope_theta = 0.0f;
   std::string cache_abi_id;
   std::string execution_profile = "phase2_default";
+  std::string activation_transport_abi;
 };
 
 ModelConfig read_model_config(const Plan& plan) {
@@ -3160,14 +3200,26 @@ ModelConfig read_model_config(const Plan& plan) {
     fail("full_model.plan KV attention ABI must be " +
          std::string(kExpectedKvAttentionAbi));
   }
-  if (plan.get("activation_transport.abi") != kExpectedActivationTransportAbi ||
-      plan.float_value("activation_transport.normalized_absmax") !=
-          kExpectedActivationNormalizedAbsmax ||
-      plan.float_value("activation_transport.calibration_range_guard") !=
-          kExpectedActivationRangeGuard) {
-    fail("full_model.plan A16 activation transport contract differs");
+  const std::string activation_transport = plan.get("activation_transport.abi");
+  if (activation_transport == kExpectedActivationTransportAbi) {
+    if (plan.get("activation_transport.method") != "per_row_absmax" ||
+        plan.float_value("activation_transport.normalized_absmax") !=
+            kExpectedActivationNormalizedAbsmax ||
+        plan.float_value("activation_transport.calibration_range_guard") !=
+            kExpectedActivationRangeGuard) {
+      fail("full_model.plan A16 activation transport contract differs");
+    }
+  } else if (activation_transport == kExpectedFp16ActivationTransportAbi) {
+    if (plan.get("activation_transport.method") != "direct_ieee_fp16" ||
+        plan.get("activation_transport.dtype") != "QNN_DATATYPE_FLOAT_16" ||
+        plan.get("activation_transport.rounding") != "IEEE_RNE") {
+      fail("full_model.plan FP16 activation transport contract differs");
+    }
+  } else {
+    fail("full_model.plan activation transport ABI is unsupported");
   }
   ModelConfig result;
+  result.activation_transport_abi = activation_transport;
   result.hidden_size = plan.size_value("model.hidden_size");
   result.intermediate_size = plan.size_value("model.intermediate_size");
   result.layers = plan.size_value("model.num_layers");
@@ -3371,11 +3423,18 @@ class FullModelRunner {
               << " input_ids=" << input_ids_relative_
               << " output_dir=" << output_dir_relative_
               << " cache_path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
-    std::cout << "A16_TRANSPORT_READY abi=" << kExpectedActivationTransportAbi
-              << " method=per_row_absmax normalized_absmax="
-              << kExpectedActivationNormalizedAbsmax
-              << " calibration_range_guard=" << kExpectedActivationRangeGuard
-              << " pid=" << getpid() << '\n';
+    if (config_.activation_transport_abi == kExpectedFp16ActivationTransportAbi) {
+      std::cout << "FP16_TRANSPORT_READY abi="
+                << kExpectedFp16ActivationTransportAbi
+                << " method=direct_ieee_fp16 rounding=IEEE_RNE calibration=none"
+                << " pid=" << getpid() << '\n';
+    } else {
+      std::cout << "A16_TRANSPORT_READY abi=" << kExpectedActivationTransportAbi
+                << " method=per_row_absmax normalized_absmax="
+                << kExpectedActivationNormalizedAbsmax
+                << " calibration_range_guard=" << kExpectedActivationRangeGuard
+                << " pid=" << getpid() << '\n';
+    }
     if (options_.performance) {
       std::cout << "PHASE7_MODE performance=1 clock=steady_clock unit=ns prefill_tokens="
                 << config_.prefill_tokens << " decode_steps=" << decode_steps_
@@ -3818,13 +3877,15 @@ class FullModelRunner {
                 << " total_ns=" << run_total_ns << " pid=" << getpid() << '\n';
     }
     log_memory("complete");
-    const A16Saturation& saturation = runtime.saturation_stats();
-    std::cout << "A16_SATURATION_SUMMARY calls=" << runtime.execute_count()
-              << " input_low=" << saturation.input_low
-              << " input_high=" << saturation.input_high
-              << " output_low=" << saturation.output_low
-              << " output_high=" << saturation.output_high
-              << " pid=" << getpid() << '\n';
+    if (config_.activation_transport_abi != kExpectedFp16ActivationTransportAbi) {
+      const A16Saturation& saturation = runtime.saturation_stats();
+      std::cout << "A16_SATURATION_SUMMARY calls=" << runtime.execute_count()
+                << " input_low=" << saturation.input_low
+                << " input_high=" << saturation.input_high
+                << " output_low=" << saturation.output_low
+                << " output_high=" << saturation.output_high
+                << " pid=" << getpid() << '\n';
+    }
     std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
   }
 

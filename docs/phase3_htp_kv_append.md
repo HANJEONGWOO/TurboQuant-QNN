@@ -19,10 +19,11 @@ Intended per-step flow: `tq_kv_append_htp` → completion fence → CPU
 sequence_length / generation. Moving attention onto HTP is **Phase 4**, out of
 scope here.
 
-Representative baseline: Qwen3-4B, profile `all_w16a16_per_row_v1`, SM8850 / Hexagon V81,
-QAIRT 2.48.0.260626, Hexagon SDK 6.6.0.0 (tools 19.0.07), NDK r26c. Phase-2 S26
-`chunk_size=128` teacher-forced PPL baselines this must not regress:
-fp16 = 10.0003, tq4-lm-wht = 11.7211. The former Qwen3-1.7B baseline
+Representative baseline: Qwen3-4B, default profile `all_fp16_v1`, SM8850 /
+Hexagon V81, QAIRT 2.48.0.260626, Hexagon SDK 6.6.0.0 (tools 19.0.07), NDK
+r26c. Phase-2 S26 `chunk_size=128` teacher-forced PPL baselines this must not
+regress are fp16 = 9.9623 and tq4-lm-wht = 10.9300. The retained
+`all_w16a16_per_row_v1` comparison is 10.0003 / 11.7211. The former Qwen3-1.7B baseline
 (10.7100 / 22.9564) remains a historical and M=16/M=1 shape-regression result.
 
 ---
@@ -37,7 +38,7 @@ fp16 = 10.0003, tq4-lm-wht = 11.7211. The former Qwen3-1.7B baseline
 | **3B full op** — `TqKvAppendFp16` custom op + full-buffer parity vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0` over 524672 bytes; M=1 decode + M=16 prefill incl. capacity boundary; guards intact; NaN/Inf fail-closed; negative control + kernel match |
 | **3C** — `TqKvAppendTq4` custom op + full-buffer parity (packed + FP16 norm) vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0`; M=1 decode + M=16 prefill; random/zero/impulse/outlier/boundary; guards; NaN/Inf; negative control + kernel match |
 | **3D-A** — production `tq_kv_append_htp` adapter (both encodings) vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | 15 positive + 21 pre-execute negative + 2 mid-execute/retry cases; whole-allocation parity and 3B/3C regressions green |
-| **3D-B** — `phase2_full_model` integration, rpcmem KV store, `--kv-append-backend cpu\|htp`, full-model parity + PPL gate | **PASS (hardware)** | Qwen3-4B chunk_ppl_128: 288 appends/4608 executes and both policies `BYTE_EXACT`; prior Qwen3-1.7B default prefill+decode: 84 appends, M=16 then M=1, 1344 executes and `BYTE_EXACT`; 0 CPU appends and 0 staging copies throughout; 3 fail-closed controls + mid-execute failure/retry proven |
+| **3D-B** — `phase2_full_model` integration, rpcmem KV store, `--kv-append-backend cpu\|htp`, full-model parity + PPL gate | **PASS (hardware)** | Qwen3-4B FP16/W16A16 chunk_ppl_128: 288 appends/4608 executes and both policies `BYTE_EXACT`; prior Qwen3-1.7B default prefill+decode: 84 appends, M=16 then M=1, 1344 executes and `BYTE_EXACT`; 0 CPU appends and 0 staging copies throughout; 3 fail-closed controls + mid-execute failure/retry proven |
 
 The 3A gates answered the genuine unknowns — **can a custom op-package load and
 execute on a production S26 CDSP, and can an HTP op write into
@@ -61,6 +62,7 @@ scope**; what it does not cover is listed at the end of the 3D-B section.
 Final machine-readable receipts (source/artifact SHA256s, correctness and
 performance evidence):
 `benchmarks/phase3d_kv_append_adapter_receipt.json`,
+`benchmarks/qwen3-4b-s26-fp16-phase23-baseline.json`,
 `benchmarks/qwen3-4b-phase3-kv-append-final.json`, and the former baseline
 `benchmarks/qwen3-1.7b-phase3-kv-append-final.json`. The earlier
 `benchmarks/phase3_htp_feasibility_receipt.json` is retained only as the
@@ -392,9 +394,9 @@ correction is documented under Artifact isolation below.
 
 ### Representative measured result (real S26, Qwen3-4B, 1024 tokens, `chunk_size=128`)
 
-The Phase-2 CPU-append run and Phase-3 HTP-append run use the same 4B model,
-W16A16 contexts, token IDs, KV policy and scoring code. For each KV policy,
-the two runs differ in append backend and its required KV backing only
+For each precision profile and KV policy, the Phase-2 CPU-append run and
+Phase-3 HTP-append run use the same 4B model, context, token IDs and scoring
+code. The two runs differ in append backend and its required KV backing only
 (CPU/file versus HTP/rpcmem). No tolerance is applied.
 
 | counter | value |
@@ -408,17 +410,22 @@ the two runs differ in append backend and its required KV backing only
 | `adapter_sessions_created` | 1 |
 | `host_fallback` | false |
 
-| KV policy | CPU append PPL | HTP append PPL | allocation compared | parity |
-| --- | ---: | ---: | ---: | :---: |
-| `fp16` | 10.000276744639326 | 10.000276744639326 | 150,997,504 B | `BYTE_EXACT` |
-| `tq4-lm-wht` | 11.721134306292383 | 11.721134306292383 | 155,716,096 B | `BYTE_EXACT` |
+| HTP linear profile | KV policy | CPU append PPL | HTP append PPL | allocation compared | parity |
+| --- | --- | ---: | ---: | ---: | :---: |
+| `all_fp16_v1` (default) | `fp16` | 9.962310750844026 | 9.962310750844026 | 150,997,504 B | `BYTE_EXACT` |
+| `all_fp16_v1` (default) | `tq4-lm-wht` | 10.929988319258289 | 10.929988319258289 | 155,716,096 B | `BYTE_EXACT` |
+| `all_w16a16_per_row_v1` | `fp16` | 10.000276744639326 | 10.000276744639326 | 150,997,504 B | `BYTE_EXACT` |
+| `all_w16a16_per_row_v1` | `tq4-lm-wht` | 11.721134306292383 | 11.721134306292383 | 155,716,096 B | `BYTE_EXACT` |
 
 The comparison covers the whole allocation, sequence metadata, all eight
 logits files and argmax; the TQ4 comparison also covers both FP16 norm planes.
-Summed FP32 NLL is exactly equal too (2355.5728607177734 and
-2518.005615234375). All 2024 HTP linear calls report zero A16 endpoint
+Summed FP32 NLL is exactly equal too (FP16 profile: 2351.681655883789 and
+2446.5149688720703; W16A16 profile: 2355.5728607177734 and
+2518.005615234375). The FP16 profile reports direct IEEE FP16 transport with
+no calibration; all 2024 W16A16 HTP linear calls report zero A16 endpoint
 saturation. Machine-readable scores, evidence hashes, counters and verdict are
-in `benchmarks/qwen3-4b-phase3-kv-append-final.json`.
+in `benchmarks/qwen3-4b-s26-fp16-phase23-baseline.json` and
+`benchmarks/qwen3-4b-phase3-kv-append-final.json`.
 
 This makes 4B the Phase-3 quality baseline. The default-profile M=16/M=1 shape
 switch remains covered by the earlier 1.7B hardware run below because the KV

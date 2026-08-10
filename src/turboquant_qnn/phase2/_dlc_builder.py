@@ -106,9 +106,26 @@ def _run(cmd: list[str], env: dict[str, str], produced: Path, what: str) -> None
         )
 
 
-def convert_to_dlc(onnx_path: Path, dlc_path: Path, sdk_root: Path) -> None:
+def convert_to_dlc(
+    onnx_path: Path,
+    dlc_path: Path,
+    sdk_root: Path,
+    *,
+    float_bitwidth: int = 32,
+) -> None:
+    if float_bitwidth not in (16, 32):
+        raise ValueError(f"unsupported float bitwidth: {float_bitwidth}")
     _run(
-        [sys.executable, str(_tool(sdk_root, "qairt-converter")), "-i", str(onnx_path), "-o", str(dlc_path)],
+        [
+            sys.executable,
+            str(_tool(sdk_root, "qairt-converter")),
+            "-i",
+            str(onnx_path),
+            "-o",
+            str(dlc_path),
+            "--float_bitwidth",
+            str(float_bitwidth),
+        ],
         _sdk_env(sdk_root),
         dlc_path,
         "qairt-converter",
@@ -186,6 +203,13 @@ def main() -> None:
         ),
     )
     parser.add_argument("--weight-bits", type=int, default=0, help="0 keeps float weights")
+    parser.add_argument(
+        "--float-bitwidth",
+        type=int,
+        choices=(16, 32),
+        default=32,
+        help="floating graph tensor/weight precision when --weight-bits=0",
+    )
     parser.add_argument("--act-bits", type=int, default=16)
     parser.add_argument("--no-per-row", action="store_true")
     parser.add_argument("--param-calibration", default="min-max")
@@ -234,11 +258,21 @@ def main() -> None:
             # For an explicitly named float graph, convert through a matching
             # stem and then publish under the caller's arbitrary output name.
             source_dlc = tmp_path / f"{args.graph_name}.dlc"
-            convert_to_dlc(onnx_path, source_dlc, sdk_root)
+            convert_to_dlc(
+                onnx_path,
+                source_dlc,
+                sdk_root,
+                float_bitwidth=args.float_bitwidth,
+            )
             os.replace(source_dlc, out)
         else:
             # Exact legacy behavior: float DLC graph name follows output stem.
-            convert_to_dlc(onnx_path, out, sdk_root)
+            convert_to_dlc(
+                onnx_path,
+                out,
+                sdk_root,
+                float_bitwidth=args.float_bitwidth,
+            )
     print(f"OK {out}")
 
 

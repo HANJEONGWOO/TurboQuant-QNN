@@ -41,10 +41,12 @@ from turboquant_qnn.phase2.full_model import (
     LINEAR_NAMES,
     MODEL_QWEN3_4B,
     QNN_DATATYPE_FLOAT_32,
+    QNN_DATATYPE_FLOAT_16,
     QNN_DATATYPE_SFIXED_POINT_16,
     QNN_DATATYPE_SFIXED_POINT_8,
     QNN_DATATYPE_UFIXED_POINT_16,
     WEIGHT_PROFILE_ALL_W16A16,
+    WEIGHT_PROFILE_ALL_FP16,
     WEIGHT_PROFILE_QKV_W16A16,
     WEIGHT_PROFILE_W8A16,
     activation_transport_contract,
@@ -303,6 +305,54 @@ def _qnn(graph, weight_bits: int = 8):
             "offset": 0,
         },
     }
+
+
+def _qnn_fp16(graph):
+    return {
+        "numeric_format": "fp16",
+        "input": {
+            "name": "x",
+            "dtype": QNN_DATATYPE_FLOAT_16,
+            "dimensions": graph["input_dimensions"],
+        },
+        "output": {
+            "name": "y",
+            "dtype": QNN_DATATYPE_FLOAT_16,
+            "dimensions": graph["output_dimensions"],
+        },
+        "weight": {
+            "name": "W_permute",
+            "dtype": QNN_DATATYPE_FLOAT_16,
+            "bitwidth": 16,
+            "dimensions": [
+                graph["output_dimensions"][1],
+                graph["input_dimensions"][1],
+            ],
+        },
+    }
+
+
+def _fp16_manifest():
+    manifest = _manifest()
+    contract = weight_quantization_contract(WEIGHT_PROFILE_ALL_FP16)
+    manifest["weight_quantization"] = contract
+    manifest["activation_transport"] = activation_transport_contract(
+        WEIGHT_PROFILE_ALL_FP16
+    )
+    manifest["calibration"] = {
+        "required": False,
+        "reason": "floating_point_activation",
+        "samples": [],
+        "activation_transport": activation_transport_contract(
+            WEIGHT_PROFILE_ALL_FP16
+        ),
+    }
+    manifest.pop("calibration_source", None)
+    for graph in manifest["graphs"].values():
+        graph["quantization"] = dict(contract["ops"][graph["op"]])
+        graph["qnn"] = _qnn_fp16(graph)
+        graph.pop("calibration", None)
+    return manifest
 
 
 def _manifest():
@@ -693,6 +743,32 @@ def test_derive_precision_reuses_only_qkv_for_all_w16_and_preserves_source(
     assert (source / "manifest.json").read_bytes() == source_manifest_bytes
 
 
+def test_derive_fp16_discards_calibration_and_rebuilds_every_linear(
+    tmp_path: Path,
+):
+    source = tmp_path / "source"
+    target = tmp_path / "fp16"
+    _materialize_precision_source(source)
+
+    full_model_script.derive_precision_artifact(
+        SimpleNamespace(
+            source_artifact_dir=source,
+            artifact_dir=target,
+            profile=WEIGHT_PROFILE_ALL_FP16,
+        )
+    )
+
+    derived = json.loads((target / "manifest.json").read_text())
+    validate_full_model_manifest(derived)
+    assert derived["weight_quantization"]["profile"] == WEIGHT_PROFILE_ALL_FP16
+    assert derived["calibration"]["required"] is False
+    assert not (target / "calibration").exists()
+    assert all("calibration" not in graph for graph in derived["graphs"].values())
+    assert all("qnn" not in graph for graph in derived["graphs"].values())
+    assert (target / "weights").is_dir()
+    assert (target / "static").is_dir()
+
+
 @pytest.mark.parametrize("receipt_kind", ("dlc", "context"))
 def test_derive_precision_rejects_tampered_receipt_atomically(
     tmp_path: Path, receipt_kind: str
@@ -1077,7 +1153,7 @@ def test_chunk_device_script_requires_teacher_m128_and_separates_policies():
 def test_phase5_current_packed_contract_is_bound_to_manifest_receipts_and_plan():
     contract = full_model_kv_attention_contract()
     assert LEGACY_FULL_MODEL_SCHEMA == 3
-    assert FULL_MODEL_SCHEMA == 4
+    assert FULL_MODEL_SCHEMA == 5
     assert BUILD_RECEIPT_SCHEMA == 3
     assert CONTEXT_RECEIPT_SCHEMA == 3
     assert contract == {
@@ -1242,6 +1318,29 @@ def test_weight_profiles_are_exact_and_legacy_w8_manifest_remains_accepted():
         validate_full_model_manifest(broken)
 
 
+def test_fp16_profile_is_calibration_free_and_device_plan_is_direct_float16():
+    manifest = _fp16_manifest()
+    validate_full_model_manifest(manifest)
+    assert manifest["calibration"]["required"] is False
+    assert all("calibration" not in graph for graph in manifest["graphs"].values())
+    plan = parse_plan(build_device_plan(manifest))
+    assert plan["weight_quantization.profile"] == WEIGHT_PROFILE_ALL_FP16
+    assert plan["activation_transport.abi"] == "fp16_ieee_direct_v1"
+    assert plan["activation_transport.method"] == "direct_ieee_fp16"
+    assert plan["graph.prefill.layer.000.q_proj.numeric_format"] == "fp16"
+    assert plan["graph.prefill.layer.000.q_proj.input_dtype"] == str(
+        QNN_DATATYPE_FLOAT_16
+    )
+    assert "graph.prefill.layer.000.q_proj.input_scale" not in plan
+
+    broken = copy.deepcopy(manifest)
+    broken["graphs"]["prefill/layers/000/q_proj"]["calibration"] = {
+        "sha256": _hash("unexpected")
+    }
+    with pytest.raises(ValueError, match="must not bind calibration"):
+        validate_full_model_manifest(broken)
+
+
 def test_geometry_only_kv_abi_has_all_layers_and_no_active_layer():
     interface = geometry_kv_interface(_model(), max_tokens=32)
     assert interface["num_layers"] == 28
@@ -1372,6 +1471,41 @@ def test_dlc_contract_checks_a16_io_and_symmetric_axis0_w8_static_weight():
     assert result["weight"]["bitwidth"] == 16
     with pytest.raises(ValueError, match="16-bit"):
         validate_qnn_dlc_contract(tensors, graph, weight_bits=16)
+
+
+def test_dlc_contract_accepts_only_direct_fp16_io_and_static_weight():
+    graph = next(iter(expected_graphs(_model()).values()))
+    rows, in_features = graph["input_dimensions"]
+    _, out_features = graph["output_dimensions"]
+    tensors = {
+        "x": {
+            "type": 0,
+            "data_type": QNN_DATATYPE_FLOAT_16,
+            "dims": [rows, in_features],
+        },
+        "y": {
+            "type": 1,
+            "data_type": QNN_DATATYPE_FLOAT_16,
+            "dims": [rows, out_features],
+        },
+        "W_permute": {
+            "type": 4,
+            "data_type": QNN_DATATYPE_FLOAT_16,
+            "dims": [out_features, in_features],
+        },
+    }
+    result = validate_qnn_dlc_contract(
+        tensors, graph, weight_bits=16, numeric_format="fp16"
+    )
+    assert result["numeric_format"] == "fp16"
+    assert result["weight"]["dtype"] == QNN_DATATYPE_FLOAT_16
+
+    broken = copy.deepcopy(tensors)
+    broken["W_permute"]["data_type"] = QNN_DATATYPE_SFIXED_POINT_16
+    with pytest.raises(ValueError, match="static weight"):
+        validate_qnn_dlc_contract(
+            broken, graph, weight_bits=16, numeric_format="fp16"
+        )
 
 
 def test_device_plan_is_complete_and_contains_no_host_activation_paths():

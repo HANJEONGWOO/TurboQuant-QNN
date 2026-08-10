@@ -15,6 +15,7 @@ from turboquant_qnn.phase2.full_model import (
     DEFAULT_MODEL_REVISION,
     EXPECTED_NUM_LAYERS,
     LINEAR_NAMES,
+    WEIGHT_PROFILE_ALL_FP16,
     WEIGHT_PROFILE_ALL_W16A16,
     weight_quantization_contract,
 )
@@ -176,6 +177,17 @@ def test_chunk_manifest_requires_prefill_only_m128_contract(monkeypatch) -> None
     first["qnn"]["input"]["dimensions"][0] = 127
     with pytest.raises(ValueError, match="M=128"):
         chunk_ppl.validate_chunk_manifest(manifest)
+
+
+def test_chunk_manifest_accepts_calibration_free_fp16_profile(monkeypatch) -> None:
+    monkeypatch.setattr(chunk_ppl, "validate_full_model_manifest", lambda _value: None)
+    manifest = _chunk_manifest()
+    manifest["weight_quantization"] = weight_quantization_contract(
+        WEIGHT_PROFILE_ALL_FP16
+    )
+
+    chunk_ppl.validate_chunk_manifest(manifest)
+    assert "all_fp16" in chunk_ppl._report_scope(manifest)
 
 
 def _device_execution(policy: str) -> dict[str, object]:

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Export, build, compose, stage, and run supported Phase-5 Qwen3 S26 models.
 
-This is intentionally separate from the one-layer Phase-2B harness.  Only
-WikiText ``train`` activations calibrate W8A16 graphs; the WikiText ``test``
-tokens sent to the phone never enter a quantizer.  The Android stage contains
-input IDs, BF16 embedding/CPU constants, eight SM8850 context binaries, and one
-persistent native runner--not host hidden states, calibration, DLCs, or raw
-linear weights.
+This is intentionally separate from the one-layer Phase-2B harness.  The
+default FP16 linear profile needs no activation calibration.  Quantized A16
+profiles use only WikiText ``train`` activations to determine QNN activation
+encodings; the WikiText ``test`` tokens sent to the phone never enter that
+process.  The Android stage contains input IDs, BF16 embedding/CPU constants,
+model-specific SM8850 context binaries, and one persistent native runner--not
+host hidden states, calibration, DLCs, or raw linear weights.
 """
 
 from __future__ import annotations
@@ -64,6 +65,8 @@ from turboquant_qnn.phase2.full_model import (
     QKV_LINEAR_NAMES,
     STAGE_PROVENANCE_SCHEMA,
     WEIGHT_PROFILE_ALL_W16A16,
+    WEIGHT_PROFILE_ALL_FP16,
+    DEFAULT_WEIGHT_PROFILE,
     WEIGHT_PROFILE_QKV_W16A16,
     WEIGHT_PROFILE_W8A16,
     StageProvenance,
@@ -88,10 +91,12 @@ from turboquant_qnn.phase2.full_model import (
     graph_quantization_contract,
     lm_head_graph_key,
     manifest_execution_profile,
+    manifest_weight_profile,
     make_build_receipt_inputs,
     parse_remote_file_inventory,
     parse_remote_file_hashes,
     pinned_model_contract,
+    profile_requires_calibration,
     sha256_bytes,
     sha256_file,
     stage_file_hashes,
@@ -115,7 +120,7 @@ from turboquant_qnn.rotations import SignedHadamardRotation
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-4b"
+DEFAULT_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-4b-all-fp16-v81"
 DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-full-model"
 BUILDER = ROOT / "src" / "turboquant_qnn" / "phase2" / "_dlc_builder.py"
 W16_BUILDER = (
@@ -195,13 +200,16 @@ def _atomic_json(path: Path, value: object) -> None:
     os.replace(temporary, path)
 
 
-def _load_manifest(artifact_dir: Path) -> dict[str, object]:
+def _load_manifest(
+    artifact_dir: Path, *, validate_calibration_sources: bool = True
+) -> dict[str, object]:
     path = artifact_dir / "manifest.json"
     if not path.exists():
         raise FileNotFoundError(f"run export first; missing {path}")
     manifest = json.loads(path.read_text())
     validate_full_model_manifest(manifest)
-    validate_chunk_ppl_calibration_sources(manifest, ROOT)
+    if validate_calibration_sources:
+        validate_chunk_ppl_calibration_sources(manifest, ROOT)
     return manifest
 
 
@@ -668,6 +676,9 @@ def export_artifacts(args: argparse.Namespace) -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     profile = _configure_export_execution(args)
+    weight_profile = str(getattr(args, "linear_profile", DEFAULT_WEIGHT_PROFILE))
+    quantization = weight_quantization_contract(weight_profile)
+    calibration_required = profile_requires_calibration(weight_profile)
     schedule = _export_schedule(profile)
     artifact_dir = args.artifact_dir.resolve()
     reuse_source_dir = getattr(args, "reuse_static_from", None)
@@ -678,7 +689,10 @@ def export_artifacts(args: argparse.Namespace) -> None:
         reuse_source_dir = Path(reuse_source_dir).expanduser().resolve()
         if reuse_source_dir == artifact_dir:
             raise ValueError("reuse source and target artifact must differ")
-        reuse_source = _load_manifest(reuse_source_dir)
+        reuse_source = _load_manifest(
+            reuse_source_dir,
+            validate_calibration_sources=calibration_required,
+        )
     manifest_path = artifact_dir / "manifest.json"
     if manifest_path.exists() and not args.force:
         raise FileExistsError(f"artifact exists: {artifact_dir}; pass --force")
@@ -703,12 +717,16 @@ def export_artifacts(args: argparse.Namespace) -> None:
         revision=pinned_revision,
         local_files_only=True,
     )
-    calibration_dataset = load_dataset(
-        DEFAULT_DATASET,
-        DEFAULT_DATASET_CONFIG,
-        revision=DEFAULT_DATASET_REVISION,
-        split="train",
-        download_config=download,
+    calibration_dataset = (
+        load_dataset(
+            DEFAULT_DATASET,
+            DEFAULT_DATASET_CONFIG,
+            revision=DEFAULT_DATASET_REVISION,
+            split="train",
+            download_config=download,
+        )
+        if calibration_required
+        else None
     )
     evaluation_dataset = load_dataset(
         DEFAULT_DATASET,
@@ -717,13 +735,16 @@ def export_artifacts(args: argparse.Namespace) -> None:
         split="test",
         download_config=download,
     )
-    calibration_ids, calibration_samples = _stratified_dataset_sequences(
-        calibration_dataset,
-        tokenizer,
-        count=args.calibration_samples,
-        tokens=calibration_tokens,
-    )
-    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+    if calibration_required:
+        calibration_ids, calibration_samples = _stratified_dataset_sequences(
+            calibration_dataset,
+            tokenizer,
+            count=args.calibration_samples,
+            tokens=calibration_tokens,
+        )
+    else:
+        calibration_ids, calibration_samples = [], []
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128 and calibration_required:
         for sample_index, sample in enumerate(calibration_samples):
             sample["chunk_index"] = sample_index % CHUNK_PPL_CHUNKS
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
@@ -740,9 +761,10 @@ def export_artifacts(args: argparse.Namespace) -> None:
     evaluation_input = _relative(
         _write_i32(artifact_dir / "input_ids.i32", evaluation_ids[0].flatten()), artifact_dir
     )
-    calibration_token_dir = artifact_dir / "calibration" / "tokens"
-    for index, values in enumerate(calibration_ids):
-        _write_i32(calibration_token_dir / f"sample_{index:03d}.i32", values.flatten())
+    if calibration_required:
+        calibration_token_dir = artifact_dir / "calibration" / "tokens"
+        for index, values in enumerate(calibration_ids):
+            _write_i32(calibration_token_dir / f"sample_{index:03d}.i32", values.flatten())
 
     print(
         f"loading pinned {args.model} in BF16 (no float32 model duplicate)",
@@ -803,12 +825,19 @@ def export_artifacts(args: argparse.Namespace) -> None:
         prefill_tokens=args.prefill_tokens,
         graph_shapes=execution_graph_shapes(profile),
     )
-    print(
-        f"capturing held-out full-forward activations for {len(graph_contracts)} graphs",
-        flush=True,
-    )
     calibration_dir = artifact_dir / "calibration" / "activations"
-    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+    if not calibration_required:
+        print(
+            f"skipping activation capture for calibration-free {weight_profile}",
+            flush=True,
+        )
+        captures = None
+        streamed_calibration = None
+    elif profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        print(
+            f"capturing held-out full-forward activations for {len(graph_contracts)} graphs",
+            flush=True,
+        )
         captures = None
         streamed_calibration = _capture_chunk_prefill_activations(
             model,
@@ -818,6 +847,10 @@ def export_artifacts(args: argparse.Namespace) -> None:
             policies=CALIBRATION_POLICIES,
         )
     else:
+        print(
+            f"capturing held-out full-forward activations for {len(graph_contracts)} graphs",
+            flush=True,
+        )
         captures = _capture_full_model_activations(
             model,
             calibration_ids,
@@ -833,13 +866,8 @@ def export_artifacts(args: argparse.Namespace) -> None:
         if reuse_source["model"] != model_contract or reuse_source["policy"] != args.policy:
             raise ValueError("reuse source model/policy differs from the chunk target")
         source_quantization = reuse_source.get("weight_quantization")
-        expected_quantization = weight_quantization_contract(
-            WEIGHT_PROFILE_ALL_W16A16
-        )
-        if source_quantization != expected_quantization:
-            raise ValueError(
-                "chunk PPL reuse source must be the all-W16A16 Phase-2 artifact"
-            )
+        if source_quantization is None:
+            raise ValueError("chunk PPL reuse source has no precision contract")
         for key, descriptor in reuse_source["weights"].items():
             verify_file_descriptor(
                 reuse_source_dir,
@@ -853,7 +881,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
         embedding = copy.deepcopy(reuse_source["cpu_static"]["embedding"])
         final_norm = copy.deepcopy(reuse_source["cpu_static"]["final_norm"])
         layer_static = copy.deepcopy(reuse_source["cpu_static"]["layers"])
-        exported_quantization = copy.deepcopy(source_quantization)
+        exported_quantization = copy.deepcopy(quantization)
     else:
         embedding = _relative(
             _write_bf16(static_root / "embedding.bf16", model.model.embed_tokens.weight),
@@ -927,13 +955,11 @@ def export_artifacts(args: argparse.Namespace) -> None:
             "tied_to_embedding": True,
             "shared_sha256": embedding["sha256"],
         }
-        exported_quantization = weight_quantization_contract(
-            WEIGHT_PROFILE_ALL_W16A16
-            if profile == EXECUTION_PROFILE_CHUNK_PPL_128
-            else WEIGHT_PROFILE_W8A16
-        )
+        exported_quantization = copy.deepcopy(quantization)
     for key, graph in graph_contracts.items():
-        if streamed_calibration is not None:
+        if not calibration_required:
+            graph.pop("calibration", None)
+        elif streamed_calibration is not None:
             descriptor = dict(streamed_calibration[key])
             descriptor["path"] = str(Path(str(descriptor["path"])).relative_to(artifact_dir))
             graph["calibration"] = descriptor
@@ -969,32 +995,41 @@ def export_artifacts(args: argparse.Namespace) -> None:
         "scope": full_model_scope(args.model),
         "model": model_contract,
         "policy": args.policy,
-        "activation_transport": activation_transport_contract(),
+        "activation_transport": activation_transport_contract(weight_profile),
         "kv_attention_contract": full_model_kv_attention_contract(),
         "schedule": schedule,
-        "calibration": {
-            "dataset": DEFAULT_DATASET,
-            "config": DEFAULT_DATASET_CONFIG,
-            "revision": DEFAULT_DATASET_REVISION,
-            "split": "train",
-            "arrow_files": _arrow_provenance(calibration_dataset),
-            "samples": calibration_samples,
-            "policies": list(CALIBRATION_POLICIES),
-            "prefill_tokens": args.prefill_tokens,
-            "decode_steps": args.calibration_decode_steps,
-            "chunk_schedule": (
-                {
-                    "assignment": "sample_index_mod_chunks",
-                    "chunk_size": CHUNK_PPL_ROWS,
-                    "chunks": CHUNK_PPL_CHUNKS,
-                    "sequence_tokens": CHUNK_PPL_INPUT_TOKENS,
-                }
-                if profile == EXECUTION_PROFILE_CHUNK_PPL_128
-                else None
-            ),
-            "activation_transport": activation_transport_contract(),
-            "kv_attention_contract": full_model_kv_attention_contract(),
-        },
+        "calibration": (
+            {
+                "dataset": DEFAULT_DATASET,
+                "config": DEFAULT_DATASET_CONFIG,
+                "revision": DEFAULT_DATASET_REVISION,
+                "split": "train",
+                "arrow_files": _arrow_provenance(calibration_dataset),
+                "samples": calibration_samples,
+                "policies": list(CALIBRATION_POLICIES),
+                "prefill_tokens": args.prefill_tokens,
+                "decode_steps": args.calibration_decode_steps,
+                "chunk_schedule": (
+                    {
+                        "assignment": "sample_index_mod_chunks",
+                        "chunk_size": CHUNK_PPL_ROWS,
+                        "chunks": CHUNK_PPL_CHUNKS,
+                        "sequence_tokens": CHUNK_PPL_INPUT_TOKENS,
+                    }
+                    if profile == EXECUTION_PROFILE_CHUNK_PPL_128
+                    else None
+                ),
+                "activation_transport": activation_transport_contract(weight_profile),
+                "kv_attention_contract": full_model_kv_attention_contract(),
+            }
+            if calibration_required
+            else {
+                "required": False,
+                "reason": "floating_point_activation",
+                "samples": [],
+                "activation_transport": activation_transport_contract(weight_profile),
+            }
+        ),
         "evaluation": {
             "dataset": DEFAULT_DATASET,
             "config": DEFAULT_DATASET_CONFIG,
@@ -1024,9 +1059,10 @@ def export_artifacts(args: argparse.Namespace) -> None:
     }
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
         manifest["execution_profile"] = profile
-        manifest["calibration_source"] = (
-            chunk_ppl_calibration_source_fingerprint(ROOT)
-        )
+        if calibration_required:
+            manifest["calibration_source"] = (
+                chunk_ppl_calibration_source_fingerprint(ROOT)
+            )
         manifest["evaluation"].update(
             {
                 "input_ids_count": CHUNK_PPL_INPUT_TOKENS,
@@ -1045,13 +1081,14 @@ def export_artifacts(args: argparse.Namespace) -> None:
                     reuse_source_dir / "manifest.json"
                 ),
                 "reused_trees": ["weights", "static"],
-                "profile": WEIGHT_PROFILE_ALL_W16A16,
+                "profile": manifest_weight_profile(reuse_source),
             }
     validate_dataset_provenance(manifest)
     validate_graph_coverage(manifest)
     validate_full_model_manifest(manifest)
     _atomic_json(manifest_path, manifest)
-    print(f"exported full model contract and held-out calibration to {artifact_dir}")
+    calibration_label = "held-out calibration" if calibration_required else "no calibration"
+    print(f"exported full model contract ({calibration_label}) to {artifact_dir}")
     print(f"embedding BF16 bytes: {embedding['bytes']:,}; graphs: {len(graph_contracts)}")
 
 
@@ -1258,8 +1295,12 @@ def derive_precision_artifact(args: argparse.Namespace) -> None:
         raise ValueError("precision derivation source and target must differ")
     if target_dir.exists() or target_dir.is_symlink():
         raise FileExistsError(f"precision artifact already exists: {target_dir}")
-    source = _load_manifest(source_dir)
     profile = str(args.profile)
+    calibration_required = profile_requires_calibration(profile)
+    source = _load_manifest(
+        source_dir,
+        validate_calibration_sources=calibration_required,
+    )
     quantization = weight_quantization_contract(profile)
     target_dir.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1267,7 +1308,10 @@ def derive_precision_artifact(args: argparse.Namespace) -> None:
         dir=target_dir.parent, prefix=f".{target_dir.name}.derive-"
     ) as temporary_name:
         working_dir = Path(temporary_name)
-        for directory in ("weights", "static", "calibration"):
+        source_trees = ["weights", "static"]
+        if calibration_required:
+            source_trees.append("calibration")
+        for directory in source_trees:
             _hardlink_tree(source_dir / directory, working_dir / directory)
         input_relative = Path(str(source["evaluation"]["input_ids"]))
         _hardlink_file(source_dir / input_relative, working_dir / input_relative)
@@ -1275,7 +1319,17 @@ def derive_precision_artifact(args: argparse.Namespace) -> None:
         manifest = copy.deepcopy(source)
         manifest["schema_version"] = FULL_MODEL_SCHEMA
         manifest["weight_quantization"] = quantization
+        manifest["activation_transport"] = activation_transport_contract(profile)
         manifest["htp_context_target"] = dict(HTP_CONTEXT_TARGET_V81)
+        if not calibration_required:
+            manifest["calibration"] = {
+                "required": False,
+                "reason": "floating_point_activation",
+                "samples": [],
+                "activation_transport": activation_transport_contract(profile),
+            }
+            manifest.pop("calibration_source", None)
+            manifest.pop("calibration_source_drift", None)
         manifest["derived_from"] = {
             "manifest_sha256": sha256_bytes(canonical_json(source)),
             "manifest_file_sha256": sha256_file(source_dir / "manifest.json"),
@@ -1293,6 +1347,8 @@ def derive_precision_artifact(args: argparse.Namespace) -> None:
         for key, graph in manifest["graphs"].items():
             desired = dict(quantization["ops"][graph["op"]])
             graph["quantization"] = desired
+            if not calibration_required:
+                graph.pop("calibration", None)
             source_graph = source_graphs[key]
             source_options = graph_quantization_contract(source, source_graph)
             reusable = (
@@ -1371,6 +1427,7 @@ def _inspect_dlc(
     graph: Mapping[str, object],
     *,
     weight_bits: int,
+    numeric_format: str = "fixed_point",
 ) -> dict[str, object]:
     tool = env.tool("qairt-dlc-to-json")
     with tempfile.TemporaryDirectory() as temporary:
@@ -1386,10 +1443,23 @@ def _inspect_dlc(
                 f"DLC inspection failed for {path}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}"
             )
         tensors = json.loads(output.read_text())["graph"]["tensors"]
-    return validate_qnn_dlc_contract(tensors, graph, weight_bits=weight_bits)
+    return validate_qnn_dlc_contract(
+        tensors,
+        graph,
+        weight_bits=weight_bits,
+        numeric_format=numeric_format,
+    )
 
 
-def _builder_identity(weight_bits: int) -> tuple[Path, str]:
+def _builder_identity(weight_bits: int, numeric_format: str) -> tuple[Path, str]:
+    if numeric_format == "fp16":
+        identity = {
+            "driver_sha256": sha256_file(BUILDER),
+            "float_bitwidth": 16,
+        }
+        return BUILDER, sha256_bytes(canonical_json(identity))
+    if numeric_format != "fixed_point":
+        raise ValueError(f"unsupported graph numeric format: {numeric_format}")
     if weight_bits == 8:
         return BUILDER, sha256_file(BUILDER)
     if weight_bits == 16:
@@ -1418,21 +1488,30 @@ def build_dlcs(args: argparse.Namespace) -> None:
         graph = graphs[key]
         options = graph_quantization_contract(manifest, graph)
         weight_bits = int(options["weight_bits"])
-        builder, builder_sha = _builder_identity(weight_bits)
+        numeric_format = str(options.get("numeric_format", "fixed_point"))
+        builder, builder_sha = _builder_identity(weight_bits, numeric_format)
         target = artifact_dir / graph["dlc"]
         receipt_path = artifact_dir / graph["build_receipt"]
         weight = graph["weight"]
-        calibration = graph["calibration"]
         weight_path = verify_file_descriptor(
             artifact_dir, weight, label=f"graphs[{key}].weight"
         )
-        calibration_path = verify_file_descriptor(
-            artifact_dir, calibration, label=f"graphs[{key}].calibration"
+        calibration = graph.get("calibration")
+        calibration_path = (
+            verify_file_descriptor(
+                artifact_dir, calibration, label=f"graphs[{key}].calibration"
+            )
+            if isinstance(calibration, Mapping)
+            else None
         )
         inputs = make_build_receipt_inputs(
             graph=graph,
             weight_sha256=str(weight["sha256"]),
-            calibration_sha256=str(calibration["sha256"]),
+            calibration_sha256=(
+                str(calibration["sha256"])
+                if isinstance(calibration, Mapping)
+                else None
+            ),
             builder_sha256=builder_sha,
             sdk=sdk,
             options=options,
@@ -1449,35 +1528,42 @@ def build_dlcs(args: argparse.Namespace) -> None:
         if not reusable:
             target.parent.mkdir(parents=True, exist_ok=True)
             weight_values = _load_bf16_weight(weight_path, weight["shape"])
-            calibration_values = np.load(calibration_path).astype(np.float32)
-            expected_calibration_shape = (
-                int(calibration["samples"]),
-                *[int(value) for value in graph["input_dimensions"]],
-            )
-            if (
-                calibration_values.shape != expected_calibration_shape
-                or not np.isfinite(calibration_values).all()
-            ):
-                raise ValueError(
-                    f"calibration payload for {key} differs: "
-                    f"shape={calibration_values.shape}, expected={expected_calibration_shape}"
+            guarded_calibration = None
+            if numeric_format == "fixed_point":
+                if calibration_path is None or not isinstance(calibration, Mapping):
+                    raise ValueError(f"quantized graph {key} has no calibration")
+                calibration_values = np.load(calibration_path).astype(np.float32)
+                expected_calibration_shape = (
+                    int(calibration["samples"]),
+                    *[int(value) for value in graph["input_dimensions"]],
                 )
-            guarded_calibration = _guard_calibration_ranges(
-                calibration_values, ACTIVATION_RANGE_GUARD
-            )
+                if (
+                    calibration_values.shape != expected_calibration_shape
+                    or not np.isfinite(calibration_values).all()
+                ):
+                    raise ValueError(
+                        f"calibration payload for {key} differs: "
+                        f"shape={calibration_values.shape}, expected={expected_calibration_shape}"
+                    )
+                guarded_calibration = _guard_calibration_ranges(
+                    calibration_values, ACTIVATION_RANGE_GUARD
+                )
             with tempfile.TemporaryDirectory(dir=artifact_dir) as temporary:
                 payload = Path(temporary) / "linear.npz"
-                np.savez(
-                    payload,
-                    weight=weight_values,
-                    bias=np.zeros(0, np.float32),
-                    m=np.int64(graph["rows"]),
-                    calib=guarded_calibration,
-                )
+                payload_values = {
+                    "weight": weight_values,
+                    "bias": np.zeros(0, np.float32),
+                    "m": np.int64(graph["rows"]),
+                }
+                if guarded_calibration is not None:
+                    payload_values["calib"] = guarded_calibration
+                np.savez(payload, **payload_values)
                 # The QAIRT child reloads the just-written NPZ.  Releasing the
                 # float32 source arrays before spawning it avoids overlapping a
                 # ~1.24 GiB LM-head copy with converter/quantizer peak memory.
-                del weight_values, calibration_values, guarded_calibration
+                del weight_values, guarded_calibration
+                if numeric_format == "fixed_point":
+                    del calibration_values
                 gc.collect()
                 temporary_dlc = Path(temporary) / "graph.dlc"
                 command = [
@@ -1492,7 +1578,7 @@ def build_dlcs(args: argparse.Namespace) -> None:
                     "--graph-name",
                     str(graph["graph_name"]),
                     "--weight-bits",
-                    str(weight_bits),
+                    "0" if numeric_format == "fp16" else str(weight_bits),
                     "--act-bits",
                     "16",
                     "--param-calibration",
@@ -1504,6 +1590,8 @@ def build_dlcs(args: argparse.Namespace) -> None:
                     "--act-schema",
                     "asymmetric",
                 ]
+                if numeric_format == "fp16":
+                    command.extend(["--float-bitwidth", "16"])
                 restriction = options.get("restrict_quantization_steps")
                 if restriction is not None:
                     command.extend(
@@ -1516,7 +1604,13 @@ def build_dlcs(args: argparse.Namespace) -> None:
                         f"DLC build failed for {key}\n{result.stdout[-3000:]}\n{result.stderr[-3000:]}"
                     )
                 os.replace(temporary_dlc, target)
-        qnn = _inspect_dlc(env, target, graph, weight_bits=weight_bits)
+        qnn = _inspect_dlc(
+            env,
+            target,
+            graph,
+            weight_bits=weight_bits,
+            numeric_format=numeric_format,
+        )
         receipt = {
             "schema_version": BUILD_RECEIPT_SCHEMA,
             "receipt_id": identity,
@@ -1531,10 +1625,16 @@ def build_dlcs(args: argparse.Namespace) -> None:
         _atomic_json(artifact_dir / "manifest.json", manifest)
     counts = defaultdict(int)
     for graph in graphs.values():
-        counts[int(graph_quantization_contract(manifest, graph)["weight_bits"])] += 1
+        graph_options = graph_quantization_contract(manifest, graph)
+        label = (
+            "FP16"
+            if graph_options.get("numeric_format") == "fp16"
+            else f"W{graph_options['weight_bits']}A16"
+        )
+        counts[label] += 1
     print(
-        f"built and inspected exactly {graph_total} row-normalized, range-guarded graphs: "
-        + ", ".join(f"W{bits}A16={counts[bits]}" for bits in sorted(counts))
+        f"built and inspected exactly {graph_total} graphs: "
+        + ", ".join(f"{label}={counts[label]}" for label in sorted(counts))
     )
 
 
@@ -2314,6 +2414,17 @@ def parse_args() -> argparse.Namespace:
     )
     export.add_argument("--policy", default="tq4-lm-wht")
     export.add_argument(
+        "--linear-profile",
+        choices=(
+            WEIGHT_PROFILE_ALL_FP16,
+            WEIGHT_PROFILE_W8A16,
+            WEIGHT_PROFILE_QKV_W16A16,
+            WEIGHT_PROFILE_ALL_W16A16,
+        ),
+        default=DEFAULT_WEIGHT_PROFILE,
+        help="HTP linear precision; FP16 is calibration-free and is the default",
+    )
+    export.add_argument(
         "--execution-profile",
         choices=(
             EXECUTION_PROFILE_PHASE2_DEFAULT,
@@ -2350,6 +2461,7 @@ def parse_args() -> argparse.Namespace:
     derive.add_argument(
         "--profile",
         choices=(
+            WEIGHT_PROFILE_ALL_FP16,
             WEIGHT_PROFILE_W8A16,
             WEIGHT_PROFILE_QKV_W16A16,
             WEIGHT_PROFILE_ALL_W16A16,
@@ -2414,14 +2526,19 @@ def main() -> None:
     args = parse_args()
     if args.command == "export":
         _configure_export_execution(args)
-        required_samples = expected_calibration_samples(str(args.model))
-        if args.calibration_samples is None:
-            args.calibration_samples = required_samples
-        elif args.calibration_samples != required_samples:
-            raise ValueError(
-                f"Phase 5 calibration for {args.model} requires exactly "
-                f"{required_samples} stratified samples"
-            )
+        if profile_requires_calibration(str(args.linear_profile)):
+            required_samples = expected_calibration_samples(str(args.model))
+            if args.calibration_samples is None:
+                args.calibration_samples = required_samples
+            elif args.calibration_samples != required_samples:
+                raise ValueError(
+                    f"Phase 5 calibration for {args.model} requires exactly "
+                    f"{required_samples} stratified samples"
+                )
+        else:
+            if args.calibration_samples not in (None, 0):
+                raise ValueError("FP16 export is calibration-free; omit --calibration-samples")
+            args.calibration_samples = 0
     args.func(args)
 
 
