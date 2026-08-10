@@ -13,8 +13,10 @@ fixed-width POD descriptor와 함수 포인터로만 구성됩니다.
 | Phase 3 | `tq_kv_append_htp` | `tq_decode_attention_cpu` |
 | Phase 4 | `tq_kv_append_htp` | `tq_decode_attention_htp` |
 
-Phase 3의 `tq_kv_append_htp`는 구현과 S26 검증이 완료됐고, Phase 4의
-`tq_decode_attention_htp`는 이후 구현 대상입니다. 중요한 점은 이 함수들이
+Phase 3의 `tq_kv_append_htp`는 구현과 S26 검증이 완료됐습니다. Phase 4의
+all-head/direct-packed HTP kernel과 persistent-plane foundation도 S26에서
+검증했지만, production `tq_decode_attention_htp` adapter와 full-model dispatch
+연결은 이후 구현 대상입니다. 중요한 점은 이 함수들이
 `TqKvAppendKernel`과 `TqDecodeAttentionKernel` 계약을 그대로 구현한다는 것입니다.
 따라서 상위 decoder loop, position 관리와 KV byte layout을 다시 설계하지 않고
 dispatch 함수만 단계별로 바꿀 수 있습니다.
@@ -48,6 +50,16 @@ CPU kernel은 descriptor의 모든 pointer/offset/stride가 선언된 allocation
 64-byte alignment와 실제 cache header geometry가 일치하는지 먼저 검사합니다.
 잘못된 position, sequence length, capacity, layer/head shape 또는 서로 다른 allocation
 view는 계산 전에 실패합니다.
+
+Phase 4 foundation은 기존 descriptor를 바꾸지 않고 size-versioned
+`TqKvLayoutDescriptor`와 `TqAttentionExecutionDescriptor`를 추가합니다. 전자는
+whole-plane persistent registration span과 향후 hot/cold·mixed-bit 필드를, 후자는
+one-layer/all-head 1회 dispatch, direct-packed tile access와 online softmax 계약을
+명시합니다. 두 descriptor는 caller가 `struct_version`과 자신이 할당한
+`struct_bytes`를 먼저 제공하는 in/out 크기 협상을 사용합니다. 지원하지 않는
+version이나 작은 버퍼는 출력 변경 없이 거부하고, 구현은 caller capacity를 넘겨
+쓰지 않습니다. 자세한 내용과 실기기 결과는
+[Phase 4 HTP Attention foundation](phase4_htp_attention_foundation.md)에 있습니다.
 
 ## 실제 호출 순서
 
@@ -108,9 +120,11 @@ Phase 3에서는 logical layout을 바꾸지 않고 다음 작업을 완료했�
 - `tq_kv_append_htp` adapter와 completion fence 구현
 - CPU append와 HTP append의 packed byte 및 metadata byte-exact 검증
 
-Phase 4에서는 같은 descriptor와 sequence contract를 유지한 채
-`tq_decode_attention_htp`를 추가합니다. HTP handle이나 process-local pointer는
-persistent cache header에 저장하지 않고 context별 registration table에서 관리해야 합니다.
+Phase 4에서는 같은 descriptor와 sequence contract를 유지한 채 foundation에서
+검증한 custom op를 production `tq_decode_attention_htp` adapter에 연결합니다. HTP
+handle이나 process-local pointer는 persistent cache header에 저장하지 않고
+context별 registration table에서 관리합니다. K/V 전체 plane handle은 한 번
+등록하고 layer/query position/sequence length만 scalar input으로 바꿉니다.
 
 `device/phase2_cpu_layer.cpp`는 기존 exact-current 수치 비교를 보존하는 legacy
 단일-layer 하네스입니다. 최종 교체 가능한 API의 기준 구현은 persistent 28-layer

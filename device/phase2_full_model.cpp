@@ -1995,7 +1995,7 @@ void tq_kv_append_cpu_impl(const TqKvAppendInvocation& invocation) {
                       "KV append logical bytes");
 }
 
-void tq_decode_attention_cpu_impl(
+size_t tq_validate_decode_attention_invocation(
     const TqDecodeAttentionInvocation& invocation) {
   if (invocation.kv_buffer == nullptr || invocation.metrics == nullptr ||
       invocation.query.data == nullptr || invocation.context.data == nullptr ||
@@ -2032,6 +2032,16 @@ void tq_decode_attention_cpu_impl(
     validate_tq_transform(invocation.k_transform, invocation.head_dim);
     validate_tq_transform(invocation.v_transform, invocation.head_dim);
   }
+  return query_elements;
+}
+
+void tq_decode_attention_cpu_impl(
+    const TqDecodeAttentionInvocation& invocation) {
+  const size_t query_elements =
+      tq_validate_decode_attention_invocation(invocation);
+  const TqKvBufferDescriptor& buffer = *invocation.kv_buffer;
+  const size_t rows = invocation.attention_mask.query_rows;
+  const TqAttentionMaskDescriptor& mask = invocation.attention_mask;
 
   *invocation.metrics = TqDecodeAttentionMetrics{};
   invocation.metrics->prior_key_checksum = UINT64_C(1469598103934665603);
@@ -2164,6 +2174,291 @@ void tq_decode_attention_cpu_impl(
       checked_add_u64(total_key_vectors, total_value_vectors,
                       "total packed K/V reads"),
       vector_bytes, "attention logical read bytes");
+}
+
+// Phase-4 numerical oracle.  Unlike the original two-pass CPU reference above,
+// this path never reconstructs a dense [sequence, heads, head_dim] cache and
+// never allocates a score vector proportional to sequence length.  It decodes
+// one packed K/V vector at a time inside fixed token tiles and folds it directly
+// into an online-softmax accumulator.  The invocation still represents one
+// complete decoder layer, so every query/KV head is handled by this one call.
+void tq_decode_attention_packed_online_cpu_impl(
+    const TqDecodeAttentionInvocation& invocation, uint32_t kv_tile_tokens) {
+  const size_t query_elements =
+      tq_validate_decode_attention_invocation(invocation);
+  if (kv_tile_tokens == 0 || kv_tile_tokens > invocation.kv_buffer->max_tokens) {
+    fail("packed online attention tile size is invalid");
+  }
+  const TqKvBufferDescriptor& buffer = *invocation.kv_buffer;
+  const TqAttentionMaskDescriptor& mask = invocation.attention_mask;
+  const size_t rows = mask.query_rows;
+  const size_t groups = invocation.query_heads / invocation.kv_heads;
+  const float scale =
+      1.0f / std::sqrt(static_cast<float>(invocation.head_dim));
+
+  *invocation.metrics = TqDecodeAttentionMetrics{};
+  invocation.metrics->prior_key_checksum = UINT64_C(1469598103934665603);
+  invocation.metrics->prior_value_checksum = UINT64_C(1469598103934665603);
+  std::fill(invocation.context.data,
+            invocation.context.data + query_elements, 0.0f);
+
+  uint64_t total_key_vectors = 0;
+  uint64_t total_value_vectors = 0;
+  for (size_t row = 0; row < rows; ++row) {
+    const size_t allowed =
+        static_cast<size_t>(mask.query_position) + row + 1;
+    if (allowed > mask.sequence_length) {
+      fail("packed online attention causal mask exceeds sequence length");
+    }
+    for (size_t query_head = 0; query_head < invocation.query_heads;
+         ++query_head) {
+      const size_t kv_head = query_head / groups;
+      const float* const query =
+          &invocation.query.data[
+              (row * invocation.query_heads + query_head) *
+              invocation.head_dim];
+      float* const output =
+          &invocation.context.data[
+              (row * invocation.query_heads + query_head) *
+              invocation.head_dim];
+      float running_max = -std::numeric_limits<float>::infinity();
+      float running_sum = 0.0f;
+
+      for (size_t tile_begin = 0; tile_begin < allowed;
+           tile_begin += kv_tile_tokens) {
+        const size_t tile_end =
+            std::min(allowed, tile_begin + kv_tile_tokens);
+        for (size_t position = tile_begin; position < tile_end; ++position) {
+          PerformanceTimePoint key_started{};
+          if (invocation.collect_performance != 0) {
+            key_started = PerformanceClock::now();
+          }
+          const std::vector<float> key = tq_load_vector_cpu(
+              buffer, true, invocation.layer, position, kv_head,
+              mask.sequence_length, invocation.k_transform);
+          ++total_key_vectors;
+          if (position < mask.query_position) {
+            ++invocation.metrics->prior_key_vectors;
+            fold_checksum(&invocation.metrics->prior_key_checksum,
+                          checksum_floats(key));
+          }
+          float dot = 0.0f;
+          for (size_t channel = 0; channel < invocation.head_dim; ++channel) {
+            dot += query[channel] * key[channel];
+          }
+          const float score = dot * scale;
+          const float next_max = std::max(running_max, score);
+          const float previous_weight = std::isfinite(running_max)
+                                            ? std::exp(running_max - next_max)
+                                            : 0.0f;
+          const float current_weight = std::exp(score - next_max);
+          if (invocation.collect_performance != 0) {
+            invocation.metrics->score_key_ns = checked_add_u64(
+                invocation.metrics->score_key_ns,
+                elapsed_ns(key_started, PerformanceClock::now(),
+                           "packed online attention score/key"),
+                "packed online attention score/key time");
+          }
+
+          PerformanceTimePoint value_started{};
+          if (invocation.collect_performance != 0) {
+            value_started = PerformanceClock::now();
+          }
+          const std::vector<float> value = tq_load_vector_cpu(
+              buffer, false, invocation.layer, position, kv_head,
+              mask.sequence_length, invocation.v_transform);
+          ++total_value_vectors;
+          if (position < mask.query_position) {
+            ++invocation.metrics->prior_value_vectors;
+            fold_checksum(&invocation.metrics->prior_value_checksum,
+                          checksum_floats(value));
+          }
+          for (size_t channel = 0; channel < invocation.head_dim; ++channel) {
+            output[channel] = output[channel] * previous_weight +
+                              value[channel] * current_weight;
+          }
+          running_sum = running_sum * previous_weight + current_weight;
+          running_max = next_max;
+          if (invocation.collect_performance != 0) {
+            invocation.metrics->value_ns = checked_add_u64(
+                invocation.metrics->value_ns,
+                elapsed_ns(value_started, PerformanceClock::now(),
+                           "packed online attention value"),
+                "packed online attention value time");
+          }
+        }
+      }
+      if (!std::isfinite(running_sum) || running_sum <= 0.0f) {
+        fail("packed online attention softmax denominator is invalid");
+      }
+      for (size_t channel = 0; channel < invocation.head_dim; ++channel) {
+        output[channel] /= running_sum;
+        if (!std::isfinite(output[channel])) {
+          fail("packed online attention produced a non-finite output");
+        }
+      }
+    }
+  }
+
+  uint64_t expected_prior = 0;
+  if (tq_expected_prior_vector_reads(
+          mask.query_position, mask.query_rows, invocation.query_heads,
+          &expected_prior) != TQ_STATUS_OK ||
+      invocation.metrics->prior_key_vectors != expected_prior ||
+      invocation.metrics->prior_value_vectors != expected_prior) {
+    fail("packed online attention prior-vector read contract mismatch");
+  }
+  uint64_t causal_positions = 0;
+  for (size_t row = 0; row < rows; ++row) {
+    causal_positions = checked_add_u64(
+        causal_positions,
+        static_cast<uint64_t>(mask.query_position) + row + 1,
+        "packed online causal positions");
+  }
+  const uint64_t expected_total = checked_mul_u64(
+      causal_positions, invocation.query_heads,
+      "packed online total KV reads");
+  if (total_key_vectors != expected_total ||
+      total_value_vectors != expected_total) {
+    fail("packed online attention did not read each causal K/V exactly once");
+  }
+  invocation.metrics->logical_read_bytes = checked_mul_u64(
+      checked_add_u64(total_key_vectors, total_value_vectors,
+                      "packed online total K/V reads"),
+      buffer.packed_token_bytes + buffer.metadata_token_bytes,
+      "packed online logical read bytes");
+}
+
+uint64_t tq_layout_plane_bytes(const TqKvBufferDescriptor& buffer,
+                               uint64_t offset, uint64_t layer_stride,
+                               uint64_t head_stride, uint32_t token_bytes,
+                               const std::string& what) {
+  const uint64_t end = tq_plane_end(
+      offset, buffer.num_layers, buffer.num_kv_heads, buffer.max_tokens,
+      layer_stride, head_stride, token_bytes, what);
+  if (end < offset || end > buffer.allocation_bytes) {
+    fail(what + " is outside the application KV allocation");
+  }
+  return end - offset;
+}
+
+TqKvPlaneDescriptor tq_make_plane_descriptor(
+    uint64_t offset, uint64_t bytes, uint64_t layer_stride,
+    uint64_t head_stride, uint32_t token_bytes) {
+  TqKvPlaneDescriptor result{};
+  result.offset = offset;
+  result.bytes = bytes;
+  result.layer_stride = layer_stride;
+  result.head_stride = head_stride;
+  result.token_bytes = token_bytes;
+  return result;
+}
+
+TqKvLayoutDescriptor tq_make_kv_layout_descriptor(
+    const TqKvBufferDescriptor& buffer) {
+  validate_tq_kv_buffer_descriptor(buffer);
+  const CacheHeader& header = *tq_kv_header(buffer);
+  TqKvLayoutDescriptor result{};
+  result.struct_version = TQ_KV_LAYOUT_DESCRIPTOR_VERSION;
+  result.struct_bytes = sizeof(TqKvLayoutDescriptor);
+  result.cache_layout_version = header.version;
+  result.physical_layout = header.cache_layout;
+  result.flags = TQ_KV_LAYOUT_FLAG_SINGLE_ALLOCATION |
+                 TQ_KV_LAYOUT_FLAG_CURRENT_PACKED |
+                 TQ_KV_LAYOUT_FLAG_PERSISTENT_PLANES |
+                 TQ_KV_LAYOUT_FLAG_DIRECT_PACKED_ATTENTION;
+  result.token_block_size = 1;
+  result.hot_window_tokens = 0;
+  result.hot_encoding = 0;
+  result.hot_bits = 0;
+  result.cold_encoding = buffer.encoding;
+  result.cold_bits = buffer.encoding == TQ_KV_ENCODING_TURBOQUANT4 ? 4 : 16;
+  result.persistent_plane_count =
+      buffer.encoding == TQ_KV_ENCODING_TURBOQUANT4 ? 4 : 2;
+  result.allocation_identity = buffer.allocation_identity;
+  result.allocation_bytes = buffer.allocation_bytes;
+  result.packed_k = tq_make_plane_descriptor(
+      buffer.packed_k_offset,
+      tq_layout_plane_bytes(buffer, buffer.packed_k_offset,
+                            buffer.packed_layer_stride,
+                            buffer.packed_head_stride,
+                            buffer.packed_token_bytes, "packed K registration plane"),
+      buffer.packed_layer_stride, buffer.packed_head_stride,
+      buffer.packed_token_bytes);
+  result.packed_v = tq_make_plane_descriptor(
+      buffer.packed_v_offset,
+      tq_layout_plane_bytes(buffer, buffer.packed_v_offset,
+                            buffer.packed_layer_stride,
+                            buffer.packed_head_stride,
+                            buffer.packed_token_bytes, "packed V registration plane"),
+      buffer.packed_layer_stride, buffer.packed_head_stride,
+      buffer.packed_token_bytes);
+  if (buffer.encoding == TQ_KV_ENCODING_TURBOQUANT4) {
+    result.k_metadata = tq_make_plane_descriptor(
+        buffer.k_metadata_offset,
+        tq_layout_plane_bytes(buffer, buffer.k_metadata_offset,
+                              buffer.metadata_layer_stride,
+                              buffer.metadata_head_stride,
+                              buffer.metadata_token_bytes,
+                              "K metadata registration plane"),
+        buffer.metadata_layer_stride, buffer.metadata_head_stride,
+        buffer.metadata_token_bytes);
+    result.v_metadata = tq_make_plane_descriptor(
+        buffer.v_metadata_offset,
+        tq_layout_plane_bytes(buffer, buffer.v_metadata_offset,
+                              buffer.metadata_layer_stride,
+                              buffer.metadata_head_stride,
+                              buffer.metadata_token_bytes,
+                              "V metadata registration plane"),
+        buffer.metadata_layer_stride, buffer.metadata_head_stride,
+        buffer.metadata_token_bytes);
+  }
+  return result;
+}
+
+TqAttentionExecutionDescriptor tq_make_attention_execution_descriptor(
+    const TqDecodeAttentionInvocation& invocation, uint32_t kv_tile_tokens) {
+  tq_validate_decode_attention_invocation(invocation);
+  if (kv_tile_tokens == 0 || kv_tile_tokens > invocation.kv_buffer->max_tokens) {
+    fail("attention KV tile size is invalid");
+  }
+  TqAttentionExecutionDescriptor result{};
+  result.struct_version = TQ_ATTENTION_EXECUTION_DESCRIPTOR_VERSION;
+  result.struct_bytes = sizeof(TqAttentionExecutionDescriptor);
+  result.dispatch_granularity = TQ_ATTENTION_DISPATCH_ONE_LAYER_ALL_HEADS;
+  result.kv_access = TQ_ATTENTION_KV_ACCESS_DIRECT_PACKED_TILES;
+  result.softmax_algorithm = TQ_ATTENTION_SOFTMAX_ONLINE;
+  result.graph_executes_per_layer = 1;
+  result.query_tile_rows = invocation.attention_mask.query_rows;
+  result.kv_tile_tokens = kv_tile_tokens;
+  result.query_heads = invocation.query_heads;
+  result.kv_heads = invocation.kv_heads;
+  result.head_dim = invocation.head_dim;
+  result.max_sequence_length = invocation.kv_buffer->max_tokens;
+  result.dense_kv_materialization_bytes = 0;
+  return result;
+}
+
+template <typename Descriptor>
+void tq_store_versioned_descriptor(const Descriptor& result,
+                                    uint32_t supported_version,
+                                    uint32_t version_bytes,
+                                    Descriptor* destination,
+                                    const char* name) {
+  if (destination == nullptr) fail(std::string(name) + " is null");
+  // Capture the in/out request header before writing anything.  Every failure
+  // path leaves the caller-owned buffer byte-identical.
+  const uint32_t requested_version = destination->struct_version;
+  const uint32_t caller_bytes = destination->struct_bytes;
+  if (requested_version != supported_version) {
+    fail(std::string(name) + " requests an unsupported struct_version");
+  }
+  if (caller_bytes < version_bytes) {
+    fail(std::string(name) + " struct_bytes is smaller than version 1");
+  }
+  const size_t copy_bytes = std::min(
+      static_cast<size_t>(caller_bytes), sizeof(Descriptor));
+  std::memcpy(destination, &result, copy_bytes);
 }
 
 std::string three_digits(size_t value) {
@@ -4478,6 +4773,64 @@ void tq_write_abi_error(char* destination, uint64_t capacity,
 
 }  // namespace
 
+extern "C" uint32_t tq_kv_layout_describe(
+    const TqKvBufferDescriptor* buffer, TqKvLayoutDescriptor* layout,
+    char* error_message, uint64_t error_message_bytes) {
+  tq_write_abi_error(error_message, error_message_bytes, "");
+  if (buffer == nullptr || layout == nullptr) {
+    tq_write_abi_error(error_message, error_message_bytes,
+                       "KV layout descriptor invocation is incomplete");
+    return TQ_STATUS_INVALID_ARGUMENT;
+  }
+  try {
+    const TqKvLayoutDescriptor result =
+        tq_make_kv_layout_descriptor(*buffer);
+    tq_store_versioned_descriptor(
+        result, TQ_KV_LAYOUT_DESCRIPTOR_VERSION,
+        TQ_KV_LAYOUT_DESCRIPTOR_V1_BYTES, layout, "KV layout descriptor");
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    tq_write_abi_error(error_message, error_message_bytes, error.what());
+    return TQ_STATUS_INVALID_ARGUMENT;
+  } catch (...) {
+    tq_write_abi_error(error_message, error_message_bytes,
+                       "unknown KV layout descriptor failure");
+    return TQ_STATUS_INVALID_ARGUMENT;
+  }
+}
+
+extern "C" uint32_t tq_attention_execution_describe(
+    const TqDecodeAttentionInvocation* invocation, uint32_t kv_tile_tokens,
+    TqAttentionExecutionDescriptor* execution) {
+  if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
+  tq_write_abi_error(invocation->error_message, invocation->error_message_bytes,
+                     "");
+  if (execution == nullptr) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes,
+                       "attention execution descriptor is null");
+    return TQ_STATUS_INVALID_ARGUMENT;
+  }
+  try {
+    const TqAttentionExecutionDescriptor result =
+        tq_make_attention_execution_descriptor(*invocation, kv_tile_tokens);
+    tq_store_versioned_descriptor(
+        result, TQ_ATTENTION_EXECUTION_DESCRIPTOR_VERSION,
+        TQ_ATTENTION_EXECUTION_DESCRIPTOR_V1_BYTES, execution,
+        "attention execution descriptor");
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes, error.what());
+    return TQ_STATUS_INVALID_ARGUMENT;
+  } catch (...) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes,
+                       "unknown attention execution descriptor failure");
+    return TQ_STATUS_INVALID_ARGUMENT;
+  }
+}
+
 extern "C" uint32_t tq_kv_append_cpu(
     const TqKvAppendInvocation* invocation) {
   if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
@@ -4544,6 +4897,28 @@ extern "C" uint32_t tq_decode_attention_cpu(
   }
 }
 
+extern "C" uint32_t tq_decode_attention_packed_online_cpu(
+    const TqDecodeAttentionInvocation* invocation) {
+  if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
+  tq_write_abi_error(invocation->error_message, invocation->error_message_bytes,
+                     "");
+  try {
+    // Sixteen tokens is the initial Phase-4 tile contract.  It is deliberately
+    // independent of sequence length and bounds temporary working storage.
+    tq_decode_attention_packed_online_cpu_impl(*invocation, 16);
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes, error.what());
+    return TQ_STATUS_EXECUTION_ERROR;
+  } catch (...) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes,
+                       "unknown packed-online CPU attention failure");
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
 #ifdef TQ_KV_APPEND_TEST_SUPPORT
 // Test-only factory: build a real FP16 KV cache via the production
 // MappedFp16KvCache so header/geometry/validation are byte-identical to the
@@ -4558,6 +4933,22 @@ extern "C" void* tq_test_make_fp16_cache(const char* path, uint32_t layers,
   try {
     const std::array<uint8_t, 32> abi = parse_abi_id(abi_hex);
     auto* cache = new MappedFp16KvCache(path, layers, heads, head_dim, max_tokens, abi);
+    *out_desc = cache->descriptor();
+    return cache;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+// Rpcmem-backed counterparts used by Phase-4 to prove that the exact
+// production CURRENT_PACKED allocation/descriptor can be registered by QNN.
+extern "C" void* tq_test_make_fp16_rpcmem_cache(
+    uint32_t layers, uint32_t heads, uint32_t head_dim, uint32_t max_tokens,
+    const char* abi_hex, TqKvBufferDescriptor* out_desc) {
+  try {
+    const std::array<uint8_t, 32> abi = parse_abi_id(abi_hex);
+    auto* cache = new MappedFp16KvCache(
+        "", layers, heads, head_dim, max_tokens, abi, KvBacking::kRpcmem);
     *out_desc = cache->descriptor();
     return cache;
   } catch (...) {
@@ -4587,6 +4978,20 @@ extern "C" void* tq_test_make_tq4_cache(const char* path, uint32_t layers,
   try {
     const std::array<uint8_t, 32> abi = parse_abi_id(abi_hex);
     auto* cache = new MappedKvCache(path, layers, heads, head_dim, max_tokens, abi);
+    *out_desc = cache->descriptor();
+    return cache;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" void* tq_test_make_tq4_rpcmem_cache(
+    uint32_t layers, uint32_t heads, uint32_t head_dim, uint32_t max_tokens,
+    const char* abi_hex, TqKvBufferDescriptor* out_desc) {
+  try {
+    const std::array<uint8_t, 32> abi = parse_abi_id(abi_hex);
+    auto* cache = new MappedKvCache(
+        "", layers, heads, head_dim, max_tokens, abi, KvBacking::kRpcmem);
     *out_desc = cache->descriptor();
     return cache;
   } catch (...) {

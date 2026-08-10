@@ -12,6 +12,7 @@ HEADER = ROOT / "device" / "turboquant_custom_op_api.h"
 
 
 _CONSUMER = r"""
+#include <stddef.h>
 #include "turboquant_custom_op_api.h"
 
 #if TQ_CUSTOM_OP_API_VERSION != 1
@@ -21,15 +22,44 @@ _CONSUMER = r"""
 #error "custom-op API must use CURRENT_PACKED semantics"
 #endif
 
+#ifdef __cplusplus
+static_assert(sizeof(TqKvLayoutDescriptor) ==
+              TQ_KV_LAYOUT_DESCRIPTOR_V1_BYTES);
+static_assert(sizeof(TqAttentionExecutionDescriptor) ==
+              TQ_ATTENTION_EXECUTION_DESCRIPTOR_V1_BYTES);
+static_assert(offsetof(TqKvLayoutDescriptor, packed_k) == 64);
+static_assert(offsetof(TqAttentionExecutionDescriptor,
+                       dense_kv_materialization_bytes) == 48);
+#else
+_Static_assert(sizeof(TqKvLayoutDescriptor) ==
+               TQ_KV_LAYOUT_DESCRIPTOR_V1_BYTES,
+               "TqKvLayoutDescriptor v1 ABI drift");
+_Static_assert(sizeof(TqAttentionExecutionDescriptor) ==
+               TQ_ATTENTION_EXECUTION_DESCRIPTOR_V1_BYTES,
+               "TqAttentionExecutionDescriptor v1 ABI drift");
+_Static_assert(offsetof(TqKvLayoutDescriptor, packed_k) == 64,
+               "TqKvLayoutDescriptor packed_k offset drift");
+_Static_assert(offsetof(TqAttentionExecutionDescriptor,
+                        dense_kv_materialization_bytes) == 48,
+               "TqAttentionExecutionDescriptor dense byte offset drift");
+#endif
+
 static int consume_contract(void) {
   TqKvAppendKernel append = &tq_kv_append_cpu;
   TqDecodeAttentionKernel attention = &tq_decode_attention_cpu;
+  TqDecodeAttentionKernel packed_online =
+      &tq_decode_attention_packed_online_cpu;
+  TqDecodeAttentionKernel htp_attention = &tq_decode_attention_htp;
 #ifdef __cplusplus
   TqKvBufferDescriptor buffer = {};
+  TqKvLayoutDescriptor layout = {};
+  TqAttentionExecutionDescriptor execution = {};
   TqKvAppendInvocation append_call = {};
   TqDecodeAttentionInvocation attention_call = {};
 #else
   TqKvBufferDescriptor buffer = {0};
+  TqKvLayoutDescriptor layout = {0};
+  TqAttentionExecutionDescriptor execution = {0};
   TqKvAppendInvocation append_call = {0};
   TqDecodeAttentionInvocation attention_call = {0};
 #endif
@@ -38,7 +68,13 @@ static int consume_contract(void) {
   buffer.semantics = TQ_CUSTOM_OP_SEMANTICS_CURRENT_PACKED;
   append_call.kv_buffer = &buffer;
   attention_call.kv_buffer = &buffer;
-  return append != 0 && attention != 0 &&
+  layout.struct_version = TQ_KV_LAYOUT_DESCRIPTOR_VERSION;
+  layout.struct_bytes = sizeof(layout);
+  execution.struct_version = TQ_ATTENTION_EXECUTION_DESCRIPTOR_VERSION;
+  execution.struct_bytes = sizeof(execution);
+  return append != 0 && attention != 0 && packed_online != 0 &&
+         htp_attention != 0 &&
+         layout.struct_version == 1 && execution.struct_version == 1 &&
          append_call.kv_buffer == attention_call.kv_buffer;
 }
 

@@ -1242,6 +1242,40 @@ HTP append 288회, custom graph execute 4,608회, CPU append·host fallback·KV-
 staging copy 0회를 확인했습니다. 따라서 두 linear profile 모두에서 Phase 3의
 append backend 교체는 Phase 2 품질을 정확히 보존합니다.
 
+#### Phase 4 HTP Attention foundation
+
+Phase 4 전체 모델 통합 전에 새 Attention 경로의 구조를 S26에서 먼저
+고정했습니다. 한 layer의 모든 Query/KV head를 custom graph 1회로 처리하고,
+full-model runner와 동일한 production cache factory가 만든 rpcmem
+`CURRENT_PACKED` descriptor의 실제 offset으로 K/V 전체 plane을 최초 한 번만
+등록합니다.
+`layer`, `query_position`, `sequence_length`만 scalar input으로 바꾸며, packed KV를
+16-token tile로 직접 decode해 QK → online softmax → PV를 수행합니다. 전체 FP16
+K/V cache를 별도로 복원하지 않습니다.
+
+| foundation case | layer invocation | graph execute | persistent plane 등록 | 재등록 | dense KV 복원 | CPU oracle relative RMS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 KV | 2 | 2 | 2 | 0 | 0 B | `5.35e-7` |
+| TQ4-LM-WHT KV | 2 | 2 | 4 | 0 | 0 B | `3.28e-7` |
+
+기존 `TQ_CUSTOM_OP_API_VERSION=1`, `CURRENT_PACKED`와 cache byte layout은
+유지했습니다. 별도의 size-versioned layout/execution descriptor에 Hot/Cold,
+Uniform/Lloyd-Max, 2/4-bit mixed precision, token block과 cache-layout version
+필드를 예약했습니다. 현재 값은 비활성이며 향후 descriptor version으로
+확장합니다. descriptor는 caller가 `struct_version`과 `struct_bytes`를 먼저
+제공하는 크기 협상을 사용하며, 작은 버퍼나 지원하지 않는 version은 출력 변경 없이
+거부하고 caller capacity를 넘겨 쓰지 않습니다. TQ4 probe는 layer마다 서로 다른
+signs/codebook을 동일 transform memhandle에 갱신하여 transform 재등록 0회로
+검증했습니다.
+
+이 결과는 **Phase 4 foundation hardware PASS**이고 Phase 4 full-model 완료나
+성능 향상을 뜻하지 않습니다. production `tq_decode_attention_htp` adapter,
+Qwen3-4B 36-layer/32-query-head 통합, PPL parity와 HVX 최적화가 다음 작업입니다.
+자세한 계약·재현 명령과 증거는
+[Phase 4 HTP Attention foundation](docs/phase4_htp_attention_foundation.md) 및
+[`benchmarks/phase4_attention_foundation_receipt.json`](benchmarks/phase4_attention_foundation_receipt.json)에
+있습니다.
+
 판정과 품질 해석은 다음 두 축으로 분리합니다.
 
 - Model-quality diagnostic: Host BF16 ↔ Host W16A16, 동일 KV policy

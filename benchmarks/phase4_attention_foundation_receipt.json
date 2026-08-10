@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "receipt_id": "phase4_attention_foundation_s26_v1",
+  "status": "foundation_pass_hardware",
+  "phase4_full_model_complete": false,
+  "scope": {
+    "objective": "Freeze the Phase-4 HTP attention execution and memory contract before full-model integration.",
+    "kv_semantics": "CURRENT_PACKED",
+    "application_owned_single_allocation": true,
+    "append_backend_changed": false,
+    "attention_backend_in_probe": "HTP custom op",
+    "supported_probe_encodings": [
+      "fp16",
+      "tq4-lm-wht"
+    ]
+  },
+  "device": {
+    "model": "SM-S948N",
+    "soc": "SM8850",
+    "htp_arch": "V81",
+    "build_fingerprint": "samsung/m3qksx/m3q:16/BP4A.251205.006/S948NKSS3AZF1_OKR3AZF1:user/release-keys",
+    "qairt": "2.48.0.260626",
+    "hexagon_sdk": "6.6.0.0",
+    "hexagon_tools": "19.0.07",
+    "android_ndk": "r26c"
+  },
+  "probe_geometry": {
+    "layers": 2,
+    "query_heads": 4,
+    "kv_heads": 2,
+    "head_dim": 128,
+    "max_tokens": 64,
+    "query_rows": 1,
+    "token_tile": 16,
+    "trial_query_positions": [
+      7,
+      31
+    ]
+  },
+  "contract": {
+    "dispatch_granularity": "one_layer_all_heads",
+    "graph_executes_per_layer_invocation": 1,
+        "kv_registration": "whole_plane_persistent_for_session",
+        "kv_registration_source": "tq_kv_layout_describe over the production CURRENT_PACKED rpcmem cache factory",
+    "position_inputs": [
+      "layer",
+      "query_position",
+      "sequence_length"
+    ],
+    "kv_access": "direct_packed_tiles",
+    "softmax": "online",
+    "dense_kv_materialization_bytes": 0,
+    "descriptor": {
+      "custom_op_api_version_retained": 1,
+      "kv_layout_descriptor_version": 1,
+            "attention_execution_descriptor_version": 1,
+            "caller_capacity_negotiated": true,
+            "undersized_or_unsupported_output_unchanged": true,
+            "v1_layout_bytes": 288,
+            "v1_execution_bytes": 120,
+      "future_fields": [
+        "hot_window_tokens",
+        "hot_encoding",
+        "cold_encoding",
+        "hot_bits",
+        "cold_bits",
+        "token_block_size",
+        "cache_layout_version"
+      ]
+    }
+  },
+  "hardware_results": {
+    "fp16": {
+      "trials": 2,
+      "graph_executes": 2,
+            "persistent_plane_registrations": 2,
+            "plane_reregistrations": 0,
+            "current_packed_descriptor": true,
+            "production_cache_factory": true,
+            "maximum_relative_rms": 5.35301239e-07,
+      "minimum_cosine": 1.0,
+      "maximum_absolute_error": 2.38418579e-07,
+      "pass": true
+    },
+    "tq4-lm-wht": {
+      "trials": 2,
+      "graph_executes": 2,
+            "persistent_plane_registrations": 4,
+            "plane_reregistrations": 0,
+            "current_packed_descriptor": true,
+            "production_cache_factory": true,
+            "layer_transform_updates": 2,
+            "transform_reregistrations": 0,
+            "maximum_relative_rms": 3.28114474e-07,
+      "minimum_cosine": 1.0,
+            "maximum_absolute_error": 3.57627869e-07,
+      "pass": true
+    },
+    "acceptance": {
+      "relative_rms_max": 0.0002,
+      "cosine_min": 0.999999,
+      "all_heads_one_execute": true,
+      "no_plane_reregistration": true,
+      "no_dense_kv_materialization": true
+    },
+    "negative_control": {
+      "case": "missing V81 op-package",
+      "exit_code": 2,
+      "graph_output": false,
+      "pass": true
+    }
+  },
+  "source_sha256": {
+        "device/turboquant_custom_op_api.h": "72c6b2d1151fdaf10ee1f51015634433912c49a2e9f9dc3a3889efbd8f257036",
+        "device/phase2_full_model.cpp": "ade452ab1d9825a550862f9c250c606abbc2075039462759ab44924b31d58b8a",
+    "device/tq_decode_attention_fused_op.cpp": "f8c480e7b34d6afd3b0619b7ac33b00eb5002f227849c399f94915567745d136",
+    "device/tq_htp_decode_attention_model.cpp": "ca6c773f6fe5fdda8c141830d26e6b90a758caaa0ced8736a5547b15d7941e9c",
+        "device/tq_htp_decode_attention_probe.cpp": "24d5a524b4ea350a42ad33f8232b2e8d433633e7c7a58e3c7c76bff6b5755898",
+        "scripts/phase4_attention_foundation.sh": "1265cb75f81d51099766feae956df47e8035d1ef8e6ee58ee7de4a517c06d850",
+        "tests/cpp/phase4_attention_contract_probe.cpp": "eef857695fba236734d7217cbe22524eb9cff4e1c59538dc343f7edca3c4d376",
+        "tests/test_phase4_attention_foundation.py": "ebf23c5218f816c8a025c71d98bd2f95a7c23692a086d7d85c71500a9801a9d4"
+  },
+  "artifact_sha256": {
+    "libOpPkgExample_v81skel.so": "5f8765b4334aa7cbf4bddd3e41fd8fd94c9d9e839efb372b3b1b6d43b05e6181",
+    "libOpPkgExample_arm.so": "0b926cc35513e2a04586204855f76177cbac479891d7630b4ba8567d441f2660",
+    "libqnn_attention_fp16.so": "789beefc375dd585f29906a0bc35c83cfaf4e93e2ec3b6b39f509da604cc28c2",
+    "libqnn_attention_tq4.so": "dbbf4e945705526518ac813015b9d42b5b3e8e4bbb4a7888d4ffcc9ba0a9e376",
+        "tq_htp_decode_attention_probe": "03a271e81ed7243c58679475eea600b6c1e9c9e40e9a0c96861aa0409119f068"
+  },
+  "evidence_sha256": {
+        "fp16.log": "0f978a87112d17e091cda56ef5cb43722b6a9c213e3f4ab13a5e9f22c9302fe4",
+        "tq4.log": "c129a6f59cab3f79dcbe37089b4b0b512d23583f5cfd995d6213704729c07914",
+    "missing_v81_package.log": "82ea760d969cdf69285133dafdcc58892ca708545b4f9b9243736ae9aea84810"
+  },
+  "reproduce": "bash scripts/phase4_attention_foundation.sh all",
+  "limitations": [
+    "This is the Phase-4 foundation probe, not the full Qwen3-4B decoder integration or a Phase-4 PPL result.",
+    "The hardware probe uses 4 query heads, 2 KV heads, 2 layers and a 64-token capacity; full-model 32/8-head and 1024-token shapes remain to be integrated and measured.",
+    "The initial QHPI kernels are scalar correctness baselines registered as HVX resources; head/token vectorization and performance qualification remain future work.",
+    "The Phase-3 append path remains head-wise and transient-slot registered. This change intentionally constrains the new attention path only.",
+        "Hot/cold, mixed 2/4-bit and token-block fields are versioned ABI capacity and are inactive in descriptor version 1."
+    ],
+    "verdict": "The four requested Phase-4 foundation conditions are implemented and verified on S26 for FP16 and TQ4. The HTP probe consumes the production CURRENT_PACKED rpcmem descriptor directly and descriptor v1 now enforces bounded in/out size negotiation. Full-model adapter integration, 4B PPL parity and performance optimization are not claimed."
+}

@@ -17,7 +17,10 @@ Target execution split:
 Intended per-step flow: `tq_kv_append_htp` → completion fence → CPU
 `tq_decode_attention_cpu` → success → application commits position /
 sequence_length / generation. Moving attention onto HTP is **Phase 4**, out of
-scope here.
+scope here. Its all-head/persistent-plane/direct-packed foundation is now
+hardware-verified separately in
+[`phase4_htp_attention_foundation.md`](phase4_htp_attention_foundation.md);
+the Phase-3 full-model runner itself still uses CPU attention.
 
 Representative baseline: Qwen3-4B, default profile `all_fp16_v1`, SM8850 /
 Hexagon V81, QAIRT 2.48.0.260626, Hexagon SDK 6.6.0.0 (tools 19.0.07), NDK

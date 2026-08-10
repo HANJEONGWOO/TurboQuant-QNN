@@ -19,6 +19,19 @@ extern "C" {
 #define TQ_CUSTOM_OP_SEMANTICS_CURRENT_PACKED UINT32_C(1)
 #define TQ_CUSTOM_OP_ABI_ID "tq_custom_op_current_packed_v1"
 
+// Additive Phase-4 descriptors.  The Phase-2/3 invocation ABI above remains
+// version 1 so existing artifacts and callers do not change.  Process-local
+// HTP adapters may consume these size-versioned descriptors during prepare;
+// they must never be persisted inside the application-owned KV allocation.
+//
+// Descriptor calls use an in/out header contract: the caller zero-initializes
+// the descriptor, sets struct_version to the requested version and
+// struct_bytes to the capacity it allocated.  The callee rejects unsupported
+// versions/undersized buffers and never writes beyond that capacity.  New
+// fields may only be appended; existing fields may not move or change meaning.
+#define TQ_KV_LAYOUT_DESCRIPTOR_VERSION UINT32_C(1)
+#define TQ_ATTENTION_EXECUTION_DESCRIPTOR_VERSION UINT32_C(1)
+
 enum {
   TQ_STATUS_OK = 0,
   TQ_STATUS_INVALID_ARGUMENT = 1,
@@ -33,6 +46,90 @@ enum {
 enum {
   TQ_ATTENTION_MASK_CAUSAL = 1,
 };
+
+enum {
+  TQ_KV_PHYSICAL_LAYOUT_LHTC = 2,  // layer, head, token, packed coordinate
+  TQ_KV_PHYSICAL_LAYOUT_LHTD = 3,  // layer, head, token, dense coordinate
+};
+
+enum {
+  TQ_KV_LAYOUT_FLAG_SINGLE_ALLOCATION = UINT32_C(1) << 0,
+  TQ_KV_LAYOUT_FLAG_CURRENT_PACKED = UINT32_C(1) << 1,
+  TQ_KV_LAYOUT_FLAG_PERSISTENT_PLANES = UINT32_C(1) << 2,
+  TQ_KV_LAYOUT_FLAG_DIRECT_PACKED_ATTENTION = UINT32_C(1) << 3,
+  TQ_KV_LAYOUT_FLAG_HOT_COLD = UINT32_C(1) << 4,
+  TQ_KV_LAYOUT_FLAG_MIXED_PRECISION = UINT32_C(1) << 5,
+};
+
+enum {
+  TQ_ATTENTION_DISPATCH_ONE_LAYER_ALL_HEADS = 1,
+  TQ_ATTENTION_KV_ACCESS_DIRECT_PACKED_TILES = 1,
+  TQ_ATTENTION_SOFTMAX_ONLINE = 1,
+};
+
+typedef struct TqKvPlaneDescriptor {
+  uint64_t offset;
+  uint64_t bytes;
+  uint64_t layer_stride;
+  uint64_t head_stride;
+  uint32_t token_bytes;
+  uint32_t reserved0;
+} TqKvPlaneDescriptor;
+
+// Versioned physical-layout description used when an HTP session registers
+// the complete K/V planes once.  Version 1 describes the existing
+// CURRENT_PACKED allocation without changing one byte of its physical layout.
+// hot_window_tokens==0 means that no hot/cold split is active yet; the fields
+// are present now so later layouts can be introduced by a descriptor-version
+// bump rather than by changing the decoder-loop API.
+typedef struct TqKvLayoutDescriptor {
+  uint32_t struct_version;
+  uint32_t struct_bytes;
+  uint32_t cache_layout_version;
+  uint32_t physical_layout;
+  uint32_t flags;
+  uint32_t token_block_size;
+  uint32_t hot_window_tokens;
+  uint32_t hot_encoding;
+  uint32_t hot_bits;
+  uint32_t cold_encoding;
+  uint32_t cold_bits;
+  uint32_t persistent_plane_count;
+  uint64_t allocation_identity;
+  uint64_t allocation_bytes;
+  TqKvPlaneDescriptor packed_k;
+  TqKvPlaneDescriptor packed_v;
+  TqKvPlaneDescriptor k_metadata;
+  TqKvPlaneDescriptor v_metadata;
+  uint64_t reserved[8];
+} TqKvLayoutDescriptor;
+
+// One invocation represents exactly one decoder layer and all query/KV heads.
+// The HTP graph is therefore submitted once per layer, not once per head.  A
+// direct-packed implementation may materialize at most one KV tile; it must
+// not allocate a dense [sequence_length, heads, head_dim] cache.
+typedef struct TqAttentionExecutionDescriptor {
+  uint32_t struct_version;
+  uint32_t struct_bytes;
+  uint32_t dispatch_granularity;
+  uint32_t kv_access;
+  uint32_t softmax_algorithm;
+  uint32_t graph_executes_per_layer;
+  uint32_t query_tile_rows;
+  uint32_t kv_tile_tokens;
+  uint32_t query_heads;
+  uint32_t kv_heads;
+  uint32_t head_dim;
+  uint32_t max_sequence_length;
+  uint64_t dense_kv_materialization_bytes;
+  uint64_t reserved[8];
+} TqAttentionExecutionDescriptor;
+
+// Frozen byte capacities for descriptor version 1.  Future descriptor
+// versions must keep these prefixes ABI-compatible and use a new version
+// constant/size rather than silently extending a v1 caller's write range.
+#define TQ_KV_LAYOUT_DESCRIPTOR_V1_BYTES UINT32_C(288)
+#define TQ_ATTENTION_EXECUTION_DESCRIPTOR_V1_BYTES UINT32_C(120)
 
 typedef struct TqKvBufferDescriptor {
   uint32_t struct_version;
@@ -165,6 +262,32 @@ typedef uint32_t (*TqDecodeAttentionKernel)(
 // The application must commit sequence metadata only after both return OK.
 uint32_t tq_kv_append_cpu(const TqKvAppendInvocation* invocation);
 uint32_t tq_decode_attention_cpu(
+    const TqDecodeAttentionInvocation* invocation);
+
+// Phase-4 foundation helpers.  They validate the existing v1 invocation and
+// produce additive, size-versioned prepare contracts for a future HTP adapter.
+// Before calling, initialize output->struct_version and output->struct_bytes as
+// described above.  On failure the caller buffer is left unchanged.
+uint32_t tq_kv_layout_describe(
+    const TqKvBufferDescriptor* buffer,
+    TqKvLayoutDescriptor* layout,
+    char* error_message,
+    uint64_t error_message_bytes);
+uint32_t tq_attention_execution_describe(
+    const TqDecodeAttentionInvocation* invocation,
+    uint32_t kv_tile_tokens,
+    TqAttentionExecutionDescriptor* execution);
+
+// Direct-packed, tiled CPU oracle for the Phase-4 HTP kernel.  It keeps the
+// same swappable signature as tq_decode_attention_cpu, processes all heads in
+// one call, and uses online softmax without reconstructing the full KV cache.
+uint32_t tq_decode_attention_packed_online_cpu(
+    const TqDecodeAttentionInvocation* invocation);
+
+// Public target symbol for Phase 4.  The implementation is supplied by the
+// HTP adapter once its op-package/model has been prepared.  Keeping the same
+// function type preserves the upper decoder loop and commit contract.
+uint32_t tq_decode_attention_htp(
     const TqDecodeAttentionInvocation* invocation);
 
 #ifdef __cplusplus
