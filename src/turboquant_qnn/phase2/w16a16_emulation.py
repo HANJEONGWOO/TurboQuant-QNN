@@ -47,7 +47,6 @@ from .correctness import (
 )
 from .full_model import (
     DEFAULT_PREFILL_TOKENS,
-    EXPECTED_NUM_LAYERS,
     LINEAR_NAMES,
     QNN_DATATYPE_SFIXED_POINT_16,
     WEIGHT_PROFILE_ALL_W16A16,
@@ -316,7 +315,7 @@ def build_linear_specs(
     graph_shapes: tuple[str, ...] = GRAPH_SHAPES,
     prefill_rows: int = DEFAULT_PREFILL_TOKENS,
 ) -> tuple[LinearSpec, ...]:
-    """Validate and resolve all 197 unique W16 linears from a Phase-5 artifact."""
+    """Validate and resolve every unique W16 linear from a Phase-5 artifact."""
 
     if (
         not graph_shapes
@@ -335,7 +334,11 @@ def build_linear_specs(
         raise FileNotFoundError(f"Phase-5 artifact root is not a regular directory: {root}")
     weights = phase5_manifest["weights"]
     graphs = phase5_manifest["graphs"]
-    expected_weight_count = EXPECTED_NUM_LAYERS * len(LINEAR_NAMES) + 1
+    model = phase5_manifest.get("model")
+    if not isinstance(model, Mapping):
+        raise ValueError("Phase-5 model contract is missing")
+    num_layers = int(model.get("num_hidden_layers", 0))
+    expected_weight_count = num_layers * len(LINEAR_NAMES) + 1
     if len(weights) != expected_weight_count:
         raise ValueError("Phase-5 W16 weight coverage differs")
 

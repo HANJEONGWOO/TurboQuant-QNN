@@ -152,6 +152,7 @@ def _chunk_manifest() -> dict[str, object]:
         "model": {
             "id": DEFAULT_MODEL,
             "revision": DEFAULT_MODEL_REVISION,
+            "num_hidden_layers": EXPECTED_NUM_LAYERS,
             "vocab_size": 3,
         },
         "weight_quantization": weight_quantization_contract(

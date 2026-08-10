@@ -1,0 +1,84 @@
+{
+  "encoding": "fp16",
+  "layers": 36,
+  "kv_heads": 8,
+  "max_tokens": 1024,
+  "allocation_bytes": 150997504,
+  "comparisons": [
+    {
+      "label": "kv_allocation",
+      "bytes": 150997504,
+      "identical": true
+    },
+    {
+      "label": "packed_K_plane",
+      "bytes": 75497472,
+      "identical": true
+    },
+    {
+      "label": "packed_V_plane",
+      "bytes": 75497472,
+      "identical": true
+    },
+    {
+      "label": "sequence_metadata",
+      "bytes": 2304,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_000_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_001_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_002_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_003_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_004_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_005_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_006_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "logits/chunk_007_logits.f32",
+      "bytes": 77791232,
+      "identical": true
+    },
+    {
+      "label": "argmax_per_chunk",
+      "values": {
+        "chunk_000": 419,
+        "chunk_001": 279,
+        "chunk_002": 3476,
+        "chunk_003": 75923,
+        "chunk_004": 330,
+        "chunk_005": 220,
+        "chunk_006": 323,
+        "chunk_007": 27878
+      },
+      "identical": true
+    }
+  ],
+  "verdict": "BYTE_EXACT"
+}

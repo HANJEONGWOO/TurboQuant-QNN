@@ -37,10 +37,7 @@ from turboquant_qnn.phase2.full_model import (
     CHUNK_PPL_INPUT_TOKENS,
     CHUNK_PPL_ROWS,
     CHUNK_PPL_TARGETS,
-    DEFAULT_MODEL,
-    DEFAULT_MODEL_REVISION,
     EXECUTION_PROFILE_CHUNK_PPL_128,
-    EXPECTED_NUM_LAYERS,
     LINEAR_NAMES,
     WEIGHT_PROFILE_ALL_W16A16,
     canonical_json,
@@ -59,10 +56,10 @@ from turboquant_qnn.phase2.w16a16_emulation import (
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PHASE5_ARTIFACT_DIR = (
-    ROOT / ".phase2_full_model" / "qwen3-1.7b-all-w16a16-chunk128-v81"
+    ROOT / ".phase2_full_model" / "qwen3-4b-all-w16a16-chunk128-v81"
 )
 DEFAULT_OUTPUT = (
-    ROOT / ".phase2_chunk128_ppl" / "qwen3-1.7b-host-w16a16.json"
+    ROOT / ".phase2_chunk128_ppl" / "qwen3-4b-host-w16a16.json"
 )
 EXECUTION_PROFILE = EXECUTION_PROFILE_CHUNK_PPL_128
 CHUNK_SIZE = CHUNK_PPL_ROWS
@@ -73,7 +70,6 @@ POLICIES = ("fp16", "tq4-lm-wht")
 EXPECTED_TOKEN_IDS_SHA256 = (
     "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
 )
-SCOPE = "qwen3_1_7b_w16a16_chunk128_teacher_ppl"
 SOURCE_FILES = (
     Path(__file__).resolve(),
     ROOT / "src" / "turboquant_qnn" / "phase2" / "w16a16_emulation.py",
@@ -138,6 +134,12 @@ def _source_hashes() -> dict[str, str]:
     }
 
 
+def _report_scope(manifest: Mapping[str, object]) -> str:
+    model_id = str(manifest["model"]["id"])
+    slug = model_id.rsplit("/", 1)[-1].lower().replace(".", "_").replace("-", "_")
+    return f"{slug}_w16a16_chunk128_teacher_ppl"
+
+
 def validate_chunk_manifest(manifest: Mapping[str, object]) -> None:
     """Require the dedicated prefill-only M=128 all-W16A16 artifact contract."""
 
@@ -164,21 +166,20 @@ def validate_chunk_manifest(manifest: Mapping[str, object]) -> None:
         raise ValueError("chunk_ppl_128 requires batch size one")
 
     model = manifest.get("model")
-    if (
-        not isinstance(model, Mapping)
-        or model.get("id") != DEFAULT_MODEL
-        or model.get("revision") != DEFAULT_MODEL_REVISION
-    ):
-        raise ValueError("chunk_ppl_128 model identity differs")
+    if not isinstance(model, Mapping):
+        raise ValueError("chunk_ppl_128 model identity is missing")
     if manifest.get("weight_quantization") != weight_quantization_contract(
         WEIGHT_PROFILE_ALL_W16A16
     ):
         raise ValueError("chunk_ppl_128 is not all-W16A16")
 
     graphs = manifest.get("graphs")
-    expected_graphs = EXPECTED_NUM_LAYERS * len(LINEAR_NAMES) + 1
+    num_layers = int(model["num_hidden_layers"])
+    expected_graphs = num_layers * len(LINEAR_NAMES) + 1
     if not isinstance(graphs, Mapping) or len(graphs) != expected_graphs:
-        raise ValueError("chunk_ppl_128 must contain 197 prefill graphs")
+        raise ValueError(
+            f"chunk_ppl_128 must contain {expected_graphs} prefill graphs"
+        )
     for key, graph in graphs.items():
         if (
             not isinstance(key, str)
@@ -379,20 +380,27 @@ def run_host(args: argparse.Namespace) -> None:
     if args.threads > 0:
         torch.set_num_threads(args.threads)
 
-    print("loading pinned Qwen3-1.7B BF16 source checkpoint", flush=True)
+    model_contract = manifest["model"]
+    model_id = str(model_contract["id"])
+    model_revision = str(model_contract["revision"])
+    print(f"loading pinned {model_id} BF16 source checkpoint", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
-        DEFAULT_MODEL,
-        revision=DEFAULT_MODEL_REVISION,
+        model_id,
+        revision=model_revision,
         local_files_only=True,
         dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
     ).eval()
     model.to("cpu")
-    resolved_revision = getattr(model.config, "_commit_hash", None) or DEFAULT_MODEL_REVISION
-    if resolved_revision != DEFAULT_MODEL_REVISION:
+    resolved_revision = getattr(model.config, "_commit_hash", None) or model_revision
+    if resolved_revision != model_revision:
         raise RuntimeError("host model revision differs")
 
-    print("installing 197 prefill-only M=128 W16A16 emulated linears", flush=True)
+    graph_count = len(manifest["graphs"])
+    print(
+        f"installing {graph_count} prefill-only M=128 W16A16 emulated linears",
+        flush=True,
+    )
     controller = install_w16a16_emulation(
         model,
         manifest,
@@ -410,7 +418,7 @@ def run_host(args: argparse.Namespace) -> None:
 
     report = {
         "schema_version": 1,
-        "scope": SCOPE,
+        "scope": _report_scope(manifest),
         "execution_environment": "host",
         "linear_path": "W16A16 graph-boundary emulator",
         "model": manifest["model"],
@@ -508,10 +516,9 @@ def _verify_device_evidence(
         expected_output_dir=f"outputs_{policy}",
     )
 
-    expected_htp_calls = CHUNK_COUNT * (
-        EXPECTED_NUM_LAYERS * len(LINEAR_NAMES) + 1
-    )
-    expected_kv_commits = CHUNK_COUNT * EXPECTED_NUM_LAYERS
+    num_layers = int(manifest["model"]["num_hidden_layers"])
+    expected_htp_calls = CHUNK_COUNT * (num_layers * len(LINEAR_NAMES) + 1)
+    expected_kv_commits = CHUNK_COUNT * num_layers
     expected_chunk_report = {
         "profile": EXECUTION_PROFILE,
         "kv_mode": policy,
@@ -589,8 +596,7 @@ def _verify_device_evidence(
     cache = metrics.get("cache")
     if (
         not isinstance(cache, Mapping)
-        or cache.get("sequence_lengths")
-        != [INPUT_TOKENS] * EXPECTED_NUM_LAYERS
+        or cache.get("sequence_lengths") != [INPUT_TOKENS] * num_layers
     ):
         raise RuntimeError("run metrics final KV sequence lengths differ")
     cache_descriptor = metrics.get("cache_artifact")
@@ -657,7 +663,7 @@ def run_score_device(args: argparse.Namespace) -> None:
     scoring_seconds = time.perf_counter() - started
     report = {
         "schema_version": 1,
-        "scope": SCOPE,
+        "scope": _report_scope(manifest),
         "execution_environment": "S26",
         "linear_path": "HTP all_w16a16_per_row_v1",
         "policy": args.policy,
@@ -715,7 +721,7 @@ def _common(parser: argparse.ArgumentParser) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Measure or score Qwen3-1.7B W16A16 chunk128 teacher PPL"
+        description="Measure or score a supported Qwen3 W16A16 chunk128 teacher PPL"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     host = subparsers.add_parser("host")

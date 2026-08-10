@@ -1,6 +1,6 @@
 // Copyright (c) 2026.
 //
-// Phase-2 full-model Android runner for Qwen3-1.7B. The process keeps every
+// Phase-2 full-model Android runner for the supported Qwen3 baselines. The process keeps every
 // offline-prepared QNN context binary file-backed and every CPU-side model
 // constant alive, creates the HTP backend/device exactly once, retrieves all
 // graph handles, and interleaves native HTP linears with CPU attention.
@@ -66,6 +66,10 @@ constexpr size_t kExpectedLayers = 28;
 constexpr size_t kExpectedHiddenSize = 2048;
 constexpr size_t kExpectedIntermediateSize = 6144;
 constexpr size_t kExpectedQueryHeads = 16;
+constexpr size_t kExpected4BLayers = 36;
+constexpr size_t kExpected4BHiddenSize = 2560;
+constexpr size_t kExpected4BIntermediateSize = 9728;
+constexpr size_t kExpected4BQueryHeads = 32;
 constexpr size_t kExpectedKvHeads = 8;
 constexpr size_t kExpectedHeadDim = 128;
 constexpr size_t kExpectedVocabSize = 151936;
@@ -80,9 +84,13 @@ constexpr size_t kChunkPplInputTokens = 1024;
 constexpr size_t kChunkPplTargetTokens = 1023;
 constexpr size_t kChunkPplSteps = 8;
 constexpr size_t kLinearsPerLayer = 7;
-constexpr size_t kExpectedContexts = 8;
+constexpr size_t kLayersPerContext = 4;
 constexpr size_t kPageBytes = 4096;
 constexpr uint64_t kContextMemoryLimitMb = 512;
+
+constexpr size_t expected_context_count(size_t layers) {
+  return (layers + kLayersPerContext - 1) / kLayersPerContext + 1;
+}
 
 using CliArgs = std::unordered_map<std::string, std::string>;
 using PerformanceClock = std::chrono::steady_clock;
@@ -3181,13 +3189,20 @@ ModelConfig read_model_config(const Plan& plan) {
   result.rms_epsilon = plan.float_value("model.rms_eps");
   result.rope_theta = plan.float_value("model.rope_theta");
   result.cache_abi_id = plan.get("cache.abi_id");
-  const bool common_contract =
+  const bool qwen3_1_7b_contract =
       result.layers == kExpectedLayers && result.hidden_size == kExpectedHiddenSize &&
       result.intermediate_size == kExpectedIntermediateSize &&
-      result.query_heads == kExpectedQueryHeads && result.kv_heads == kExpectedKvHeads &&
-      result.head_dim == kExpectedHeadDim && result.vocab_size == kExpectedVocabSize &&
-      result.query_heads * result.head_dim == result.hidden_size &&
-      result.rms_epsilon > 0.0f && result.rope_theta > 0.0f;
+      result.query_heads == kExpectedQueryHeads;
+  const bool qwen3_4b_contract =
+      result.layers == kExpected4BLayers &&
+      result.hidden_size == kExpected4BHiddenSize &&
+      result.intermediate_size == kExpected4BIntermediateSize &&
+      result.query_heads == kExpected4BQueryHeads;
+  const bool common_contract =
+      (qwen3_1_7b_contract || qwen3_4b_contract) &&
+      result.kv_heads == kExpectedKvHeads && result.head_dim == kExpectedHeadDim &&
+      result.vocab_size == kExpectedVocabSize && result.rms_epsilon > 0.0f &&
+      result.rope_theta > 0.0f;
   const bool phase2_schedule =
       result.execution_profile == "phase2_default" &&
       result.prefill_tokens == kExpectedPrefillTokens &&
@@ -3204,7 +3219,7 @@ ModelConfig read_model_config(const Plan& plan) {
       result.target_tokens + 1 == result.input_tokens &&
       result.max_cache_tokens >= result.input_tokens;
   if (!common_contract || (!phase2_schedule && !chunk_ppl_schedule)) {
-    fail("full_model.plan does not describe a supported Qwen3-1.7B execution schedule");
+    fail("full_model.plan does not describe a supported Qwen3 execution schedule");
   }
   parse_abi_id(result.cache_abi_id);
   return result;
@@ -3259,7 +3274,8 @@ LayerGraphSpecs read_layer_graphs(const Plan& plan, const std::string& phase,
   for (const auto& item : expected) {
     const GraphSpec& graph = *item.first;
     if (graph.input_rows != rows || graph.input_features != item.second.first ||
-        graph.output_features != item.second.second || graph.context >= kExpectedContexts) {
+        graph.output_features != item.second.second ||
+        graph.context >= expected_context_count(config.layers)) {
       fail(graph.prefix + " has a model-inconsistent shape/context");
     }
   }
@@ -3399,7 +3415,7 @@ class FullModelRunner {
     const PerformanceTimePoint inventory_started = PerformanceClock::now();
     const std::vector<const GraphSpec*> graph_specs = all_graph_specs();
     runtime.validate_graph_inventory(graph_specs);
-    if (runtime.context_count() != kExpectedContexts ||
+    if (runtime.context_count() != expected_context_count(config_.layers) ||
         runtime.graph_count() != graph_specs.size()) {
       fail("resident QNN context/graph count mismatch");
     }
@@ -3902,20 +3918,24 @@ class FullModelRunner {
       decode_lm_ = read_graph_spec(plan_, "graph.decode.lm_head");
     }
     const bool prefill_lm_valid =
-        prefill_lm_.context < kExpectedContexts &&
+        prefill_lm_.context < expected_context_count(config_.layers) &&
         prefill_lm_.input_rows == config_.prefill_tokens &&
         prefill_lm_.input_features == config_.hidden_size &&
         prefill_lm_.output_features == config_.vocab_size;
     const bool decode_lm_valid =
         chunk_ppl_mode() ||
-        (decode_lm_.context < kExpectedContexts && decode_lm_.input_rows == 1 &&
+        (decode_lm_.context < expected_context_count(config_.layers) &&
+         decode_lm_.input_rows == 1 &&
          decode_lm_.input_features == config_.hidden_size &&
          decode_lm_.output_features == config_.vocab_size);
     if (!prefill_lm_valid || !decode_lm_valid) {
       fail("LM-head graph shape/context is inconsistent with the model");
     }
     const size_t context_count = plan_.size_value("context.count");
-    if (context_count != kExpectedContexts) fail("context.count must be 8");
+    const size_t expected_contexts = expected_context_count(config_.layers);
+    if (context_count != expected_contexts) {
+      fail("context.count must be " + std::to_string(expected_contexts));
+    }
     resident_contexts_.reserve(context_count);
     for (size_t index = 0; index < context_count; ++index) {
       const std::string key = "context." + std::to_string(index) + ".path";

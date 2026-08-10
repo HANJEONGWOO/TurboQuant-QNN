@@ -27,10 +27,10 @@ kernel에 남아 있습니다.
 > 유지하며, 판정에는 반올림 전 artifact 값을 사용합니다.
 
 > [!IMPORTANT]
-> **Phase 2 대표 deployment quality baseline**은 Qwen3-1.7B
-> all-W16A16의 Host/S26 비교입니다. 동일한 `chunk_size=128` scoring 조건에서
-> `tq4-lm-wht`의 큰 PPL 증가가 양쪽 경로에 모두 나타났지만 S26의 증가 폭이
-> 더 컸습니다. 수치와 해석은
+> **Phase 2/3 대표 deployment quality baseline**은 Qwen3-4B
+> all-W16A16의 Host/S26 비교입니다. Qwen3-1.7B 결과는 이전 baseline으로
+> 보존하며, 두 모델은 명령의 `--model`과 `--artifact-dir`만 바꿔 다시 측정할 수
+> 있습니다. 4B 수치와 해석은
 > [Phase 2 대표 PPL baseline](#phase-2-대표-ppl-baseline)에 정리했습니다.
 
 CPU reference는 TurboQuant Algorithm 1을 따르며, Algorithm 2에서 제안한
@@ -976,8 +976,9 @@ materialize하지 않고 packed cache를 직접 사용해야 합니다.
   `sliding_window`/`attention_chunk_size`가 설정된 모델은 생성 시 `ValueError`로
   거부하여 full-attention mask로 조용히 실행되지 않음
 - 이 목록은 Phase 1 CPU reference library의 범위입니다. Phase 2의 QNN graph,
-  Android runtime 및 application-managed device KV buffer는 아래 배포 런북에
-  별도로 구현되어 있으며, HTP TurboQuant custom-op package는 아직 미포함
+  Android runtime 및 application-managed device KV buffer와 Phase 3의 HTP KV
+  append custom-op package는 아래 배포 런북에 별도로 구현되어 있습니다.
+  Attention custom op는 Phase 4 범위입니다.
 - Dense QR rotation은 논문 reference이며 signed WHT는 구현 변형
 - `crop()`으로 recent window보다 깊게 speculative rollback하면 이미 middle에서
   양자화된 token의 원본 FP16 값을 복구할 수 없습니다. 순서와 cache 길이는
@@ -1009,13 +1010,16 @@ device KV ABI는 구현됐지만, 아직 전체 28개 layer/LM head 생성이나
 경로입니다. 최종 HTP interface를 흉내 낸 교체 가능한 Native API는 아래 Phase 5
 persistent runtime에 적용됩니다.
 
-### Phase 5 — Qwen3-1.7B 전체 28-layer persistent runtime
+### Phase 5 — 선택 가능한 Qwen3 전체 모델 persistent runtime
 
-단일 layer가 통과한 다음 경로는 Qwen3-1.7B 전체 모델을 대상으로 합니다. 28개
-decoder layer의 `q/k/v/o/gate/up/down`과 LM head를 prefill/decode shape별 QNN
-A16 graph로 변환하여 총 394개 graph를 만들고, decoder 4개 layer씩 7개 context와
-LM-head context 하나로 구성합니다. embedding, norm, RoPE, TurboQuant
-attention/KV와 elementwise 연산은 S26 CPU, linear graph는 S26 HTP에서 실행됩니다.
+전체 모델 경로는 Qwen3-4B를 대표 baseline으로 사용하고 Qwen3-1.7B도 같은
+코드에서 선택할 수 있습니다. 4B는 36개 decoder layer의
+`q/k/v/o/gate/up/down`과 LM head를 prefill/decode shape별 QNN A16 graph로
+변환하여 총 506개 graph를 만들고, decoder 4개 layer씩 9개 context와 LM-head
+context 하나로 구성합니다. `chunk_ppl_128` profile은 prefill shape만 사용하므로
+253개 graph입니다. 1.7B는 기존 28-layer, 394-graph(해당 profile에서는 197개)
+구성을 유지합니다. embedding, norm, RoPE, TurboQuant attention/KV와 elementwise
+연산은 S26 CPU, linear graph는 S26 HTP에서 실행됩니다.
 
 HTP weight 정밀도와 KV-cache 정책은 서로 독립적인 축입니다.
 
@@ -1045,30 +1049,30 @@ python scripts/phase2_full_model.py export
 python scripts/phase2_full_model.py build
 python scripts/phase2_full_model.py context
 python scripts/phase2_full_model.py derive-precision \
-  --source-artifact-dir .phase2_full_model/qwen3-1.7b \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81 \
+  --source-artifact-dir .phase2_full_model/qwen3-4b \
+  --artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81 \
   --profile qkv_w16a16_rest_w8a16_per_row_v1
 python scripts/phase2_full_model.py build \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81
+  --artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81
 python scripts/phase2_full_model.py context \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81
+  --artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81
 python scripts/phase2_full_model.py derive-precision \
-  --source-artifact-dir .phase2_full_model/qwen3-1.7b-qkv-w16a16-v81 \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
+  --source-artifact-dir .phase2_full_model/qwen3-4b-qkv-w16a16-v81 \
+  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
   --profile all_w16a16_per_row_v1
 python scripts/phase2_full_model.py build \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81
+  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81
 python scripts/phase2_full_model.py context \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81
+  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81
 python scripts/phase2_full_model.py stage \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
-  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
-  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81
+  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-w16a16-v81 \
+  --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-w16a16-v81
 python scripts/phase2_full_model.py run \
-  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
-  --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
+  --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
+  --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-w16a16-v81 \
   --adb /mnt/c/adb/adb.exe \
-  --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81 \
+  --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-w16a16-v81 \
   --resume-remote
 ```
 
@@ -1076,13 +1080,14 @@ python scripts/phase2_full_model.py run \
 남은 파일 중 stage SHA-256과 일치하는 것만 재사용하고, 누락되거나 달라진 부모
 디렉터리 그룹만 다시 전송한 뒤 전체 원격 hash를 검증합니다.
 
-native runner 한 PID가 8개 persistent context binary를 read-only file-backed
+native runner 한 PID가 모델별 persistent context binary를 read-only file-backed
 `mmap`으로 열고 QNN handle과 함께 유지하되, 역직렬화된 clean page에는
-`MADV_DONTNEED`를 적용합니다. CPU static tensor와 28-layer KV cache도 graph 실행 전에
+`MADV_DONTNEED`를 적용합니다. CPU static tensor와 선택된 모델의 전체 KV cache도 graph 실행 전에
 준비합니다. HTP는 512 MiB memory-limit hint를 사용해 필요한 graph로 lazy
-switching하며, 실행 검증기는 context mmap/config marker 8개, 정확히 591개 HTP 호출,
-84개 KV commit과 CPU/HTP event interleaving을 확인합니다. QNN A16 calibration은
-pinned WikiText `train` 16개 표본, 평가는 `test`로 분리되고 raw
+switching하며, 실행 검증기는 선택된 모델·schedule로부터 context, HTP 호출 및 KV
+commit 수를 다시 계산해 CPU/HTP event interleaving을 확인합니다. QNN A16
+calibration은 pinned WikiText `train` 표본(4B 32개, 1.7B 16개), 평가는 `test`로
+분리되고 raw
 weight/calibration, context, stage와 push된 기기 파일까지 SHA-256으로 fail-closed
 검증합니다.
 Phase 5 calibration forward 자체도 native runner와 같은 `CURRENT_PACKED`
@@ -1090,10 +1095,11 @@ Phase 5 calibration forward 자체도 native runner와 같은 `CURRENT_PACKED`
 schema 3, structured precision-profile manifest는 schema 4이고 build/context
 receipt는 schema 3입니다. 이 계약보다 오래된 artifact/stage는 재사용하지 않습니다.
 
-`all_w16a16_per_row_v1` 실기기 smoke는 graph 394개, HTP 호출 591회, context
-binary mmap 8개, `host_fallback=false`, native A16 saturation counter 0을 확인했고
-process high-water mark는 5.25 GiB였습니다. 이는 배포·실행 측정 완료를 뜻하지만,
-아래 Phase 6 strict correctness gate 통과를 뜻하지는 않습니다.
+현재 4B `chunk_ppl_128` 실기기 baseline은 graph 253개, HTP linear 호출
+2,024회, context binary mmap 10개, `host_fallback=false`, native A16 saturation
+counter 0을 확인했습니다. 이전 1.7B 기본 프로필의 394 graph/591 HTP 호출/8
+context 결과는 shape regression으로 보존합니다. 이는 배포·실행과 PPL 측정 완료를
+뜻하지만, 아래 Phase 6 tensor-level correctness gate를 완화한다는 뜻은 아닙니다.
 
 자세한 준비 조건, artifact 구성과 성공 조건은
 [Phase 5 전체 모델 배포 런북](docs/phase2_full_model.md)을 참고하세요. Phase 5 smoke
@@ -1120,7 +1126,7 @@ bit-exact simulator가 아니므로 이 gate가 뜻하는 범위도 “원 BF16 
 
 #### Phase 2 대표 PPL baseline
 
-Qwen3-1.7B revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`와
+Qwen3-4B revision `1cfa9a7208912126459214e8b04321603b3df60c`와
 WikiText-2 raw test revision `b08601e04326c79dfdd32d625aee71d232d685c3`의
 동일한 1,024 token을 사용했습니다. Token SHA-256은 `ae46131c…`이며,
 `CURRENT_PACKED` 계약과 `chunk_size=128`로 8개 causal chunk를 처리했습니다.
@@ -1131,47 +1137,66 @@ KV-cache·Attention 열의 `fp16`과 `tq4-lm-wht`는 **KV-cache policy**입니�
 
 | 실행 환경 | Projection·MLP | KV-cache·Attention | PPL | 같은 환경의 FP16 KV 대비 |
 | --- | --- | --- | ---: | ---: |
-| Host | Host W16A16 graph-boundary emulator | Host CPU (`fp16`) | 10.70 | 0.00% |
-| Host | Host W16A16 graph-boundary emulator | Host CPU (`tq4-lm-wht`) | 17.48 | +63.31% |
-| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`fp16`) | 10.71 | 0.00% |
-| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`tq4-lm-wht`) | 22.96 | +114.35% |
+| Host | Host W16A16 graph-boundary emulator | Host CPU (`fp16`) | 10.00 | 0.00% |
+| Host | Host W16A16 graph-boundary emulator | Host CPU (`tq4-lm-wht`) | 10.60 | +6.06% |
+| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`fp16`) | 10.00 | 0.00% |
+| S26 | S26 HTP (`all_w16a16_per_row_v1`) | S26 CPU (`tq4-lm-wht`) | 11.72 | +17.21% |
 
-local artifact clean rebuild와 네 case의 측정·회수·검증에는 총 53분 54초가
-걸렸습니다. artifact 준비가 27분 0초, Host 두 policy가 1분 16초, S26 FP16이
-9분 54초, S26 `tq4-lm-wht`가 15분 26초, 두 S26 결과 scoring/hash 검증이
-18초였습니다. 이 측정에서 S26 stage는 기기에 이미 상주해 hash 검증 후
-재사용했으므로, 빈 기기로의 최초 약 4GB 전송 시간은 포함하지 않습니다.
-artifact와 device stage를 재사용하는 후속 네 case 실행은 약 26분 54초입니다.
+4B는 36개 layer, 253개 fixed-M128 graph와 10개 offline context를 사용합니다.
+QNN A16 encoding은 평가 test와 분리한 WikiText-2 train sequence 32개로 정했고,
+각 sequence를 8개 chunk 위치에 균등 배정했습니다. 그 결과 Host와 S26의 2,024개
+linear 호출 모두 input/output A16 saturation이 0입니다. Host 두 policy 실행은
+W16 복원 weight 약 14.6GB를 유지하며 총 약 31분이 걸렸습니다.
 
 이 표가 보여 주는 **Phase 2 대표 결론**은 다음과 같습니다.
 
-- Qwen3-1.7B 전체 모델이 host fallback 없이 S26에서 실행됩니다. Projection·MLP와
+- Qwen3-4B 전체 모델이 host fallback 없이 S26에서 실행됩니다. Projection·MLP와
   LM head는 HTP W16A16, TurboQuant KV/attention과 나머지 연산은 S26 CPU가
   담당합니다.
-- 동일한 chunk scoring protocol의 FP16 KV 품질 기준선은 Host BF16 10.74,
-  Host W16A16 10.70과 S26 W16A16 10.71로 모두 약 10.7입니다. 이 표본에서는
+- 동일한 chunk scoring protocol의 FP16 KV 품질 기준선은 Host BF16 9.99,
+  Host W16A16 10.00과 S26 W16A16 10.00으로 모두 약 10.0입니다. 이 표본에서는
   W16A16 실행 경로의 추가적인 FP16-KV PPL collapse가 관찰되지 않았습니다.
-- `tq4-lm-wht`의 큰 PPL 증가는 Host W16A16과 S26 양쪽에서 재현됐지만,
-  S26 PPL 22.96은 Host emulator 17.48보다 31.37% 높습니다. 따라서 이 결과만으로
-  S26 전용 추가 수치 gap이 없다고 판정할 수 없습니다.
-- Phase 3에서는 S26 CPU append 기준선인 FP16 KV 10.71과 `tq4-lm-wht` KV
-  22.96을 고정하고, HTP append로 교체한 뒤 동일 workload의 회귀 여부를
+- `tq4-lm-wht` 열화는 Host W16A16 +6.06%, S26 +17.21%입니다. 이전 1.7B S26
+  baseline의 +114.35%보다 작아 4B가 대표 모델로 더 적합합니다. 다만 S26 TQ4
+  PPL은 Host emulator보다 10.55% 높으므로 이 차이를 HTP 내부 수치와 완전히
+  분리했다고 해석하지는 않습니다.
+- Phase 3에서는 S26 CPU append 기준선인 FP16 KV 10.00과 `tq4-lm-wht` KV
+  11.72를 고정하고, HTP append로 교체한 뒤 동일 workload의 회귀 여부를
   비교합니다.
 
-Matching Host emulator도 큰 `tq4-lm-wht` 열화를 재현하므로 W16A16 수치 변화와
+Matching Host emulator도 `tq4-lm-wht` 열화를 재현하므로 W16A16 수치 변화와
 이산 4-bit KV/attention 민감도의 결합이 공통 원인이라는 설명은 지지됩니다.
-다만 FP16은 Host/S26가 0.08% 이내로 일치하는 반면 TQ4는 S26가 31.37% 높습니다.
+다만 FP16은 Host/S26가 0.04% 이내로 일치하는 반면 TQ4는 S26가 10.55% 높습니다.
 Host emulator는 HTP bit-exact simulator가 아니며, 이 aggregate PPL만으로는
 HTP의 작은 수치 차이가 4-bit KV에서 증폭된 것인지, 다른 device-path 차이인지,
 여러 효과가 함께 작용한 것인지 분리할 수 없습니다.
 
 이 표는 Phase 3에서 CPU append를 HTP append로 교체할 때 사용할 Phase 2
 deployment PPL 기준선입니다. tensor/token 임계값을 대체하거나 완화하지 않으며,
-동일 W16A16 조건으로 다시 계산한
-`phase6_deployment_metrics.json.passed=false`와 compatibility qualification
-pending 상태는 그대로 유지합니다. 표보다 정밀한 보존 수치와 평가 조건은
+동일 W16A16 조건의 tensor-level Phase 6 gate를 완화하거나 대체하지 않습니다.
+표보다 정밀한 Host 수치와 S26/Phase 3 append별 수치·증거는
+[`benchmarks/qwen3-4b-phase2-baseline.json`](benchmarks/qwen3-4b-phase2-baseline.json),
+[`benchmarks/qwen3-4b-host-w16a16-chunk128.json`](benchmarks/qwen3-4b-host-w16a16-chunk128.json)과
+[`benchmarks/qwen3-4b-phase3-kv-append-final.json`](benchmarks/qwen3-4b-phase3-kv-append-final.json)에
+보존합니다. 이전 1.7B baseline은
 [`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`](benchmarks/qwen3-1.7b-s26-w16a16-ppl.json)에
-보존합니다.
+그대로 남깁니다.
+
+#### Phase 3 대표 KV append 결과
+
+동일 4B artifact에서 Phase 2의 S26 CPU append만 Phase 3 HTP custom op append로
+교체했습니다. Attention은 두 경우 모두 S26 CPU에서 실행합니다.
+
+| KV policy | Phase 2 CPU append PPL | Phase 3 HTP append PPL | 전체 KV·logits parity |
+| --- | ---: | ---: | :---: |
+| `fp16` | 10.00 | 10.00 | `BYTE_EXACT` |
+| `tq4-lm-wht` | 11.72 | 11.72 | `BYTE_EXACT` |
+
+36 layer 전체에서 HTP append 288회와 custom graph execute 4,608회를 확인했고,
+CPU append, host fallback, KV-output staging copy는 모두 0회입니다. 전체 KV
+allocation과 sequence metadata, 8개 logits 및 argmax가 byte 단위로 같으며,
+TQ4는 FP16 norm metadata plane도 포함합니다. 따라서 4B baseline에서 Phase 3의
+append backend 교체는 Phase 2 품질을 정확히 보존합니다.
 
 판정과 품질 해석은 다음 두 축으로 분리합니다.
 

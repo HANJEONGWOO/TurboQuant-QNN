@@ -1,0 +1,101 @@
+{
+  "schema": 1,
+  "scope": "qwen3_4b_phase2_representative_ppl_baseline",
+  "measured_at": "2026-08-10",
+  "model": {
+    "id": "Qwen/Qwen3-4B",
+    "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+    "layers": 36
+  },
+  "evaluation": {
+    "dataset": "Salesforce/wikitext",
+    "config": "wikitext-2-raw-v1",
+    "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+    "split": "test",
+    "input_tokens": 1024,
+    "target_count": 1023,
+    "chunk_size": 128,
+    "scored_rows": [128, 128, 128, 128, 128, 128, 128, 127],
+    "kv_read_contract": "current_packed",
+    "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
+  },
+  "results": [
+    {
+      "execution_environment": "Host",
+      "linear_path": "W16A16 graph-boundary emulator",
+      "kv_path": "Host CPU",
+      "policy": "fp16",
+      "perplexity": 9.996730017291412,
+      "summed_nll_fp32": 2355.209976196289,
+      "relative_to_same_environment_fp16_percent": 0.0
+    },
+    {
+      "execution_environment": "Host",
+      "linear_path": "W16A16 graph-boundary emulator",
+      "kv_path": "Host CPU TurboQuant",
+      "policy": "tq4-lm-wht",
+      "perplexity": 10.602911751966207,
+      "summed_nll_fp32": 2415.434616088867,
+      "relative_to_same_environment_fp16_percent": 6.063800198928
+    },
+    {
+      "execution_environment": "S26",
+      "linear_path": "HTP all_w16a16_per_row_v1",
+      "kv_path": "S26 CPU",
+      "policy": "fp16",
+      "perplexity": 10.000276744639326,
+      "summed_nll_fp32": 2355.5728607177734,
+      "relative_to_same_environment_fp16_percent": 0.0
+    },
+    {
+      "execution_environment": "S26",
+      "linear_path": "HTP all_w16a16_per_row_v1",
+      "kv_path": "S26 CPU TurboQuant",
+      "policy": "tq4-lm-wht",
+      "perplexity": 11.721134306292383,
+      "summed_nll_fp32": 2518.005615234375,
+      "relative_to_same_environment_fp16_percent": 17.208099391605
+    }
+  ],
+  "diagnostic_reference": {
+    "description": "Host BF16/CUDA current_packed model-quality diagnostic, not the W16A16 deployment oracle",
+    "fp16_ppl": 9.989242059412605,
+    "tq4-lm-wht_ppl": 11.571375295503044
+  },
+  "cross_environment": {
+    "s26_vs_host_w16a16_fp16_percent": 0.03547887501,
+    "s26_vs_host_w16a16_tq4_lm_wht_percent": 10.546372359638
+  },
+  "execution_gates": {
+    "host_fallback": false,
+    "s26_htp_linear_calls_per_policy": 2024,
+    "s26_cpu_kv_appends_per_policy": 288,
+    "s26_cpu_attention_calls_per_policy": 288,
+    "contexts_resident": 10,
+    "graphs_resident": 253,
+    "a16_saturation": {
+      "host_input_low": 0,
+      "host_input_high": 0,
+      "host_output_low": 0,
+      "host_output_high": 0,
+      "s26_input_low": 0,
+      "s26_input_high": 0,
+      "s26_output_low": 0,
+      "s26_output_high": 0
+    }
+  },
+  "provenance": {
+    "phase5_manifest_file_sha256": "9cddf3edd5c31c4a78112d212a3ce241d9f25c3747ef298e9c046693d8e483ba",
+    "host_w16a16_report": {
+      "path": "benchmarks/qwen3-4b-host-w16a16-chunk128.json",
+      "sha256": "32b48cdd7f55a3c39ab60f8ddba05f57060450e37c7d882bc0aba7bd6f6e96ae"
+    },
+    "host_bf16_report": {
+      "path": "benchmarks/qwen3-4b-wikitext2.json",
+      "sha256": "e260a9ea3691a3be3af7b8330b0b9f093ee2c0d0ab0b5ff279dce10051cfc11a"
+    },
+    "s26_fp16_score_sha256": "4cf8932045db797ee217099d2b7189eb9178d2bfd6160b95a9210a8ca0516cff",
+    "s26_tq4_score_sha256": "b2f10718c476fe936f0917bcf6e2dde44e474dd24052c8464ad869e142a47e3c"
+  },
+  "verdict": "Qwen3-4B replaces Qwen3-1.7B as the Phase 2 representative deployment baseline. FP16 remains near 10.0 across Host BF16, Host W16A16 and S26 W16A16, while S26 tq4-lm-wht degradation is 17.21% rather than the former 1.7B collapse."
+}

@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "scope": "qwen3_4b_phase3_htp_kv_append_baseline",
+  "measured_at": "2026-08-10",
+  "model": {
+    "id": "Qwen/Qwen3-4B",
+    "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+    "layers": 36,
+    "hidden_size": 2560,
+    "kv_heads": 8,
+    "head_dim": 128
+  },
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850",
+    "dsp_arch": "hexagon-v81"
+  },
+  "workload": {
+    "profile": "chunk_ppl_128",
+    "schedule": "8 x M=128 teacher-forced chunks",
+    "input_tokens": 1024,
+    "target_count": 1023,
+    "scored_rows": [128, 128, 128, 128, 128, 128, 128, 127],
+    "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
+  },
+  "artifact_identity": {
+    "manifest_file_sha256": "9cddf3edd5c31c4a78112d212a3ce241d9f25c3747ef298e9c046693d8e483ba",
+    "manifest_canonical_sha256": "374aeac9e7d50a606d6f7b19f9105843107a9dc61ef71ba40b46136b34509a73",
+    "stage_provenance_sha256": "f811982c8688beb06357da71feaa48e368fe8ee13263a4b52f5ff6d89179c7a7",
+    "runner_source_sha256": "971601a2f8f2b6037c66300400b4844e0cbaed7c68a7f28f24aad0024297592c",
+    "runner_sha256": "3b43911b9888f5125fa4cba77d31d9e435f6bf93812f1707eb94f408db07e489",
+    "v81_op_package_sha256": "876df4e65e6b5a0024badecc6802abf420e9033ffeecd5dd080153063115f571"
+  },
+  "correctness": {
+    "fp16": {
+      "cpu_append": {
+        "ppl": 10.000276744639326,
+        "summed_nll_fp32": 2355.5728607177734,
+        "score_sha256": "4cf8932045db797ee217099d2b7189eb9178d2bfd6160b95a9210a8ca0516cff",
+        "runner_log_sha256": "148a119e7ba2fdbd5f49d836e6ee4afde23e3865731ee2202b79befe8b458aa2",
+        "metrics_sha256": "e1aa00b913bfbfd35aa3719a67437fe73aa7884b603ffa63250dd50c91af5001"
+      },
+      "htp_append": {
+        "ppl": 10.000276744639326,
+        "summed_nll_fp32": 2355.5728607177734,
+        "htp_append_calls": 288,
+        "cpu_append_calls": 0,
+        "cpu_attention_calls": 288,
+        "htp_linear_calls": 2024,
+        "adapter_graph_executes": 4608,
+        "kv_output_staging_copies": 0,
+        "host_fallback": false,
+        "score_sha256": "c728eccd1302e9460c0744ed06d7c1353c90a29d2b34985a7e3372351a5eba00",
+        "runner_log_sha256": "7159a9614e8f772b3adb5cacc31fac2871306d72c2c4efd2d12342ab4c175593",
+        "metrics_sha256": "030abc20ccfd7545af991a91ff3e73e230c56c68eae98a49b39dccb4937040d7"
+      },
+      "cpu_htp_parity": {
+        "verdict": "BYTE_EXACT",
+        "allocation_bytes": 150997504,
+        "compared": "whole KV allocation, packed K/V, sequence metadata, all 8 logits and argmax",
+        "report_sha256": "13860bac9a295a8fe236d0b5227a5758a6f8275212cc6586641e8a7617e07a9f"
+      }
+    },
+    "tq4-lm-wht": {
+      "cpu_append": {
+        "ppl": 11.721134306292383,
+        "summed_nll_fp32": 2518.005615234375,
+        "score_sha256": "b2f10718c476fe936f0917bcf6e2dde44e474dd24052c8464ad869e142a47e3c",
+        "runner_log_sha256": "9293e930e3ec43ba19b93e2643fda62d06be866b9931c6c5a166347bd4f16b81",
+        "metrics_sha256": "a65148ba3b436d5d2e2efe84f35ce35dfd3bbd3a8d2dc4172e580f08d2edad51"
+      },
+      "htp_append": {
+        "ppl": 11.721134306292383,
+        "summed_nll_fp32": 2518.005615234375,
+        "htp_append_calls": 288,
+        "cpu_append_calls": 0,
+        "cpu_attention_calls": 288,
+        "htp_linear_calls": 2024,
+        "adapter_graph_executes": 4608,
+        "kv_output_staging_copies": 0,
+        "host_fallback": false,
+        "score_sha256": "5ae1ab297b413da1d88b19c35f65d2160ecdd3c80032cbabd7ff369759f9353b",
+        "runner_log_sha256": "8a85cb5cdac79cddcad90de3dcdfe786e8259a53fe0d0c7e65e019d1933cc576",
+        "metrics_sha256": "c8e630d072a5c66c46b708ab6cdd56b3542818e15e382a44072b125e6b1c3a45"
+      },
+      "cpu_htp_parity": {
+        "verdict": "BYTE_EXACT",
+        "allocation_bytes": 155716096,
+        "compared": "whole KV allocation, packed K/V, norm K/V, sequence metadata, all 8 logits and argmax",
+        "report_sha256": "1bbd75eefb3bf4cd0586bd736a213bdc44b97444b0a360448a9a031917a983cf"
+      }
+    }
+  },
+  "shared_execution_gates": {
+    "a16_saturation_input_low": 0,
+    "a16_saturation_input_high": 0,
+    "a16_saturation_output_low": 0,
+    "a16_saturation_output_high": 0,
+    "contexts_resident": 10,
+    "graphs_resident": 253,
+    "final_sequence_length_each_layer": 1024
+  },
+  "interpretation": {
+    "phase2": "The 4B W16A16 S26 baseline is numerically healthy: FP16 KV PPL is 10.0003 and tq4-lm-wht adds 17.21%, substantially less than the former 1.7B baseline.",
+    "phase3": "Replacing CPU KV append with the HTP custom op changes zero bytes and preserves NLL/PPL exactly for both KV policies. Attention remains on the S26 CPU.",
+    "scope": "This is the representative 4B chunk128 quality/correctness baseline. The existing 1.7B M=16 plus M=1 hardware run remains the row-shape regression until an equivalent 4B default-profile artifact is built."
+  },
+  "verdict": "PASS: Qwen3-4B is the Phase 2/3 representative baseline, and Phase 3 HTP KV append is byte-exact to Phase 2 CPU append for fp16 and tq4-lm-wht."
+}

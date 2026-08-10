@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export, build, compose, stage, and run the Phase-5 Qwen3-1.7B S26 model.
+"""Export, build, compose, stage, and run supported Phase-5 Qwen3 S26 models.
 
 This is intentionally separate from the one-layer Phase-2B harness.  Only
 WikiText ``train`` activations calibrate W8A16 graphs; the WikiText ``test``
@@ -37,14 +37,12 @@ from turboquant_qnn.phase2.full_model import (
     CALIBRATION_POLICIES,
     CONTEXT_RECEIPT_SCHEMA,
     DEFAULT_CALIBRATION_DECODE_STEPS,
-    DEFAULT_CALIBRATION_SAMPLES,
     DEFAULT_DATASET,
     DEFAULT_DATASET_CONFIG,
     DEFAULT_DATASET_REVISION,
     DEFAULT_DECODE_STEPS,
     DEFAULT_MAX_CACHE_TOKENS,
     DEFAULT_MODEL,
-    DEFAULT_MODEL_REVISION,
     DEFAULT_PREFILL_TOKENS,
     CHUNK_PPL_CHUNKS,
     CHUNK_PPL_DATASET_MAX_ROWS,
@@ -80,9 +78,11 @@ from turboquant_qnn.phase2.full_model import (
     context_shards,
     decoder_graph_key,
     expected_graphs,
+    expected_calibration_samples,
     execution_graph_shapes,
     execution_steps as full_model_execution_steps,
     full_model_native_source_sha256,
+    full_model_scope,
     full_model_kv_attention_contract,
     geometry_kv_interface,
     graph_quantization_contract,
@@ -91,6 +91,7 @@ from turboquant_qnn.phase2.full_model import (
     make_build_receipt_inputs,
     parse_remote_file_inventory,
     parse_remote_file_hashes,
+    pinned_model_contract,
     sha256_bytes,
     sha256_file,
     stage_file_hashes,
@@ -114,7 +115,7 @@ from turboquant_qnn.rotations import SignedHadamardRotation
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-1.7b"
+DEFAULT_ARTIFACT_DIR = ROOT / ".phase2_full_model" / "qwen3-4b"
 DEFAULT_REMOTE_DIR = "/data/local/tmp/turboquant-phase2-full-model"
 BUILDER = ROOT / "src" / "turboquant_qnn" / "phase2" / "_dlc_builder.py"
 W16_BUILDER = (
@@ -536,11 +537,14 @@ def _capture_chunk_prefill_activations(
     calibration_dir: Path,
     policies: Iterable[str],
 ) -> dict[str, dict[str, object]]:
-    """Stream the 16x2 M128 calibration matrix directly to ``.npy`` files.
+    """Stream the held-out M128 calibration matrix directly to ``.npy`` files.
 
     Keeping every layer's M128 activation in Python lists would retain about
     8 GiB in addition to the BF16 model.  The memmaps below preserve the exact
-    calibration coverage while leaving their clean pages reclaimable.
+    calibration coverage while leaving their clean pages reclaimable.  Each
+    source sequence is assigned to ``sample_index % 8`` so the retained rows
+    cover all chunk positions of the 1024-token evaluation schedule instead
+    of calibrating every graph from position zero only.
     """
 
     if FULL_MODEL_KV_READ_CONTRACT != CURRENT_PACKED:
@@ -570,8 +574,11 @@ def _capture_chunk_prefill_activations(
         )
 
     handles = []
+    capture_active = False
 
     def store(key: str, activation: torch.Tensor) -> None:
+        if not capture_active:
+            return
         if key not in writers:
             raise RuntimeError(f"unexpected chunk calibration graph: {key}")
         rows = activation.numel() // activation.shape[-1]
@@ -607,18 +614,30 @@ def _capture_chunk_prefill_activations(
         with torch.inference_mode(), CustomAttentionRouter(
             model, kv_read_contract=FULL_MODEL_KV_READ_CONTRACT
         ):
-            for sequence in sequences:
-                if sequence.shape[1] < CHUNK_PPL_ROWS:
-                    raise ValueError("chunk calibration sequence is shorter than 128 tokens")
+            for sample_index, sequence in enumerate(sequences):
+                target_chunk = sample_index % CHUNK_PPL_CHUNKS
+                required_tokens = (target_chunk + 1) * CHUNK_PPL_ROWS
+                if sequence.shape[1] < required_tokens:
+                    raise ValueError(
+                        "chunk calibration sequence is shorter than its assigned "
+                        f"position: sample={sample_index}, tokens={required_tokens}"
+                    )
                 for policy in policies:
                     cache = TurboQuantCache(model.config, cache_policy(policy))
-                    model(
-                        input_ids=sequence[:, :CHUNK_PPL_ROWS],
-                        past_key_values=cache,
-                        use_cache=True,
-                    )
-                    if cache.get_seq_length() != CHUNK_PPL_ROWS:
-                        raise RuntimeError("chunk calibration did not preserve all 128 KV rows")
+                    for chunk_index in range(target_chunk + 1):
+                        start = chunk_index * CHUNK_PPL_ROWS
+                        stop = start + CHUNK_PPL_ROWS
+                        capture_active = chunk_index == target_chunk
+                        model(
+                            input_ids=sequence[:, start:stop],
+                            past_key_values=cache,
+                            use_cache=True,
+                        )
+                    capture_active = False
+                    if cache.get_seq_length() != required_tokens:
+                        raise RuntimeError(
+                            "chunk calibration did not preserve its assigned KV history"
+                        )
     finally:
         for handle in handles:
             handle.remove()
@@ -666,9 +685,13 @@ def export_artifacts(args: argparse.Namespace) -> None:
     if args.force and artifact_dir.exists():
         shutil.rmtree(artifact_dir)
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    if args.model != DEFAULT_MODEL or (args.revision and args.revision != DEFAULT_MODEL_REVISION):
-        raise ValueError("Phase 5 currently targets pinned Qwen3-1.7B only")
-    calibration_tokens = args.prefill_tokens + args.calibration_decode_steps
+    expected_model = pinned_model_contract(args.model, args.revision)
+    pinned_revision = str(expected_model["revision"])
+    calibration_tokens = (
+        CHUNK_PPL_INPUT_TOKENS
+        if profile == EXECUTION_PROFILE_CHUNK_PPL_128
+        else args.prefill_tokens + args.calibration_decode_steps
+    )
     evaluation_tokens = (
         CHUNK_PPL_INPUT_TOKENS
         if profile == EXECUTION_PROFILE_CHUNK_PPL_128
@@ -677,7 +700,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
     download = DownloadConfig(local_files_only=True)
     tokenizer = AutoTokenizer.from_pretrained(
         args.model,
-        revision=args.revision or DEFAULT_MODEL_REVISION,
+        revision=pinned_revision,
         local_files_only=True,
     )
     calibration_dataset = load_dataset(
@@ -701,6 +724,9 @@ def export_artifacts(args: argparse.Namespace) -> None:
         tokens=calibration_tokens,
     )
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        for sample_index, sample in enumerate(calibration_samples):
+            sample["chunk_index"] = sample_index % CHUNK_PPL_CHUNKS
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
         evaluation_sequence, evaluation_record = _canonical_chunk_evaluation_sequence(
             evaluation_dataset,
             tokenizer,
@@ -718,21 +744,24 @@ def export_artifacts(args: argparse.Namespace) -> None:
     for index, values in enumerate(calibration_ids):
         _write_i32(calibration_token_dir / f"sample_{index:03d}.i32", values.flatten())
 
-    print("loading pinned Qwen3-1.7B in BF16 (no float32 model duplicate)", flush=True)
+    print(
+        f"loading pinned {args.model} in BF16 (no float32 model duplicate)",
+        flush=True,
+    )
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
-        revision=args.revision or DEFAULT_MODEL_REVISION,
+        revision=pinned_revision,
         local_files_only=True,
         dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
     ).eval()
     model.to("cpu")
     config = model.config.get_text_config(decoder=True)
-    revision = getattr(model.config, "_commit_hash", None) or args.revision
-    if revision != DEFAULT_MODEL_REVISION:
-        raise ValueError(f"resolved model revision {revision!r} is not pinned {DEFAULT_MODEL_REVISION}")
-    if int(config.num_hidden_layers) != EXPECTED_NUM_LAYERS:
-        raise ValueError("pinned Phase-5 target must have exactly 28 decoder layers")
+    revision = getattr(model.config, "_commit_hash", None) or pinned_revision
+    if revision != pinned_revision:
+        raise ValueError(
+            f"resolved model revision {revision!r} is not pinned {pinned_revision}"
+        )
     if args.policy != "tq4-lm-wht":
         raise ValueError("native full-model runner supports tq4-lm-wht only")
 
@@ -760,6 +789,15 @@ def export_artifacts(args: argparse.Namespace) -> None:
         "rope_theta": float(rope_theta),
         "tie_word_embeddings": bool(model.config.tie_word_embeddings),
     }
+    if model_contract != expected_model:
+        mismatched = {
+            field: (model_contract.get(field), expected)
+            for field, expected in expected_model.items()
+            if model_contract.get(field) != expected
+        }
+        raise ValueError(
+            f"resolved model config differs from the pinned contract: {mismatched}"
+        )
     graph_contracts = expected_graphs(
         model_contract,
         prefill_tokens=args.prefill_tokens,
@@ -881,7 +919,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
             not model.config.tie_word_embeddings
             or model.lm_head.weight is not model.model.embed_tokens.weight
         ):
-            raise ValueError("pinned 1.7B export requires the tied embedding/LM-head weight")
+            raise ValueError("pinned Qwen3 export requires the tied embedding/LM-head weight")
         weights["lm_head"] = {
             **embedding,
             "bias": None,
@@ -928,7 +966,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
 
     manifest: dict[str, object] = {
         "schema_version": FULL_MODEL_SCHEMA,
-        "scope": "qwen3_1_7b_full_model_s26_phase5",
+        "scope": full_model_scope(args.model),
         "model": model_contract,
         "policy": args.policy,
         "activation_transport": activation_transport_contract(),
@@ -944,6 +982,16 @@ def export_artifacts(args: argparse.Namespace) -> None:
             "policies": list(CALIBRATION_POLICIES),
             "prefill_tokens": args.prefill_tokens,
             "decode_steps": args.calibration_decode_steps,
+            "chunk_schedule": (
+                {
+                    "assignment": "sample_index_mod_chunks",
+                    "chunk_size": CHUNK_PPL_ROWS,
+                    "chunks": CHUNK_PPL_CHUNKS,
+                    "sequence_tokens": CHUNK_PPL_INPUT_TOKENS,
+                }
+                if profile == EXECUTION_PROFILE_CHUNK_PPL_128
+                else None
+            ),
             "activation_transport": activation_transport_contract(),
             "kv_attention_contract": full_model_kv_attention_contract(),
         },
@@ -967,7 +1015,7 @@ def export_artifacts(args: argparse.Namespace) -> None:
         },
         "graphs": graph_contracts,
         "context_shards": context_shards(
-            EXPECTED_NUM_LAYERS,
+            int(model_contract["num_hidden_layers"]),
             graph_shapes=execution_graph_shapes(profile),
         ),
         "device_kv_interface": geometry_kv_interface(
@@ -1647,10 +1695,10 @@ def compose_contexts(args: argparse.Namespace) -> None:
         if target_contract is not None
         else ""
     )
+    decoder_contexts = len(manifest["context_shards"]) - 1
     print(
-        f"generated seven 4-layer SM8850 contexts plus one LM-head context with "
-        f"{len(graphs)} graphs"
-        + target_label
+        f"generated {decoder_contexts} decoder SM8850 contexts plus one "
+        f"LM-head context with {len(graphs)} graphs" + target_label
     )
 
 
@@ -1838,7 +1886,11 @@ def stage_artifacts(args: argparse.Namespace) -> None:
     }
     _atomic_json(stage_dir / "deploy_manifest.json", deploy_manifest)
     files = stage_file_hashes(stage_dir)
-    assert_minimal_stage(files, require_complete=True)
+    assert_minimal_stage(
+        files,
+        require_complete=True,
+        num_layers=int(manifest["model"]["num_hidden_layers"]),
+    )
     provenance = StageProvenance(
         source_manifest_sha256=sha256_file(artifact_dir / "manifest.json"),
         runner_source_sha256=full_model_native_source_sha256(ROOT),
@@ -1865,7 +1917,18 @@ def _verify_stage(stage_dir: Path, artifact_dir: Path, remote_dir: str) -> dict[
     }
     if provenance != expected:
         raise RuntimeError("stage provenance is stale or a staged byte changed; run stage again")
-    assert_minimal_stage(expected["files"], require_complete=True)
+    source_manifest = json.loads((artifact_dir / "manifest.json").read_text())
+    model = source_manifest.get("model")
+    num_layers = (
+        int(model["num_hidden_layers"])
+        if isinstance(model, Mapping) and "num_hidden_layers" in model
+        else EXPECTED_NUM_LAYERS
+    )
+    assert_minimal_stage(
+        expected["files"],
+        require_complete=True,
+        num_layers=num_layers,
+    )
     return provenance
 
 
@@ -2233,7 +2296,8 @@ def run_device(args: argparse.Namespace) -> None:
     _atomic_json(artifact_dir / metrics_name, metrics)
     print(
         "Phase 5 S26 deployment smoke passed: no host fallback, "
-        f"{execution['htp_calls']} HTP calls, 28 KV layers"
+        f"{execution['htp_calls']} HTP calls, "
+        f"{manifest['model']['num_hidden_layers']} KV layers"
     )
 
 
@@ -2243,7 +2307,11 @@ def parse_args() -> argparse.Namespace:
     export = subparsers.add_parser("export")
     export.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
     export.add_argument("--model", default=DEFAULT_MODEL)
-    export.add_argument("--revision", default=DEFAULT_MODEL_REVISION)
+    export.add_argument(
+        "--revision",
+        default=None,
+        help="exact model revision; omitted selects the registry-pinned revision",
+    )
     export.add_argument("--policy", default="tq4-lm-wht")
     export.add_argument(
         "--execution-profile",
@@ -2266,7 +2334,10 @@ def parse_args() -> argparse.Namespace:
     )
     export.add_argument("--max-cache-tokens", type=int, default=DEFAULT_MAX_CACHE_TOKENS)
     export.add_argument(
-        "--calibration-samples", type=int, default=DEFAULT_CALIBRATION_SAMPLES
+        "--calibration-samples",
+        type=int,
+        default=None,
+        help="fixed train calibration coverage; omitted uses the model registry value",
     )
     export.add_argument("--force", action="store_true")
     export.set_defaults(func=export_artifacts)
@@ -2343,14 +2414,14 @@ def main() -> None:
     args = parse_args()
     if args.command == "export":
         _configure_export_execution(args)
-    if (
-        hasattr(args, "calibration_samples")
-        and args.calibration_samples != DEFAULT_CALIBRATION_SAMPLES
-    ):
-        raise ValueError(
-            f"Phase 5 calibration requires exactly {DEFAULT_CALIBRATION_SAMPLES} "
-            "stratified samples"
-        )
+        required_samples = expected_calibration_samples(str(args.model))
+        if args.calibration_samples is None:
+            args.calibration_samples = required_samples
+        elif args.calibration_samples != required_samples:
+            raise ValueError(
+                f"Phase 5 calibration for {args.model} requires exactly "
+                f"{required_samples} stratified samples"
+            )
     args.func(args)
 
 

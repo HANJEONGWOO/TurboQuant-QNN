@@ -9,7 +9,7 @@ Target execution split:
 
 | Stage | Backend |
 |---|---|
-| projection / MLP | existing S26 HTP graph |
+| projection / MLP / LM head | existing S26 HTP graph |
 | KV append / packing | **new** S26 HTP custom op (`tq_kv_append_htp`) — Phase 3B |
 | decode attention | existing CPU Native C++ (`tq_decode_attention_cpu`) |
 | KV cache | application-owned single shared allocation |
@@ -19,11 +19,11 @@ Intended per-step flow: `tq_kv_append_htp` → completion fence → CPU
 sequence_length / generation. Moving attention onto HTP is **Phase 4**, out of
 scope here.
 
-Baseline: Qwen3-1.7B, profile `all_w16a16_per_row_v1`, SM8850 / Hexagon V81,
+Representative baseline: Qwen3-4B, profile `all_w16a16_per_row_v1`, SM8850 / Hexagon V81,
 QAIRT 2.48.0.260626, Hexagon SDK 6.6.0.0 (tools 19.0.07), NDK r26c. Phase-2 S26
 `chunk_size=128` teacher-forced PPL baselines this must not regress:
-fp16 = 10.7100, tq4-lm-wht = 22.9564
-(`benchmarks/qwen3-1.7b-s26-w16a16-ppl.json`).
+fp16 = 10.0003, tq4-lm-wht = 11.7211. The former Qwen3-1.7B baseline
+(10.7100 / 22.9564) remains a historical and M=16/M=1 shape-regression result.
 
 ---
 
@@ -37,7 +37,7 @@ fp16 = 10.7100, tq4-lm-wht = 22.9564
 | **3B full op** — `TqKvAppendFp16` custom op + full-buffer parity vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0` over 524672 bytes; M=1 decode + M=16 prefill incl. capacity boundary; guards intact; NaN/Inf fail-closed; negative control + kernel match |
 | **3C** — `TqKvAppendTq4` custom op + full-buffer parity (packed + FP16 norm) vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | `mismatches=0`; M=1 decode + M=16 prefill; random/zero/impulse/outlier/boundary; guards; NaN/Inf; negative control + kernel match |
 | **3D-A** — production `tq_kv_append_htp` adapter (both encodings) vs **real** `tq_kv_append_cpu` | **PASS (hardware)** | 15 positive + 21 pre-execute negative + 2 mid-execute/retry cases; whole-allocation parity and 3B/3C regressions green |
-| **3D-B** — `phase2_full_model` integration, rpcmem KV store, `--kv-append-backend cpu\|htp`, 28-layer parity + PPL gate | **PASS (hardware)** | both profiles: chunk_ppl_128 (224 appends, 3584 executes) and default prefill+decode (84 appends, M=16 then M=1, 1344 executes); 0 CPU appends and 0 staging copies throughout; fp16 and tq4-lm-wht `BYTE_EXACT` in both; both PPL baselines exact; 3 fail-closed negative controls + mid-execute failure/retry proven |
+| **3D-B** — `phase2_full_model` integration, rpcmem KV store, `--kv-append-backend cpu\|htp`, full-model parity + PPL gate | **PASS (hardware)** | Qwen3-4B chunk_ppl_128: 288 appends/4608 executes and both policies `BYTE_EXACT`; prior Qwen3-1.7B default prefill+decode: 84 appends, M=16 then M=1, 1344 executes and `BYTE_EXACT`; 0 CPU appends and 0 staging copies throughout; 3 fail-closed controls + mid-execute failure/retry proven |
 
 The 3A gates answered the genuine unknowns — **can a custom op-package load and
 execute on a production S26 CDSP, and can an HTP op write into
@@ -49,16 +49,19 @@ metadata), writing the correct strided KV slots in one shared allocation.
 **3D-A is complete**: the production `tq_kv_append_htp` adapter is hardened and
 hardware-verified for both encodings with 21 rejected-before-execute controls
 and two partial-write/retry controls.
-**3D-B is complete for both execution profiles**: the full-model runner drives
-every KV append — 224 in a chunk128 run, 84 in a prefill+decode run — through
+**3D-B is complete for the representative quality profile and both supported
+row shapes**: the 4B full-model runner drives all 288 KV appends in a chunk128
+run through
 the HTP adapter over one application-owned rpcmem/ION allocation, byte-exact
-against the CPU backend for both KV policies and reproducing both Phase-2
-perplexity baselines exactly. Phase 3 is therefore **complete for its stated
+against the CPU backend for both KV policies and reproducing both 4B Phase-2
+perplexity baselines exactly. The earlier 1.7B M=16 plus M=1 run continues to
+prove row-shape switching. Phase 3 is therefore **complete for its stated
 scope**; what it does not cover is listed at the end of the 3D-B section.
 
 Final machine-readable receipts (source/artifact SHA256s, correctness and
 performance evidence):
-`benchmarks/phase3d_kv_append_adapter_receipt.json` and
+`benchmarks/phase3d_kv_append_adapter_receipt.json`,
+`benchmarks/qwen3-4b-phase3-kv-append-final.json`, and the former baseline
 `benchmarks/qwen3-1.7b-phase3-kv-append-final.json`. The earlier
 `benchmarks/phase3_htp_feasibility_receipt.json` is retained only as the
 historical 3A/3B checkpoint. Reproduce the adapter gate with
@@ -387,7 +390,42 @@ beside `libQnnHtpV81Skel.so`. No context binary regeneration was required. The
 Phase-2 model inputs remain the same bytes; the historical execution-evidence
 correction is documented under Artifact isolation below.
 
-### Measured results (real S26, Qwen3-1.7B, 1024 tokens, `chunk_size=128`)
+### Representative measured result (real S26, Qwen3-4B, 1024 tokens, `chunk_size=128`)
+
+The Phase-2 CPU-append run and Phase-3 HTP-append run use the same 4B model,
+W16A16 contexts, token IDs, KV policy and scoring code. For each KV policy,
+the two runs differ in append backend and its required KV backing only
+(CPU/file versus HTP/rpcmem). No tolerance is applied.
+
+| counter | value |
+| --- | ---: |
+| `htp_append_calls` | 288 |
+| `cpu_append_calls` | 0 |
+| `cpu_attention_calls` | 288 |
+| HTP projection/MLP/LM-head calls | 2024 |
+| `adapter_graph_executes` | 4608 |
+| `kv_output_staging_copies` | 0 |
+| `adapter_sessions_created` | 1 |
+| `host_fallback` | false |
+
+| KV policy | CPU append PPL | HTP append PPL | allocation compared | parity |
+| --- | ---: | ---: | ---: | :---: |
+| `fp16` | 10.000276744639326 | 10.000276744639326 | 150,997,504 B | `BYTE_EXACT` |
+| `tq4-lm-wht` | 11.721134306292383 | 11.721134306292383 | 155,716,096 B | `BYTE_EXACT` |
+
+The comparison covers the whole allocation, sequence metadata, all eight
+logits files and argmax; the TQ4 comparison also covers both FP16 norm planes.
+Summed FP32 NLL is exactly equal too (2355.5728607177734 and
+2518.005615234375). All 2024 HTP linear calls report zero A16 endpoint
+saturation. Machine-readable scores, evidence hashes, counters and verdict are
+in `benchmarks/qwen3-4b-phase3-kv-append-final.json`.
+
+This makes 4B the Phase-3 quality baseline. The default-profile M=16/M=1 shape
+switch remains covered by the earlier 1.7B hardware run below because the KV
+head geometry and append op are the same; building a second 506-graph 4B
+artifact is not required for the baseline switch.
+
+### Previous measured result (real S26, Qwen3-1.7B, 1024 tokens, `chunk_size=128`)
 
 Counters, identical for both KV policies and enforced fail-closed by the runner
 *and* re-derived independently by `scripts/phase2_full_model.py`:

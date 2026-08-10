@@ -39,6 +39,7 @@ from turboquant_qnn.phase2.full_model import (
     LEGACY_FULL_MODEL_SCHEMA,
     FULL_MODEL_NATIVE_SOURCE_FILES,
     LINEAR_NAMES,
+    MODEL_QWEN3_4B,
     QNN_DATATYPE_FLOAT_32,
     QNN_DATATYPE_SFIXED_POINT_16,
     QNN_DATATYPE_SFIXED_POINT_8,
@@ -54,6 +55,7 @@ from turboquant_qnn.phase2.full_model import (
     chunk_ppl_calibration_source_fingerprint,
     context_shards,
     expected_event_stream,
+    expected_calibration_samples,
     expected_execution,
     expected_graphs,
     execution_graph_shapes,
@@ -68,6 +70,7 @@ from turboquant_qnn.phase2.full_model import (
     parse_remote_file_inventory,
     parse_remote_file_hashes,
     parse_plan,
+    pinned_model_contract,
     validate_dataset_provenance,
     validate_chunk_ppl_calibration_sources,
     validate_full_model_manifest,
@@ -217,6 +220,35 @@ def _model():
         "rope_theta": 1_000_000.0,
         "tie_word_embeddings": True,
     }
+
+
+def test_qwen3_4b_contract_graphs_contexts_and_stage_are_model_selectable():
+    model = pinned_model_contract(MODEL_QWEN3_4B)
+    assert model["num_hidden_layers"] == 36
+    assert model["hidden_size"] == 2560
+    assert model["num_attention_heads"] == 32
+    assert model["num_key_value_heads"] == 8
+    assert model["head_dim"] == 128
+    assert expected_calibration_samples(MODEL_QWEN3_4B) == 32
+    assert expected_calibration_samples("Qwen/Qwen3-1.7B") == 16
+
+    default_graphs = expected_graphs(model)
+    assert len(default_graphs) == 36 * 7 * 2 + 2 == 506
+    assert len(context_shards(36)) == 10
+
+    chunk_graphs = expected_graphs(
+        model,
+        prefill_tokens=CHUNK_PPL_ROWS,
+        graph_shapes=execution_graph_shapes(EXECUTION_PROFILE_CHUNK_PPL_128),
+    )
+    assert len(chunk_graphs) == 36 * 7 + 1 == 253
+    assert len(context_shards(36, graph_shapes=("prefill",))) == 10
+
+    stage = expected_stage_files(36)
+    assert "contexts/decoder_08.SM8850.bin" in stage
+    assert "contexts/decoder_09.SM8850.bin" not in stage
+    assert "static/layers/035/codebook.f32" in stage
+    assert_minimal_stage(stage, require_complete=True, num_layers=36)
 
 
 def _dataset(split: str, text: str, token: str):
@@ -458,8 +490,15 @@ def _chunk_manifest():
     )
     manifest["calibration"]["prefill_tokens"] = CHUNK_PPL_ROWS
     manifest["calibration"]["decode_steps"] = 0
-    for sample in manifest["calibration"]["samples"]:
-        sample["token_count"] = CHUNK_PPL_ROWS
+    manifest["calibration"]["chunk_schedule"] = {
+        "assignment": "sample_index_mod_chunks",
+        "chunk_size": CHUNK_PPL_ROWS,
+        "chunks": CHUNK_PPL_CHUNKS,
+        "sequence_tokens": CHUNK_PPL_INPUT_TOKENS,
+    }
+    for index, sample in enumerate(manifest["calibration"]["samples"]):
+        sample["token_count"] = CHUNK_PPL_INPUT_TOKENS
+        sample["chunk_index"] = index % CHUNK_PPL_CHUNKS
     evaluation = manifest["evaluation"]
     evaluation["samples"][0]["token_count"] = CHUNK_PPL_INPUT_TOKENS
     evaluation.update(
@@ -748,12 +787,18 @@ def test_chunk_ppl_manifest_rejects_hybrid_schedule_and_provenance():
         ("evaluation", "input_ids_count", 1023, "provenance"),
         ("evaluation", "target_count", 1024, "provenance"),
         ("calibration", "decode_steps", 1, "calibration"),
+        ("calibration", "chunk_schedule", {}, "calibration"),
     )
     for section, field, value, message in mutations:
         broken = copy.deepcopy(manifest)
         broken[section][field] = value
         with pytest.raises(ValueError, match=message):
             validate_full_model_manifest(broken)
+
+    broken = copy.deepcopy(manifest)
+    broken["calibration"]["samples"][3]["chunk_index"] = 0
+    with pytest.raises(ValueError, match="position coverage"):
+        validate_full_model_manifest(broken)
 
     broken = copy.deepcopy(manifest)
     broken["graphs"]["decode/lm_head"] = copy.deepcopy(

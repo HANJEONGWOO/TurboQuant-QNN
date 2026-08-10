@@ -35,11 +35,12 @@ from turboquant_qnn.phase2.full_model import (  # noqa: E402
 
 REASON = (
     "artifact reused across evaluation-infrastructure changes that leave its "
-    "numerics untouched: commit 38159c1 changed src/turboquant_qnn/hf_cache.py "
-    "for the Phase-1 host evaluator, and Phase-3D added the HTP KV append "
-    "backend to scripts/phase2_full_model.py and its library. The W16A16 "
-    "activation calibration, weights, DLCs and contexts are byte-identical to "
-    "the original export."
+    "calibration numerics untouched: an earlier Phase-1 cache change and the "
+    "Phase-3 HTP KV-append integration changed evaluation/runtime sources; "
+    "model-registry and dynamic context-count support then generalized the "
+    "Phase-2/3 runner from Qwen3-1.7B to Qwen3-4B and corrected a context status "
+    "message. The exported W16A16 calibration tensors, weights, DLCs and context "
+    "binaries are byte-identical to the versions captured by the artifact."
 )
 
 

@@ -1,4 +1,4 @@
-"""Pure Phase-5 contracts for a complete Qwen3-1.7B S26 deployment.
+"""Pure Phase-5 contracts for supported Qwen3 S26 deployments.
 
 The heavyweight exporter and QAIRT orchestration live in
 ``scripts/phase2_full_model.py``.  This module deliberately contains only
@@ -33,8 +33,14 @@ BUILD_RECEIPT_SCHEMA = 3
 CONTEXT_RECEIPT_SCHEMA = 3
 STAGE_PROVENANCE_SCHEMA = 1
 
-DEFAULT_MODEL = "Qwen/Qwen3-1.7B"
-DEFAULT_MODEL_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+MODEL_QWEN3_1_7B = "Qwen/Qwen3-1.7B"
+MODEL_QWEN3_1_7B_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+MODEL_QWEN3_4B = "Qwen/Qwen3-4B"
+MODEL_QWEN3_4B_REVISION = "1cfa9a7208912126459214e8b04321603b3df60c"
+# Phase 2/3's representative baseline is 4B.  The 1.7B contract remains
+# supported so its tagged artifacts can be rerun without editing code.
+DEFAULT_MODEL = MODEL_QWEN3_4B
+DEFAULT_MODEL_REVISION = MODEL_QWEN3_4B_REVISION
 DEFAULT_DATASET = "Salesforce/wikitext"
 DEFAULT_DATASET_CONFIG = "wikitext-2-raw-v1"
 DEFAULT_DATASET_REVISION = "b08601e04326c79dfdd32d625aee71d232d685c3"
@@ -56,6 +62,8 @@ CHUNK_PPL_EVALUATION_TEXT_SHA256 = (
 CHUNK_PPL_TOKEN_IDS_SHA256 = (
     "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
 )
+# Backward-compatible no-argument geometry used by older 1.7B tests/callers.
+# Production validation derives the layer count from the selected model.
 EXPECTED_NUM_LAYERS = 28
 LAYERS_PER_CONTEXT = 4
 FULL_MODEL_SCOPE = "qwen3_1_7b_full_model_s26_phase5"
@@ -87,21 +95,82 @@ CHUNK_PPL_CALIBRATION_SOURCE_FILES = (
     "src/turboquant_qnn/rotations.py",
 )
 
-PINNED_MODEL_CONTRACT = {
-    "id": DEFAULT_MODEL,
-    "revision": DEFAULT_MODEL_REVISION,
-    "source_dtype": "BFLOAT16",
-    "hidden_size": 2048,
-    "intermediate_size": 6144,
-    "num_hidden_layers": EXPECTED_NUM_LAYERS,
-    "num_attention_heads": 16,
-    "num_key_value_heads": 8,
-    "head_dim": 128,
-    "vocab_size": 151936,
-    "rms_norm_eps": 1e-6,
-    "rope_theta": 1_000_000.0,
-    "tie_word_embeddings": True,
+SUPPORTED_MODEL_CONTRACTS = {
+    MODEL_QWEN3_1_7B: {
+        "id": MODEL_QWEN3_1_7B,
+        "revision": MODEL_QWEN3_1_7B_REVISION,
+        "source_dtype": "BFLOAT16",
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 151936,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "tie_word_embeddings": True,
+    },
+    MODEL_QWEN3_4B: {
+        "id": MODEL_QWEN3_4B,
+        "revision": MODEL_QWEN3_4B_REVISION,
+        "source_dtype": "BFLOAT16",
+        "hidden_size": 2560,
+        "intermediate_size": 9728,
+        "num_hidden_layers": 36,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 151936,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "tie_word_embeddings": True,
+    },
 }
+MODEL_SCOPES = {
+    MODEL_QWEN3_1_7B: FULL_MODEL_SCOPE,
+    MODEL_QWEN3_4B: "qwen3_4b_full_model_s26_phase5",
+}
+MODEL_CALIBRATION_SAMPLES = {
+    MODEL_QWEN3_1_7B: DEFAULT_CALIBRATION_SAMPLES,
+    MODEL_QWEN3_4B: 32,
+}
+PINNED_MODEL_CONTRACT = SUPPORTED_MODEL_CONTRACTS[DEFAULT_MODEL]
+
+
+def pinned_model_contract(model_id: str, revision: str | None = None) -> dict[str, object]:
+    """Return one exact supported model contract, rejecting revision drift."""
+
+    try:
+        contract = SUPPORTED_MODEL_CONTRACTS[model_id]
+    except KeyError as error:
+        raise ValueError(
+            f"unsupported full-model target {model_id!r}; "
+            f"choose one of {tuple(SUPPORTED_MODEL_CONTRACTS)}"
+        ) from error
+    expected_revision = str(contract["revision"])
+    if revision is not None and revision != expected_revision:
+        raise ValueError(
+            f"model revision differs for {model_id}: "
+            f"expected={expected_revision}, actual={revision}"
+        )
+    return dict(contract)
+
+
+def full_model_scope(model_id: str) -> str:
+    try:
+        return MODEL_SCOPES[model_id]
+    except KeyError as error:
+        raise ValueError(f"unsupported full-model target {model_id!r}") from error
+
+
+def expected_calibration_samples(model_id: str) -> int:
+    """Return the fixed, model-specific train calibration coverage."""
+
+    try:
+        return MODEL_CALIBRATION_SAMPLES[model_id]
+    except KeyError as error:
+        raise ValueError(f"unsupported full-model target {model_id!r}") from error
 
 LINEAR_NAMES = (
     "q_proj",
@@ -770,10 +839,8 @@ def expected_graphs(
     graph_shapes: Sequence[str] = GRAPH_SHAPES,
 ) -> dict[str, dict[str, object]]:
     num_layers = int(model["num_hidden_layers"])
-    if num_layers != EXPECTED_NUM_LAYERS:
-        raise ValueError(
-            f"Phase 5 Qwen3-1.7B contract requires {EXPECTED_NUM_LAYERS} layers, got {num_layers}"
-        )
+    if num_layers <= 0:
+        raise ValueError("full-model graph contract requires at least one decoder layer")
     shapes = tuple(graph_shapes)
     shards = context_shards(num_layers, graph_shapes=shapes)
     shard_for_key = {
@@ -959,8 +1026,6 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
     schema = int(manifest.get("schema_version", -1))
     if schema not in (LEGACY_FULL_MODEL_SCHEMA, FULL_MODEL_SCHEMA):
         raise ValueError("unsupported full-model manifest schema")
-    if manifest.get("scope") != FULL_MODEL_SCOPE:
-        raise ValueError("manifest scope is not the Phase-5 Qwen3-1.7B deployment")
     if manifest.get("policy") != "tq4-lm-wht":
         raise ValueError("Phase-5 manifest requires tq4-lm-wht")
     if schema == LEGACY_FULL_MODEL_SCHEMA:
@@ -986,12 +1051,17 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
     model = manifest.get("model")
     if not isinstance(model, Mapping):
         raise ValueError("manifest model contract is missing")
-    for field, expected in PINNED_MODEL_CONTRACT.items():
+    model_id = str(model.get("id", ""))
+    expected_model = pinned_model_contract(model_id)
+    if manifest.get("scope") != full_model_scope(model_id):
+        raise ValueError("manifest scope does not match its pinned Qwen3 model")
+    for field, expected in expected_model.items():
         if model.get(field) != expected:
             raise ValueError(
-                f"pinned Qwen3-1.7B model field {field} differs: "
+                f"pinned {model_id} model field {field} differs: "
                 f"expected={expected!r}, actual={model.get(field)!r}"
             )
+    num_layers = int(expected_model["num_hidden_layers"])
     profile = manifest_execution_profile(manifest)
     schedule = manifest.get("schedule")
     if profile == EXECUTION_PROFILE_PHASE2_DEFAULT:
@@ -1036,15 +1106,31 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         "decode_steps": calibration_decode_steps,
         "activation_transport": activation_transport,
     }
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        expected_calibration_contract["chunk_schedule"] = {
+            "assignment": "sample_index_mod_chunks",
+            "chunk_size": CHUNK_PPL_ROWS,
+            "chunks": CHUNK_PPL_CHUNKS,
+            "sequence_tokens": CHUNK_PPL_INPUT_TOKENS,
+        }
     if any(
         manifest["calibration"].get(field) != value
         for field, value in expected_calibration_contract.items()
     ):
         raise ValueError("Phase-5 A16 calibration coverage/transport contract differs")
-    if len(manifest["calibration"].get("samples", ())) != DEFAULT_CALIBRATION_SAMPLES:
+    calibration_samples = expected_calibration_samples(model_id)
+    actual_calibration_samples = manifest["calibration"].get("samples", ())
+    if len(actual_calibration_samples) != calibration_samples:
         raise ValueError(
-            f"Phase-5 calibration requires exactly {DEFAULT_CALIBRATION_SAMPLES} samples"
+            f"Phase-5 calibration for {model_id} requires exactly "
+            f"{calibration_samples} samples"
         )
+    if profile == EXECUTION_PROFILE_CHUNK_PPL_128 and any(
+        int(sample.get("token_count", -1)) != CHUNK_PPL_INPUT_TOKENS
+        or int(sample.get("chunk_index", -1)) != index % CHUNK_PPL_CHUNKS
+        for index, sample in enumerate(actual_calibration_samples)
+    ):
+        raise ValueError("chunk PPL calibration position coverage differs")
     if manifest["evaluation"].get("split") != "test":
         raise ValueError("Phase-5 evaluation split must be test")
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
@@ -1076,7 +1162,7 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         raise ValueError("full-model weight inventory is missing")
     expected_weight_keys = {
         f"layers/{layer:03d}/{op}"
-        for layer in range(EXPECTED_NUM_LAYERS)
+        for layer in range(num_layers)
         for op in LINEAR_NAMES
     }
     expected_weight_keys.add("lm_head")
@@ -1161,11 +1247,13 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
 
     shards = manifest.get("context_shards")
     expected_shards = context_shards(
-        EXPECTED_NUM_LAYERS,
+        num_layers,
         graph_shapes=execution_graph_shapes(profile),
     )
     if not isinstance(shards, list) or len(shards) != len(expected_shards):
-        raise ValueError("Phase-5 manifest must contain exactly eight context shards")
+        raise ValueError(
+            f"Phase-5 manifest must contain exactly {len(expected_shards)} context shards"
+        )
     shard_fields = ("index", "kind", "layers", "graph_keys", "binary")
     for index, (actual, expected) in enumerate(zip(shards, expected_shards)):
         if not isinstance(actual, Mapping) or any(
@@ -1181,7 +1269,9 @@ def validate_full_model_manifest(manifest: Mapping[str, object]) -> None:
         raise ValueError("device KV capacity cannot hold the Phase-5 schedule")
     expected_kv = geometry_kv_interface(model, max_tokens=max_tokens)
     if dict(kv) != expected_kv:
-        raise ValueError("device KV interface differs from the 28-layer geometry contract")
+        raise ValueError(
+            f"device KV interface differs from the {num_layers}-layer geometry contract"
+        )
 
 
 def make_build_receipt_inputs(
@@ -1908,7 +1998,9 @@ def stage_file_hashes(stage_dir: str | Path) -> dict[str, str]:
     }
 
 
-def expected_stage_files() -> set[str]:
+def expected_stage_files(num_layers: int = EXPECTED_NUM_LAYERS) -> set[str]:
+    if num_layers <= 0:
+        raise ValueError("stage layer count must be positive")
     files = {
         "phase2_full_model",
         "full_model.plan",
@@ -1924,7 +2016,11 @@ def expected_stage_files() -> set[str]:
         "static/final_norm.f32",
         "contexts/lm_head.SM8850.bin",
     }
-    files.update(f"contexts/decoder_{index:02d}.SM8850.bin" for index in range(7))
+    decoder_contexts = (num_layers + LAYERS_PER_CONTEXT - 1) // LAYERS_PER_CONTEXT
+    files.update(
+        f"contexts/decoder_{index:02d}.SM8850.bin"
+        for index in range(decoder_contexts)
+    )
     static_names = (
         "input_norm",
         "post_norm",
@@ -1938,7 +2034,7 @@ def expected_stage_files() -> set[str]:
     )
     files.update(
         f"static/layers/{layer:03d}/{name}.f32"
-        for layer in range(EXPECTED_NUM_LAYERS)
+        for layer in range(num_layers)
         for name in static_names
     )
     return files
@@ -1972,9 +2068,14 @@ def optional_stage_files() -> set[str]:
     }
 
 
-def assert_minimal_stage(paths: Iterable[str], *, require_complete: bool = False) -> None:
+def assert_minimal_stage(
+    paths: Iterable[str],
+    *,
+    require_complete: bool = False,
+    num_layers: int = EXPECTED_NUM_LAYERS,
+) -> None:
     actual = {str(value) for value in paths}
-    allowed = expected_stage_files()
+    allowed = expected_stage_files(num_layers)
     optional = optional_stage_files()
     unexpected = sorted(actual - allowed - optional)
     if unexpected:
