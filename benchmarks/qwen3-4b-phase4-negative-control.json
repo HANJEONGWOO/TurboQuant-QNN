@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "scope": "qwen3_4b_phase4_current_source_full_model_fail_closed_control",
+  "measured_at": "2026-08-16",
+  "status": "PASS_HARDWARE",
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850",
+    "htp_arch": "V81"
+  },
+  "model": {
+    "id": "Qwen/Qwen3-4B",
+    "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+    "layers": 36,
+    "query_heads": 32,
+    "kv_heads": 8,
+    "head_dim": 128
+  },
+  "case": {
+    "name": "reject_file_backed_kv_for_joint_htp_append_attention",
+    "profile": "chunk_ppl_128_bounded_canary",
+    "chunk_limit": 1,
+    "kv_policy": "fp16",
+    "kv_append_backend": "htp",
+    "attention_backend": "htp",
+    "kv_store": "file",
+    "expected_error": "HTP attention adapter preparation failed: KV allocation is not rpcmem/ION backed"
+  },
+  "observed": {
+    "process_exit_code": 1,
+    "error_matched": true,
+    "kv_layer_commit_markers": 0,
+    "attention_context_markers": 0,
+    "full_model_logits_markers": 0,
+    "full_model_ok_markers": 0,
+    "cpu_fallback_observed": false
+  },
+  "verdict": {
+    "passed": true,
+    "meaning": "The current 4B production runner rejected a non-rpcmem KV allocation before append commit, attention, logits, or fallback."
+  },
+  "evidence": {
+    "raw_log": {
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-negative-control.log",
+      "bytes": 4456,
+      "sha256": "6191da614909a6f8dce08187e4978ccfce7148625278ebe709296e3dbb0ac3e2"
+    },
+    "stage_provenance": {
+      "local_path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128/stage_provenance.json",
+      "sha256": "abb8085384b2111ee10cdef61de2bae1ef30104e260e357214122581072e7a2c"
+    },
+    "runner": {
+      "sha256": "48f82d0e57a9f706492daf1d028846a714e7dad827bbdf425c4c4dea7530162a"
+    },
+    "manifest": {
+      "repo_path": ".phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/manifest.json",
+      "file_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284",
+      "canonical_sha256": "acf543905edcfe6bb0258084764a3d290247ed6a14e9b6b2603e6b3f3773f16b"
+    }
+  },
+  "limitation": "The negative control covers non-rpcmem backing on the bounded current-source 4B path; it is not a fault-injection test after a successful attention execute."
+}

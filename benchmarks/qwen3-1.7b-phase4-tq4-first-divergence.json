@@ -1,0 +1,575 @@
+{
+  "analysis": "tq4_same_policy_cpu_vs_htp_first_divergence",
+  "attention_same_invocation_shadow": {
+    "calls": 84,
+    "enabled": true,
+    "max_normalized_max_abs_gate": 5e-05,
+    "max_relative_rms_gate": 0.0002,
+    "min_cosine_gate": 0.999999,
+    "minimum_cosine": 1.0,
+    "worst_max_abs": 0.000190735,
+    "worst_normalized_max_abs": 2.97918e-06,
+    "worst_relative_rms": 1.61431e-06
+  },
+  "comparison": {
+    "candidate": "HTP append + HTP attention",
+    "kv_policy": "tq4-lm-wht",
+    "kv_store": "rpcmem",
+    "reference": "HTP append + CPU attention"
+  },
+  "current_packed_cache": {
+    "cache_byte_exact": false,
+    "differing_bytes": 282192,
+    "earliest_changed_layer_token": {
+      "layer": 1,
+      "token": 2
+    },
+    "earliest_changed_layer_token_locations": [
+      {
+        "absolute_byte_offset": 461636,
+        "byte_within_token": 0,
+        "candidate_byte_hex": "0xf9",
+        "candidate_norm_bits_hex": "0x53f9",
+        "candidate_norm_fp16": 63.78125,
+        "head": 5,
+        "layer": 1,
+        "plane": "k_metadata",
+        "reference_byte_hex": "0xf8",
+        "reference_norm_bits_hex": "0x53f8",
+        "reference_norm_fp16": 63.75,
+        "token": 2
+      },
+      {
+        "absolute_byte_offset": 493722,
+        "byte_within_token": 26,
+        "candidate_byte_hex": "0x4b",
+        "changed_nibbles": [
+          {
+            "candidate_index": 4,
+            "channel": 53,
+            "nibble": "high",
+            "reference_index": 5
+          }
+        ],
+        "head": 1,
+        "layer": 1,
+        "plane": "packed_v",
+        "reference_byte_hex": "0x5b",
+        "token": 2
+      }
+    ],
+    "first_packed_index_codebook_boundary": {
+      "decision_boundary": -0.0697503536939621,
+      "distance_of_candidate_input_to_boundary": null,
+      "distance_of_reference_input_to_boundary": null,
+      "lower_index": 4,
+      "lower_level": -0.08220396190881729,
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-1.7b-all-w16a16-v81/static/layers/001/codebook.f32",
+      "prequantized_rotated_scalar_available": false,
+      "sha256": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+      "upper_index": 5,
+      "upper_level": -0.057296741753816605
+    },
+    "first_packed_index_difference": {
+      "absolute_byte_offset": 493722,
+      "byte_within_token": 26,
+      "candidate_byte_hex": "0x4b",
+      "candidate_index": 4,
+      "channel": 53,
+      "head": 1,
+      "layer": 1,
+      "nibble": "high",
+      "plane": "packed_v",
+      "reference_byte_hex": "0x5b",
+      "reference_index": 5,
+      "token": 2
+    },
+    "first_packed_index_logical_order": [
+      "layer",
+      "token",
+      "packed_k_before_packed_v",
+      "head",
+      "channel"
+    ],
+    "first_physical_difference": {
+      "absolute_byte_offset": 20894,
+      "byte_within_token": 30,
+      "candidate_byte_hex": "0xb4",
+      "changed_nibbles": [
+        {
+          "candidate_index": 11,
+          "channel": 61,
+          "nibble": "high",
+          "reference_index": 12
+        }
+      ],
+      "head": 1,
+      "layer": 1,
+      "plane": "packed_k",
+      "reference_byte_hex": "0xc4",
+      "token": 6
+    },
+    "header_and_layer_state_byte_exact": true,
+    "layer0_all_planes_byte_exact": true,
+    "per_plane": {
+      "k_metadata": {
+        "differing_bytes": 3917,
+        "first_physical_difference": {
+          "absolute_byte_offset": 461324,
+          "byte_within_token": 0,
+          "candidate_byte_hex": "0xee",
+          "candidate_norm_bits_hex": "0x52ee",
+          "candidate_norm_fp16": 55.4375,
+          "head": 0,
+          "layer": 1,
+          "plane": "k_metadata",
+          "reference_byte_hex": "0xed",
+          "reference_norm_bits_hex": "0x52ed",
+          "reference_norm_fp16": 55.40625,
+          "token": 6
+        }
+      },
+      "packed_k": {
+        "differing_bytes": 112655,
+        "first_physical_difference": {
+          "absolute_byte_offset": 20894,
+          "byte_within_token": 30,
+          "candidate_byte_hex": "0xb4",
+          "changed_nibbles": [
+            {
+              "candidate_index": 11,
+              "channel": 61,
+              "nibble": "high",
+              "reference_index": 12
+            }
+          ],
+          "head": 1,
+          "layer": 1,
+          "plane": "packed_k",
+          "reference_byte_hex": "0xc4",
+          "token": 6
+        }
+      },
+      "packed_v": {
+        "differing_bytes": 161456,
+        "first_physical_difference": {
+          "absolute_byte_offset": 492114,
+          "byte_within_token": 18,
+          "candidate_byte_hex": "0xd4",
+          "changed_nibbles": [
+            {
+              "candidate_index": 13,
+              "channel": 37,
+              "nibble": "high",
+              "reference_index": 12
+            }
+          ],
+          "head": 0,
+          "layer": 1,
+          "plane": "packed_v",
+          "reference_byte_hex": "0xc4",
+          "token": 9
+        }
+      },
+      "v_metadata": {
+        "differing_bytes": 4164,
+        "first_physical_difference": {
+          "absolute_byte_offset": 934414,
+          "byte_within_token": 0,
+          "candidate_byte_hex": "0x45",
+          "candidate_norm_bits_hex": "0x3c45",
+          "candidate_norm_fp16": 1.0673828125,
+          "head": 0,
+          "layer": 1,
+          "plane": "v_metadata",
+          "reference_byte_hex": "0x46",
+          "reference_norm_bits_hex": "0x3c46",
+          "reference_norm_fp16": 1.068359375,
+          "token": 7
+        }
+      }
+    },
+    "raw_header": {
+      "abi_id": "93b53c98c4758fd329c9bbead776af20b25fcf1ab9435b425bee1801272f1bff",
+      "alignment": 64,
+      "batch_size": 1,
+      "cache_layout": 2,
+      "flags": 3,
+      "generation": 84,
+      "head_dim": 128,
+      "header_bytes": 256,
+      "index_bits": 4,
+      "index_head_stride": 2048,
+      "index_layer_stride": 16384,
+      "key_indices_offset": 2048,
+      "key_norms_offset": 460800,
+      "layer_state_offset": 256,
+      "magic": "TQKVDV2",
+      "max_tokens": 32,
+      "norm_dtype": 534,
+      "norm_head_stride": 64,
+      "norm_layer_stride": 512,
+      "num_kv_heads": 8,
+      "num_layers": 28,
+      "packed_width": 64,
+      "projection_dtype": 1046,
+      "projection_layout": 1,
+      "reserved0": 0,
+      "total_bytes": 948224,
+      "value_indices_offset": 475136,
+      "value_norms_offset": 933888,
+      "version": 2
+    },
+    "raw_layer_states": [
+      {
+        "committed_tokens": 18,
+        "generation": 57,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 58,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 59,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 60,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 61,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 62,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 63,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 64,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 65,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 66,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 67,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 68,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 69,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 70,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 71,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 72,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 73,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 74,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 75,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 76,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 77,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 78,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 79,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 80,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 81,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 82,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 83,
+        "reserved": 0
+      },
+      {
+        "committed_tokens": 18,
+        "generation": 84,
+        "reserved": 0
+      }
+    ]
+  },
+  "evidence": {
+    "candidate_cache": {
+      "bytes": 948224,
+      "path": "/mnt/d/TurboQuant-QNN/stages/phase4-1.7b-joint-current-outputs-tq4-lm-wht.htp_attention/tq_cache_htp_attention.bin",
+      "sha256": "beab55eee4ede2d8ab2cbf168292d1a96846180ae67560a8a00162dab4807bfa"
+    },
+    "candidate_metrics": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-1.7b-all-w16a16-v81/device_phase5_metrics.tq4-lm-wht.htp_attention.json",
+      "sha256": "c9af2f53700da40c356aa0420f21504c3fbd84bc815ca40db760ee62f17e1f32"
+    },
+    "manifest": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-1.7b-all-w16a16-v81/manifest.json",
+      "sha256": "5080aad4917e0fc134d3640fdaf0d53a4bf0a529ab8aa3b62fb07b668086b084"
+    },
+    "reference_cache": {
+      "bytes": 948224,
+      "path": "/mnt/d/TurboQuant-QNN/stages/phase4-1.7b-joint-current-outputs-tq4-lm-wht.cpu_attention_rpcmem/tq_cache_cpu_attention_rpcmem.bin",
+      "sha256": "faa29fc0c11e06499c2b77a6bc4f30259b87be6be799072c1629a0145ccb3010"
+    },
+    "reference_metrics": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-1.7b-all-w16a16-v81/device_phase5_metrics.tq4-lm-wht.cpu_attention_rpcmem.json",
+      "sha256": "1d190fd218c4b7e396c9d6a14bd7ee58e130a53924d45d963ca64159609a6c4b"
+    }
+  },
+  "first_tensor_divergence": {
+    "absolute_difference": 7.450580596923828e-09,
+    "candidate": {
+      "bits_hex": "0x3dc73724",
+      "value": 0.09727314114570618
+    },
+    "channel": 2,
+    "differing_elements": 25067,
+    "elements": 32768,
+    "flat_index": 2050,
+    "head_channel": 2,
+    "kind": "attention_context",
+    "layer": 0,
+    "query_head": 0,
+    "reference": {
+      "bits_hex": "0x3dc73725",
+      "value": 0.09727314859628677
+    },
+    "row": 1,
+    "step": "prefill",
+    "tensor": "prefill_layer_000_attention_context.f32"
+  },
+  "first_tensor_divergence_by_kind": {
+    "attention_context": {
+      "absolute_difference": 7.450580596923828e-09,
+      "candidate": {
+        "bits_hex": "0x3dc73724",
+        "value": 0.09727314114570618
+      },
+      "channel": 2,
+      "differing_elements": 25067,
+      "elements": 32768,
+      "flat_index": 2050,
+      "head_channel": 2,
+      "kind": "attention_context",
+      "layer": 0,
+      "query_head": 0,
+      "reference": {
+        "bits_hex": "0x3dc73725",
+        "value": 0.09727314859628677
+      },
+      "row": 1,
+      "step": "prefill",
+      "tensor": "prefill_layer_000_attention_context.f32"
+    },
+    "hidden": {
+      "absolute_difference": 2.9802322387695312e-08,
+      "candidate": {
+        "bits_hex": "0x3e19d45c",
+        "value": 0.15022414922714233
+      },
+      "channel": 0,
+      "differing_elements": 24650,
+      "elements": 32768,
+      "flat_index": 4096,
+      "kind": "hidden",
+      "layer": 0,
+      "reference": {
+        "bits_hex": "0x3e19d45e",
+        "value": 0.15022417902946472
+      },
+      "row": 2,
+      "step": "prefill",
+      "tensor": "prefill_layer_000_hidden.f32"
+    },
+    "logits": {
+      "absolute_difference": 0.02440357208251953,
+      "candidate": {
+        "bits_hex": "0x413b529d",
+        "value": 11.707669258117676
+      },
+      "channel": 0,
+      "differing_elements": 2279039,
+      "elements": 2430976,
+      "flat_index": 151936,
+      "kind": "logits",
+      "layer": null,
+      "reference": {
+        "bits_hex": "0x413aeea8",
+        "value": 11.683265686035156
+      },
+      "row": 1,
+      "step": "prefill",
+      "tensor": "prefill_logits.f32"
+    }
+  },
+  "layer0": {
+    "all_tensor_dumps_byte_exact": false,
+    "current_packed_cache_byte_exact": true,
+    "steps": {
+      "decode_000": {
+        "attention_context": {
+          "byte_exact": false,
+          "exact_rows": [
+            false
+          ]
+        },
+        "hidden": {
+          "byte_exact": false,
+          "exact_rows": [
+            false
+          ]
+        }
+      },
+      "decode_001": {
+        "attention_context": {
+          "byte_exact": false,
+          "exact_rows": [
+            false
+          ]
+        },
+        "hidden": {
+          "byte_exact": false,
+          "exact_rows": [
+            false
+          ]
+        }
+      },
+      "prefill": {
+        "attention_context": {
+          "byte_exact": false,
+          "exact_rows": [
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ]
+        },
+        "hidden": {
+          "byte_exact": false,
+          "exact_rows": [
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false
+          ]
+        }
+      }
+    }
+  },
+  "mechanism_assessment": {
+    "classification": "consistent_with_codebook_boundary_amplification_not_proven",
+    "codebook_boundary_crossing_proven": false,
+    "direct_prequantized_rotated_input_evidence": false,
+    "reason": "The first HTP/CPU float-bit difference precedes an adjacent TQ4 index change in the next layer, while layer-0 CURRENT_PACKED bytes remain exact. The dumped evidence does not include the rotated pre-quantization scalar, so its distance to the Lloyd-Max boundary cannot be measured and boundary crossing is not proven."
+  },
+  "model": {
+    "head_dim": 128,
+    "id": "Qwen/Qwen3-1.7B",
+    "kv_heads": 8,
+    "layers": 28,
+    "query_heads": 16,
+    "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+  },
+  "schedule": {
+    "batch_size": 1,
+    "decode_steps": 2,
+    "prefill_tokens": 16
+  },
+  "schema_version": 1,
+  "tensor_execution_order": "step, layer, attention_context, hidden, then logits"
+}

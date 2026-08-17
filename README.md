@@ -4,8 +4,9 @@
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU
 reference cache를 연결합니다. Phase 2에는 QNN graph/offline context와 S26 native
 runtime도 포함되어 projection/MLP를 HTP에서 실행합니다. Phase 3에서는 KV
-append/packing까지 HTP custom op로 옮겼으며, attention은 S26 CPU Native C++
-kernel에 남아 있습니다.
+append/packing까지 HTP custom op로 옮겼습니다. Phase 4에서는 direct-packed fused
+Attention도 HTP에 연결했습니다. 4B 최종 판정은 CPU recurrence와 backend 효과를
+분리하는 A/B/C 통제 비교를 사용합니다.
 
 > [!NOTE]
 > 현재 primary quality result는 **Qwen3-8B BF16/CUDA + WikiText-2 1,024
@@ -1063,8 +1064,9 @@ KV 경로는 공개 C-compatible API로 분리되어 현재
 `tq_kv_append_cpu → tq_decode_attention_cpu`를 호출합니다. `packed_K`, `packed_V`,
 K/V metadata와 sequence metadata는 하나의 application-owned allocation을 공유하며,
 두 kernel 성공 뒤 application이 commit합니다. 현재 K/V도 먼저 pack한 뒤 attention이
-같은 cache만 읽는 `CURRENT_PACKED` 계약입니다. Phase 3에서는 append dispatch만 HTP로,
-Phase 4에서는 attention dispatch까지 HTP로 교체할 수 있습니다. 상세 계약은
+같은 cache만 읽는 `CURRENT_PACKED` 계약입니다. Phase 2의 CPU/CPU dispatch를 기준으로
+Phase 3에서 append를 HTP로 교체했고, Phase 4에서 attention도 HTP로 연결했습니다.
+상세 계약은
 [Phase 2 Native custom-op 호환 API](docs/phase2_custom_op_api.md)에 있습니다.
 
 ```bash
@@ -1268,13 +1270,123 @@ Uniform/Lloyd-Max, 2/4-bit mixed precision, token block과 cache-layout version
 signs/codebook을 동일 transform memhandle에 갱신하여 transform 재등록 0회로
 검증했습니다.
 
-이 결과는 **Phase 4 foundation hardware PASS**이고 Phase 4 full-model 완료나
-성능 향상을 뜻하지 않습니다. production `tq_decode_attention_htp` adapter,
-Qwen3-4B 36-layer/32-query-head 통합, PPL parity와 HVX 최적화가 다음 작업입니다.
+이 결과는 **Phase 4 foundation hardware PASS**이고 그 자체가 Phase 4 full-model
+완료나 성능 향상을 뜻하지 않습니다. 이후 production
+`tq_decode_attention_htp` adapter와 full-model dispatch까지 연결했으며, 현재 통합
+상태는 바로 아래에 별도로 기록합니다. 이후 HVX 최적화와 Qwen3-4B 전체 실행까지
+완료했습니다. 최종 판정은 아래 A/B/C 통제 비교에서 별도로 기록합니다.
 자세한 계약·재현 명령과 증거는
 [Phase 4 HTP Attention foundation](docs/phase4_htp_attention_foundation.md) 및
 [`benchmarks/phase4_attention_foundation_receipt.json`](benchmarks/phase4_attention_foundation_receipt.json)에
 있습니다.
+
+#### Phase 4 HTP Attention 통합 현황
+
+Phase 4A FP16과 Phase 4B TQ4-LM-WHT fused Attention을 production decoder loop에
+연결했습니다. 한 layer의 모든 head를 HTP graph 1회로 처리하고,
+`CURRENT_PACKED` K/V 전체 logical cache를 layer-plane slice handle 집합으로 prepare
+시 persistent 등록합니다. invocation 중 재등록은 없으며, packed K/V를 tile 단위로
+직접 읽어 QK → online softmax → PV를 수행하므로 dense FP16 K/V cache를 만들지
+않습니다. Phase 3 HTP append와 Phase 4 HTP Attention은 같은 custom-op runtime을
+공유하며 CPU fallback은 허용하지 않습니다.
+
+구현 정확성과 압축 품질은 서로 다른 비교입니다. 또한 CPU의 기존 two-pass와 HTP의
+online-softmax를 바로 비교하면 recurrence 변경과 backend 변경이 섞이므로 다음 세
+arm을 같은 S26·artifact·rpcmem·HTP append 조건에서 실행합니다.
+
+| arm | Attention backend | recurrence | 역할 |
+| --- | --- | --- | --- |
+| A | CPU | two-pass | 기존 Phase 2/3 수치 기준선 |
+| B | CPU | packed-online | recurrence만 바꾼 통제군 |
+| C | HTP | packed-online | production 후보 |
+
+- 같은 KV policy의 **B ↔ C**: recurrence를 통제한 backend 교체 정확성
+- 같은 KV policy의 **A ↔ B**: two-pass→packed-online recurrence 영향
+- 같은 KV policy의 **A ↔ C**: recurrence+backend 복합 진단이며 구현 판정 아님
+- HTP의 **FP16 KV ↔ TQ4-LM-WHT KV**: 4-bit 압축 품질(PPL 등)
+
+Qwen3-1.7B M=16 prefill + M=1 decode 2회의 최신 소스 실기기 smoke에서 FP16
+same-policy 비교는 통과했습니다. 표의 FP16/TQ4는 KV policy이고,
+projection·MLP·LM head는 기존 1.7B `all_w16a16_per_row_v1` HTP artifact입니다.
+
+| KV policy | same-invocation 최악 relative RMS / 최소 cosine | end-to-end 최악 relative RMS / 최소 cosine | argmax | 판정 |
+| --- | ---: | ---: | ---: | --- |
+| FP16 | `1.49e-6 / 1.000000` | `0.0209 / 0.99987` | `100.00%` | smoke PASS |
+| TQ4-LM-WHT | `1.61e-6 / 1.000000` | `7.359 / -0.0558` | `77.78%` | end-to-end FAIL |
+
+TQ4 custom op 자체는 동일 invocation의 CPU oracle과 가깝지만, 독립 실행의 짧은
+end-to-end 비교는 누적 전파 gate를 통과하지 못했습니다. first-divergence
+진단에서 layer-0 `CURRENT_PACKED` cache는 byte-exact였고, 최초 float-bit 차이는
+prefill layer 0 row 1, 최초 packed-index 변화는 layer 1의 인접 code 선택이었습니다.
+이는 codebook-boundary amplification과 일치하지만, quantization 직전
+rotated scalar를 저장하지 않았으므로 실제 boundary crossing은 직접 증명되지
+않았습니다. 1.7B smoke는 결함 검출용이며 Phase 2/3의 4B 대표 baseline을 대체하지
+않습니다.
+
+아래 Phase 4C 표는 현재 HVX/per-layer-slice 소스로 다시 실행한 instrumented 1.7B
+short run입니다. DSP timer를 넣은 단일-slice 진단이므로 canonical 4B 성능이나
+비계측 production TPOT가 아닙니다.
+
+| KV policy | TTFT | TPOT | token/s | Attention 호출 / graph execute | K / V load·decode 비중 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 7.264 s | 7.393 s | 0.135 | 84 / 84 | 22.64% / 22.81% |
+| TQ4-LM-WHT | 9.324 s | 8.124 s | 0.123 | 84 / 84 | 42.17% / 42.20% |
+
+FP16/TQ4 persistent registration은 각각 124/248, invocation 중 plane 재등록은 모두
+0입니다. 이 수치는 production 성능이나 4B acceptance baseline이 아니지만, 현재
+TQ4 커널에서는 K/V load·decode가 DSP 계측 시간의 약 84.37%를 차지한다는 다음
+최적화 지점을 보여 줍니다.
+
+Qwen3-4B 최종 실행은 36 layer, 32/8 Query/KV head, `M=128 × 8`, 1,024 tokens의
+동일 조건에서 A/B/C를 비교합니다. Linear와 KV append는 세 arm 모두 HTP, KV
+backing은 rpcmem으로 고정합니다.
+
+current-source A/B/C 결과는 다음과 같습니다. 구현 판정은 recurrence가 같은 B↔C만
+사용합니다.
+
+| KV policy | A CPU two-pass PPL | B CPU packed-online PPL | C HTP packed-online PPL | A→B | B→C | B↔C rel-RMS / cosine / normalized max-abs / argmax | 판정 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| FP16 | 9.9623108 | 9.9620323 | 9.9634090 | -0.00280% | +0.01382% | `0.01091 / 0.99995 / 0.00400 / 100.00%` | **PASS** |
+| TQ4-LM-WHT | 10.9299883 | 11.0363961 | 11.9063688 | +0.97354% | +7.88276% | `1.07729 / 0.69225 / 0.39723 / 95.21%` | **FAIL** |
+
+기존 A↔C 비교는 다음과 같으며, 이제 recurrence+backend 복합 진단으로만 보존합니다.
+
+| KV policy | A CPU two-pass PPL | C HTP packed-online PPL | A→C 복합 PPL 차이 | rel-RMS / cosine / normalized max-abs | argmax |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 9.96 | 9.96 | +0.01% | `0.0204 / 0.99980 / 0.0081` | 99.90% |
+| TQ4-LM-WHT | 10.93 | 11.91 | +8.93% | `1.613 / 0.33458 / 0.4362` | 95.21% |
+
+두 policy의 세 arm은 모두 HTP linear 2,024회, HTP append 288회(그래프 4,608회)로
+실행됐고 C의 HTP Attention은 288회(한 layer/all-head graph 288회)입니다. CPU
+fallback·dense KV 복원·KV staging·plane 재등록은 0회이며 persistent Attention
+registration은 FP16 77, TQ4 155입니다. C는 8개 sequence boundary×36 layer, 총
+288회 packed-online CPU shadow를 수행했습니다. FP16/TQ4의 최악 rel-RMS는 각각
+`1.54e-6`/`1.35e-6`, 최소 cosine은 모두 `1.0`으로 op-local gate를 통과했습니다.
+
+따라서 Phase 4A FP16은 PASS입니다. Phase 4B TQ4는 HTP kernel의 동일-invocation
+정확성은 PASS지만, 독립 B↔C 전파 gate가 FAIL이므로 Phase 4 전체는
+**SUBSTANTIALLY_DONE**입니다. 작은 local 오차가 이후 TQ4 재양자화를 거치며 증폭되는
+것과 일치하지만, 정확한 증폭 원인을 하나로 확정하지는 않습니다. 임계값은 완화하지
+않았습니다. file-backed KV 대조군은 현재 A/B/C stage에서 rpcmem 준비 단계에
+commit·attention·logits 없이 fail-closed로 종료했고, 별도 post-execute fault/retry도
+같은 prepared graph 재사용까지 실기기로 통과했습니다.
+
+상세한 상태·판정 기준은 [Phase 4 HTP fused Attention](docs/phase4_htp_attention.md),
+수치와 provenance는 다음 JSON에 있습니다.
+
+- [`qwen3-1.7b-phase4-fp16-smoke-comparison.json`](benchmarks/qwen3-1.7b-phase4-fp16-smoke-comparison.json)
+- [`qwen3-1.7b-phase4-tq4-smoke-comparison.json`](benchmarks/qwen3-1.7b-phase4-tq4-smoke-comparison.json)
+- [`qwen3-1.7b-phase4-tq4-first-divergence.json`](benchmarks/qwen3-1.7b-phase4-tq4-first-divergence.json)
+- [`qwen3-1.7b-phase4-fp16-profile.json`](benchmarks/qwen3-1.7b-phase4-fp16-profile.json)
+- [`qwen3-1.7b-phase4-tq4-profile.json`](benchmarks/qwen3-1.7b-phase4-tq4-profile.json)
+- [`qwen3-4b-phase4-htp-attention.json`](benchmarks/qwen3-4b-phase4-htp-attention.json) — 대표 판정과 하위 evidence SHA
+- [`qwen3-4b-phase4-fp16-full-comparison.json`](benchmarks/qwen3-4b-phase4-fp16-full-comparison.json)
+- [`qwen3-4b-phase4-fp16-packed-online-comparison.json`](benchmarks/qwen3-4b-phase4-fp16-packed-online-comparison.json)
+- [`qwen3-4b-phase4-tq4-full-comparison.json`](benchmarks/qwen3-4b-phase4-tq4-full-comparison.json)
+- [`qwen3-4b-phase4-tq4-packed-online-comparison.json`](benchmarks/qwen3-4b-phase4-tq4-packed-online-comparison.json)
+- [`qwen3-4b-phase4-positive-evidence.json`](benchmarks/qwen3-4b-phase4-positive-evidence.json) — A/B/C raw log·metrics·NLL trace durable bundle
+- [`qwen3-4b-phase4-negative-control.json`](benchmarks/qwen3-4b-phase4-negative-control.json)
+- [`phase4_attention_fault_retry_receipt.json`](benchmarks/phase4_attention_fault_retry_receipt.json)
 
 판정과 품질 해석은 다음 두 축으로 분리합니다.
 

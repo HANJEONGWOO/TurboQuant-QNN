@@ -16,6 +16,7 @@ from turboquant_qnn.phase2.deployment_correctness import (
 )
 from turboquant_qnn.phase2.performance import (
     PHASE7_ATTENTION_CALLS_PER_STEP,
+    PHASE7_ATTENTION_BACKENDS,
     PHASE7_HTP_CALLS_PER_STEP,
     PHASE7_SCHEMA_CONTRACT,
     aggregate_performance_runs,
@@ -96,6 +97,7 @@ def _performance_log(
     policy: str = "tq4-lm-wht",
     decode_steps: int = 8,
     duration_offset: int = 0,
+    attention_backend: str | None = None,
 ) -> str:
     prefill = 16
     output_dir = "outputs/performance"
@@ -177,18 +179,35 @@ def _performance_log(
             ("lm_head_recover_ns", 100),
             ("lm_head_native_input_bytes", lm_bytes[0]),
             ("lm_head_native_output_bytes", lm_bytes[1]),
-            ("cpu_attention_calls", 28),
-            ("cpu_attention_qk_norm_rope_ns", 10),
-            ("cpu_attention_score_key_ns", 20),
-            ("cpu_attention_value_ns", 30),
-            ("cpu_attention_append_ns", 40),
-            ("cpu_attention_commit_ns", 50),
-            # Five components sum to 150; total wall may include bookkeeping.
-            ("cpu_attention_total_ns", 175),
-            ("cpu_attention_logical_read_bytes", logical_read),
-            ("cpu_attention_logical_append_bytes", logical_append),
-            ("pid", pid),
         ]
+        attention_values: list[tuple[str, object]] = [
+            ("calls", 28),
+            ("qk_norm_rope_ns", 10),
+            ("score_key_ns", 0 if attention_backend == "htp" else 20),
+            ("value_ns", 0 if attention_backend == "htp" else 30),
+            ("append_ns", 40),
+            ("commit_ns", 50),
+            # Components need not cover adapter bookkeeping/output recovery.
+            ("total_ns", 175),
+            ("logical_read_bytes", logical_read),
+            ("logical_append_bytes", logical_append),
+        ]
+        if attention_backend is not None:
+            fields.append(("attention_backend", attention_backend))
+            fields.extend(
+                (f"attention_{name}", value)
+                for name, value in attention_values
+            )
+        legacy_values = (
+            attention_values
+            if attention_backend in (None, "cpu")
+            else [(name, 0) for name, _ in attention_values]
+        )
+        fields.extend(
+            (f"cpu_attention_{name}", value)
+            for name, value in legacy_values
+        )
+        fields.append(("pid", pid))
         lines.append(_line("PHASE7_STEP", fields))
     tokens = prefill + decode_steps
     active = 28 * 8 * tokens * 2 * vector_bytes
@@ -250,6 +269,16 @@ def _performance_log(
     return "\n".join(lines)
 
 
+def _with_current_attention_mode_fields(log: str) -> str:
+    return log.replace(
+        "dump_intermediates=0 input_ids=",
+        "dump_intermediates=0 cpu_attention_algorithm=packed-online "
+        "attention_shadow_reference=two-pass attention_shadow_sequences=none "
+        "input_ids=",
+        1,
+    )
+
+
 def _parse(manifest: dict[str, object], log: str) -> dict[str, object]:
     return parse_performance_log(
         manifest,
@@ -260,6 +289,22 @@ def _parse(manifest: dict[str, object], log: str) -> dict[str, object]:
         output_dir="outputs/performance",
         cache_path="cache/performance.bin",
     )
+
+
+def test_performance_parser_accepts_legacy_and_current_full_model_mode() -> None:
+    manifest = _manifest()
+    legacy = _performance_log(manifest)
+    current = _with_current_attention_mode_fields(legacy)
+    assert _parse(manifest, legacy) == _parse(manifest, current)
+    with pytest.raises(RuntimeError, match="FULL_MODEL_MODE"):
+        _parse(
+            manifest,
+            current.replace(
+                "attention_shadow_sequences=none",
+                "attention_shadow_sequences=16",
+                1,
+            ),
+        )
 
 
 def _provenance(run_count: int) -> dict[str, object]:
@@ -419,6 +464,93 @@ def test_valid_single_process_run_parses_all_required_metrics():
     validate_performance_run(run)
 
 
+def test_current_cpu_attention_marker_matches_legacy_cpu_semantics():
+    manifest = _manifest()
+    legacy = _parse(manifest, _performance_log(manifest))
+    current = _parse(
+        manifest,
+        _performance_log(manifest, attention_backend="cpu"),
+    )
+
+    assert legacy["attention_backend"] == current["attention_backend"] == "cpu"
+    assert legacy["steps"] == current["steps"]
+    assert all(step["htp_attention"] is None for step in current["steps"])
+
+
+def test_current_htp_attention_marker_parses_and_aggregates_separately():
+    manifest = _manifest()
+    runs = [
+        _parse(
+            manifest,
+            _performance_log(
+                manifest,
+                pid=pid,
+                duration_offset=offset,
+                attention_backend="htp",
+            ),
+        )
+        for pid, offset in ((4321, 0), (4322, 1000))
+    ]
+
+    for run in runs:
+        assert run["attention_backend"] == "htp"
+        for step in run["steps"]:
+            assert step["cpu_attention"] is None
+            assert step["htp_attention"]["calls"] == PHASE7_ATTENTION_CALLS_PER_STEP
+            # Canonical HTP builds do not carry the optional DSP breakdown.
+            assert step["htp_attention"]["score_key_ns"] == 0
+            assert step["htp_attention"]["value_ns"] == 0
+        validate_performance_run(run)
+
+    metrics = aggregate_performance_runs(
+        runs,
+        provenance=_provenance(2),
+        qualification=_qualification(False),
+    )
+    assert metrics["attention_backend"] == "htp"
+    assert metrics["aggregate"]["htp_attention_ns"]["count"] == 2
+    assert metrics["aggregate"]["htp_attention_score_key_ns"]["sum"] == 0
+    assert "cpu_attention_ns" not in metrics["aggregate"]
+    validate_performance_metrics(metrics)
+
+
+def test_current_attention_marker_rejects_cpu_mirror_and_mixed_backends():
+    manifest = _manifest()
+    htp_log = _performance_log(manifest, attention_backend="htp")
+    with pytest.raises(RuntimeError, match="legacy CPU attention"):
+        _parse(
+            manifest,
+            htp_log.replace("cpu_attention_calls=0", "cpu_attention_calls=28", 1),
+        )
+
+    cpu_log = _performance_log(manifest, attention_backend="cpu")
+    with pytest.raises(RuntimeError, match="legacy mirror"):
+        _parse(
+            manifest,
+            cpu_log.replace(
+                "cpu_attention_score_key_ns=20",
+                "cpu_attention_score_key_ns=21",
+                1,
+            ),
+        )
+
+    cpu_run = _parse(manifest, cpu_log)
+    htp_run = _parse(
+        manifest,
+        _performance_log(
+            manifest,
+            pid=4322,
+            attention_backend="htp",
+        ),
+    )
+    with pytest.raises(ValueError, match="one protocol"):
+        aggregate_performance_runs(
+            [cpu_run, htp_run],
+            provenance=_provenance(2),
+            qualification=_qualification(False),
+        )
+
+
 @pytest.mark.parametrize("mutation", ("missing", "duplicate", "negative"))
 def test_parser_rejects_missing_duplicate_and_negative_markers(mutation: str):
     manifest = _manifest()
@@ -537,7 +669,8 @@ def test_bool_as_int_extra_schema_and_qualification_disagreement_are_rejected():
 
 
 def test_schema_contract_explicitly_contains_provenance_and_qualification():
-    assert PHASE7_SCHEMA_CONTRACT["schema_version"] == 3
+    assert PHASE7_SCHEMA_CONTRACT["schema_version"] == 4
+    assert PHASE7_SCHEMA_CONTRACT["attention_backends"] == PHASE7_ATTENTION_BACKENDS
     assert "runner_binary_sha256" in PHASE7_SCHEMA_CONTRACT["provenance_fields"]
     assert "accuracy_qualified" in PHASE7_SCHEMA_CONTRACT["qualification_fields"]
     assert (

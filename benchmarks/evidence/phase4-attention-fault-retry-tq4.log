@@ -1,0 +1,5 @@
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+ATTENTION_MID_EXECUTE encoding=tq4 fail_after=2 warm_rc=0 failed_rc=2 executes_before_failure=2 app_context_unchanged=1 metrics_unchanged=1 kv_allocation_unchanged=1 downstream_delta=0 commit_delta=0 cpu_fallback_delta=0 warm_session_delta=0 failure_session_delta=0 warm_persistent_registration_delta=0 failure_persistent_registration_delta=0
+ATTENTION_RETRY encoding=tq4 retry_rc=0 rel_rms=1.64458656e-06 cosine=1 max_abs=3.7252903e-07 kv_allocation_unchanged=1 calls=2 executes=3 output_copies=2 rejected=1 retry_session_delta=0 retry_persistent_registration_delta=0
+ATTENTION_FAULT_RETRY_SUMMARY encoding=tq4 hook_active=1 error_marker=1 post_execute_fail_closed=1 same_session_retry=1 cpu_reference_match=1 cpu_fallback_calls=0 kv_output_staging=0 plane_reregistrations=0 session_recreations=0 persistent_registration_delta=0 same_prepared_graph_reused=1 pass=1
+[ INFO ] Freeing graph in freeGraphInfoEXIT=0

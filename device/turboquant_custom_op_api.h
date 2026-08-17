@@ -76,8 +76,9 @@ typedef struct TqKvPlaneDescriptor {
   uint32_t reserved0;
 } TqKvPlaneDescriptor;
 
-// Versioned physical-layout description used when an HTP session registers
-// the complete K/V planes once.  Version 1 describes the existing
+// Versioned physical-layout description used when an HTP session persistently
+// registers the complete K/V storage (currently as per-layer slice handles).
+// Version 1 describes the existing
 // CURRENT_PACKED allocation without changing one byte of its physical layout.
 // hot_window_tokens==0 means that no hot/cold split is active yet; the fields
 // are present now so later layouts can be introduced by a descriptor-version
@@ -289,6 +290,60 @@ uint32_t tq_decode_attention_packed_online_cpu(
 // function type preserves the upper decoder loop and commit contract.
 uint32_t tq_decode_attention_htp(
     const TqDecodeAttentionInvocation* invocation);
+
+// Shared validation-only entry point used by the CPU kernel and HTP adapter.
+// It performs no KV read and writes neither context nor sequence metadata.
+uint32_t tq_decode_attention_validate(
+    const TqDecodeAttentionInvocation* invocation);
+
+// Process-local Phase-4 adapter lifecycle.  The model paths are fixed-shape
+// graphs for M=1 and the active prefill/chunk row shape.  prepare() consumes
+// the actual application-owned CURRENT_PACKED descriptor and persistently
+// registers every K/V layer slice before inference starts.  Graph tensors have
+// layer dimension 1; execute selects the real layer's handles and passes graph-
+// local layer 0 without changing the public invocation/API.
+uint32_t tq_decode_attention_htp_configure(
+    const char* backend, const char* arm_package, const char* v81_package,
+    const char* fp16_r1, const char* fp16_prefill, const char* tq4_r1,
+    const char* tq4_prefill, char* error_message,
+    uint64_t error_message_bytes);
+// Joint append+attention mode adopts one explicit lease on the append adapter's
+// prepared custom-op QNN runtime.  Ownership remains with append; attention
+// shutdown destroys its contexts/memhandles and releases the lease first.  The
+// append owner rejects reconfiguration and defers shutdown while leased.
+uint32_t tq_decode_attention_htp_configure_shared(
+    const void* qnn_provider, void* backend_handle, void* device_handle,
+    const char* fp16_r1, const char* fp16_prefill, const char* tq4_r1,
+    const char* tq4_prefill, char* error_message,
+    uint64_t error_message_bytes);
+uint32_t tq_decode_attention_htp_prepare(
+    const TqKvBufferDescriptor* buffer, uint32_t query_heads,
+    const uint32_t* row_shapes, uint32_t row_shape_count,
+    char* error_message, uint64_t error_message_bytes);
+void tq_decode_attention_htp_counters(
+    uint64_t* calls, uint64_t* graph_executes, uint64_t* input_copies,
+    uint64_t* input_copy_bytes, uint64_t* output_copies,
+    uint64_t* output_copy_bytes, uint64_t* kv_output_staging_copies,
+    uint64_t* persistent_mem_registrations,
+    uint64_t* plane_reregistrations, uint64_t* rejected_calls);
+void tq_decode_attention_htp_sessions(uint64_t* sessions_created);
+void tq_decode_attention_htp_timings(
+    uint64_t* execute_ns, uint64_t* input_copy_ns,
+    uint64_t* transform_copy_ns, uint64_t* output_copy_ns,
+    uint64_t* total_ns, uint64_t* mem_registration_ns);
+// Optional profile output, aggregated across calls.  A normal uninstrumented
+// graph returns all zeros.  Instrumented schema v1 is:
+// [schema, qtimer_hz, K-load/decode, QK, softmax, V-load/decode, PV,
+//  normalize, total] ticks.
+void tq_decode_attention_htp_profile(uint64_t profile[9]);
+// Per-sequence-length timing/profile buckets are preallocated during prepare;
+// querying them performs no graph execution and does not mutate the cache.
+uint32_t tq_decode_attention_htp_sequence_bucket_count(void);
+uint32_t tq_decode_attention_htp_sequence_bucket(
+    uint32_t bucket_index, uint32_t* sequence_length, uint64_t* calls,
+    uint64_t* execute_ns, uint64_t* total_ns, uint64_t profile[9]);
+void tq_decode_attention_htp_reset_counters(void);
+void tq_decode_attention_htp_shutdown(void);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -2,9 +2,9 @@
 //
 // Proves, on one live QNN context, that:
 //   * one graphExecute processes every query/KV head for one decoder layer;
-//   * complete K/V (+ optional norm) planes in one rpcmem allocation are
-//     registered once and the same handles are reused across executions;
-//   * layer/query_position/sequence_length are scalar inputs;
+//   * every K/V (+ optional norm) layer slice in one rpcmem allocation is
+//     registered once and the invocation layer's handles are selected;
+//   * graph-local layer is 0; query_position/sequence_length are scalar inputs;
 //   * the HTP direct-packed online-softmax output matches a CPU oracle without
 //     constructing a dense full-cache tensor.
 #include "QnnBackend.h"
@@ -372,29 +372,47 @@ int main(int argc, char** argv) {
   };
 
   std::vector<Qnn_MemHandle_t> handles(expected_inputs + 1, nullptr);
+  std::vector<Qnn_MemHandle_t> packed_k_layer_handles(kLayers, nullptr);
+  std::vector<Qnn_MemHandle_t> packed_v_layer_handles(kLayers, nullptr);
+  std::vector<Qnn_MemHandle_t> k_metadata_layer_handles;
+  std::vector<Qnn_MemHandle_t> v_metadata_layer_handles;
   CHECK(register_region(query, query_bytes, 0, graph.inputTensors[0],
                         &handles[0]),
         "query memRegister failed");
-  CHECK(register_region(allocation, layout.allocation_bytes,
-                        layout.packed_k.offset,
-                        graph.inputTensors[1], &handles[1]),
-        "whole K plane memRegister failed");
-  CHECK(register_region(allocation, layout.allocation_bytes,
-                        layout.packed_v.offset,
-                        graph.inputTensors[2], &handles[2]),
-        "whole V plane memRegister failed");
-  uint32_t persistent_plane_registrations = 2;
+  for (uint32_t layer = 0; layer < kLayers; ++layer) {
+    CHECK(register_region(
+              allocation, layout.allocation_bytes,
+              layout.packed_k.offset +
+                  static_cast<uint64_t>(layer) * layout.packed_k.layer_stride,
+              graph.inputTensors[1], &packed_k_layer_handles[layer]),
+          "K layer-slice memRegister failed");
+    CHECK(register_region(
+              allocation, layout.allocation_bytes,
+              layout.packed_v.offset +
+                  static_cast<uint64_t>(layer) * layout.packed_v.layer_stride,
+              graph.inputTensors[2], &packed_v_layer_handles[layer]),
+          "V layer-slice memRegister failed");
+  }
+  uint32_t persistent_plane_registrations = 2 * kLayers;
   uint32_t scalar_base = 3;
   if (tq4) {
-    CHECK(register_region(allocation, layout.allocation_bytes,
-                          layout.k_metadata.offset,
-                          graph.inputTensors[3], &handles[3]),
-          "whole K metadata plane memRegister failed");
-    CHECK(register_region(allocation, layout.allocation_bytes,
-                          layout.v_metadata.offset,
-                          graph.inputTensors[4], &handles[4]),
-          "whole V metadata plane memRegister failed");
-    persistent_plane_registrations = 4;
+    k_metadata_layer_handles.resize(kLayers, nullptr);
+    v_metadata_layer_handles.resize(kLayers, nullptr);
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      CHECK(register_region(
+                allocation, layout.allocation_bytes,
+                layout.k_metadata.offset + static_cast<uint64_t>(layer) *
+                                               layout.k_metadata.layer_stride,
+                graph.inputTensors[3], &k_metadata_layer_handles[layer]),
+            "K metadata layer-slice memRegister failed");
+      CHECK(register_region(
+                allocation, layout.allocation_bytes,
+                layout.v_metadata.offset + static_cast<uint64_t>(layer) *
+                                               layout.v_metadata.layer_stride,
+                graph.inputTensors[4], &v_metadata_layer_handles[layer]),
+            "V metadata layer-slice memRegister failed");
+    }
+    persistent_plane_registrations = 4 * kLayers;
     for (uint32_t index = 0; index < 6; ++index) {
       CHECK(register_region(extras[index].data, extras[index].bytes, 0,
                             graph.inputTensors[5 + index],
@@ -446,7 +464,13 @@ int main(int argc, char** argv) {
     tq_test_fp16_set_committed(&buffer, layer, query_position);
     fill_query(query, trial * 17);
     std::fill(output, output + kQueryHeads * kHeadDim, 0.0f);
-    scalars[0] = static_cast<int32_t>(layer);
+    tensor_set_handle(&input_tensors[1], packed_k_layer_handles[layer]);
+    tensor_set_handle(&input_tensors[2], packed_v_layer_handles[layer]);
+    if (tq4) {
+      tensor_set_handle(&input_tensors[3], k_metadata_layer_handles[layer]);
+      tensor_set_handle(&input_tensors[4], v_metadata_layer_handles[layer]);
+    }
+    scalars[0] = 0;
     scalars[1] = static_cast<int32_t>(query_position);
     scalars[2] = static_cast<int32_t>(query_position + 1);
     const Qnn_ErrorHandle_t execute = qnn.graphExecute(
@@ -523,6 +547,18 @@ int main(int argc, char** argv) {
     if (*iterator != nullptr) {
       CHECK(qnn.memDeRegister(&*iterator, 1) == QNN_SUCCESS,
             "memDeRegister failed");
+    }
+  }
+  for (auto* layer_handles : {&v_metadata_layer_handles,
+                              &k_metadata_layer_handles,
+                              &packed_v_layer_handles,
+                              &packed_k_layer_handles}) {
+    for (auto iterator = layer_handles->rbegin();
+         iterator != layer_handles->rend(); ++iterator) {
+      if (*iterator != nullptr) {
+        CHECK(qnn.memDeRegister(&*iterator, 1) == QNN_SUCCESS,
+              "layer-slice memDeRegister failed");
+      }
     }
   }
   std::printf("ATTENTION_FOUNDATION_TEARDOWN handles=done\n");

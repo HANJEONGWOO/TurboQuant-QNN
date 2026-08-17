@@ -1,5 +1,7 @@
-// Single-node Phase-4 foundation graph.  One graphExecute consumes all query
-// heads for one layer while K/V remain in full persistent planes.
+// Single-node Phase-4 graph.  One graphExecute consumes all query heads for one
+// decoder layer.  Each K/V tensor describes exactly one layer slice; the host
+// adapter persistently registers every slice in this graph context and selects
+// the invocation layer's handles without decode-path registration.
 #include "QnnModel.hpp"
 #include "QnnOpDef.h"
 
@@ -23,6 +25,9 @@
 #endif
 #ifndef TQ_ATTN_MAX_TOKENS
 #define TQ_ATTN_MAX_TOKENS 64
+#endif
+#ifndef TQ_ATTN_PROFILE
+#define TQ_ATTN_PROFILE 0
 #endif
 
 #define DO_GRAPH_NODE_VALIDATIONS 1
@@ -71,6 +76,26 @@ Qnn_Tensor_t output_tensor(const char* name, uint32_t* dimensions) {
              .clientBuf = {.data = nullptr, .dataSize = 0}}};
 }
 
+#if TQ_ATTN_PROFILE
+Qnn_Tensor_t profile_output_tensor(const char* name, uint32_t* dimensions) {
+  return (Qnn_Tensor_t){
+      .version = QNN_TENSOR_VERSION_1,
+      .v1 = {.id = 0,
+             .name = name,
+             .type = QNN_TENSOR_TYPE_APP_READ,
+             .dataFormat = QNN_TENSOR_DATA_FORMAT_FLAT_BUFFER,
+             .dataType = QNN_DATATYPE_FLOAT_32,
+             .quantizeParams =
+                 {QNN_DEFINITION_UNDEFINED,
+                  QNN_QUANTIZATION_ENCODING_UNDEFINED,
+                  {.scaleOffsetEncoding = {.scale = 0.0f, .offset = 0}}},
+             .rank = 4,
+             .dimensions = dimensions,
+             .memType = QNN_TENSORMEMTYPE_RAW,
+             .clientBuf = {.data = nullptr, .dataSize = 0}}};
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -103,14 +128,17 @@ QNN_API ModelError_t QnnModel_composeGraphs(
   static uint32_t scalar_dims[] = {1, 1, 1, 1};
   static uint32_t signs_dims[] = {1, 1, 1, TQ_ATTN_HEAD_DIM};
   static uint32_t codebook_dims[] = {1, 1, 1, 16};
+#if TQ_ATTN_PROFILE
+  static uint32_t profile_dims[] = {1, 1, 1, 9};
+#endif
 #if TQ_ATTN_TQ4
-  static uint32_t packed_dims[] = {TQ_ATTN_LAYERS, TQ_ATTN_KV_HEADS,
+  static uint32_t packed_dims[] = {1, TQ_ATTN_KV_HEADS,
                                    TQ_ATTN_MAX_TOKENS,
                                    TQ_ATTN_HEAD_DIM / 2};
-  static uint32_t norm_dims[] = {TQ_ATTN_LAYERS, TQ_ATTN_KV_HEADS,
+  static uint32_t norm_dims[] = {1, TQ_ATTN_KV_HEADS,
                                  TQ_ATTN_MAX_TOKENS, 1};
 #else
-  static uint32_t packed_dims[] = {TQ_ATTN_LAYERS, TQ_ATTN_KV_HEADS,
+  static uint32_t packed_dims[] = {1, TQ_ATTN_KV_HEADS,
                                    TQ_ATTN_MAX_TOKENS, TQ_ATTN_HEAD_DIM};
 #endif
 
@@ -206,10 +234,17 @@ QNN_API ModelError_t QnnModel_composeGraphs(
                           "query_position", "sequence_length"};
   constexpr uint32_t input_count = 6;
 #endif
+#if TQ_ATTN_PROFILE
+  Qnn_Tensor_t outputs[] = {output_tensor("context", query_dims),
+                            profile_output_tensor("profile", profile_dims)};
+  constexpr uint32_t output_count = 2;
+#else
   Qnn_Tensor_t outputs[] = {output_tensor("context", query_dims)};
+  constexpr uint32_t output_count = 1;
+#endif
   VALIDATE(model.addNode(QNN_OPCONFIG_VERSION_1, "tq_attention_node",
                          "examples.OpPackage", op_name, nullptr, 0, inputs,
-                         input_count, outputs, 1),
+                         input_count, outputs, output_count),
            error);
   QnnModel* models[] = {&model};
   VALIDATE(getGraphInfoFromModels(*models, 1, graphsInfo), error);

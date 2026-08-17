@@ -27,17 +27,21 @@ def test_phase4_foundation_script_is_fail_closed_and_reproducible():
 def test_fused_attention_op_is_all_head_direct_packed_online_softmax():
     source = (ROOT / "device" / "tq_decode_attention_fused_op.cpp").read_text()
     assert "TQ_ATTN_TOKEN_TILE 16" in source
-    assert "tq_online_update" in source
+    assert "tq_online_weights" in source
+    assert "tq_pv_update" in source
     assert "TqDecodeAttentionFp16" in source
     assert "TqDecodeAttentionTq4" in source
-    assert "for (uint32_t query_head = 0; query_head < query_heads" in source
-    assert "for (uint32_t tile = 0; tile < allowed" in source
+    assert "for (uint32_t kv_head = slice;" in source
+    assert "for (uint32_t row_base = 0;" in source
+    assert "for (uint32_t tile = 0; tile < block_allowed" in source
+    assert "qhpi_num_slices(runtime)" in source
+    assert ".multithreaded = TQ_ATTN_PROFILE ? false : true" in source
     assert "sequence_length == *query_position + *rows" in source
     assert "[TQ_ATTN_MAX_DIM]" in source
     assert "max_tokens * query_heads * head_dim" not in source
 
 
-def test_phase4_graph_exposes_whole_planes_and_scalar_positions():
+def test_phase4_graph_exposes_one_layer_slices_and_scalar_positions():
     source = (ROOT / "device" / "tq_htp_decode_attention_model.cpp").read_text()
     assert '"packed_k"' in source
     assert '"packed_v"' in source
@@ -46,12 +50,14 @@ def test_phase4_graph_exposes_whole_planes_and_scalar_positions():
     assert '"layer"' in source
     assert '"query_position"' in source
     assert '"sequence_length"' in source
-    assert "TQ_ATTN_LAYERS, TQ_ATTN_KV_HEADS" in source
+    assert "static uint32_t packed_dims[] = {1, TQ_ATTN_KV_HEADS" in source
+    assert "static uint32_t norm_dims[] = {1, TQ_ATTN_KV_HEADS" in source
+    assert "TQ_ATTN_LAYERS, TQ_ATTN_KV_HEADS" not in source
     assert "TQ_ATTN_MAX_TOKENS" in source
     assert "model.addNode" in source
 
 
-def test_probe_registers_production_current_packed_planes_once_and_reuses_handles():
+def test_probe_registers_all_current_packed_layer_slices_once_and_reuses_handles():
     source = (ROOT / "device" / "tq_htp_decode_attention_probe.cpp").read_text()
     registration_end = source.index("std::vector<Qnn_Tensor_t> input_tensors")
     execute_loop = source.index("for (uint32_t trial = 0; trial < 2; ++trial)")
@@ -66,6 +72,8 @@ def test_probe_registers_production_current_packed_planes_once_and_reuses_handle
     assert "tq_test_make_tq4_rpcmem_cache" in source
     assert "tq_kv_layout_describe(&buffer, &layout" in source
     assert "layout.packed_k.offset" in source
+    assert "packed_k_layer_handles" in source
+    assert "scalars[0] = 0" in source
     assert "tq_kv_append_cpu(&append)" in source
     assert "tq_decode_attention_cpu(&reference_call)" in source
     assert "layer_transform_updates" in source

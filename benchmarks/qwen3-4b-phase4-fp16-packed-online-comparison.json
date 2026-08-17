@@ -1,0 +1,211 @@
+{
+  "candidate_dir": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024",
+  "comparison": "same_policy_cpu_vs_htp_end_to_end_propagation",
+  "deployment": {
+    "candidate_attention_algorithm": "packed-online",
+    "candidate_attention_backend": "htp",
+    "kv_append_backend": "htp",
+    "kv_capacity": "active",
+    "kv_policy": "fp16",
+    "kv_store": "rpcmem",
+    "reference_attention_algorithm": "packed-online",
+    "reference_attention_backend": "cpu"
+  },
+  "enforcement": "gate",
+  "evidence": {
+    "candidate_metrics": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_phase5_metrics.chunk_ppl_128.fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024.json",
+      "sha256": "6885e508345ad08527358f4b2d54240d38547f26a2e0f0d9852ff955fc3d024a"
+    },
+    "candidate_runner_log": {
+      "bytes": 510557,
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_run.chunk_ppl_128.fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024.log",
+      "sha256": "ba71482ed6d3d6909fa22de913d6cc3289c9e13e58d5863a26d42c2f8ee17889"
+    },
+    "manifest": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/manifest.json",
+      "sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+    },
+    "reference_metrics": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_phase5_metrics.chunk_ppl_128.fp16.cpu_packed_online.rpcmem.json",
+      "sha256": "d2ed6fcf3c297ca959adf1431e9ae3e1ecaee6fdee6a37a3f70cd6ffaf10c57c"
+    },
+    "reference_runner_log": {
+      "bytes": 460392,
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_run.chunk_ppl_128.fp16.cpu_packed_online.rpcmem.log",
+      "sha256": "387dbe8252bf59564c4e89d0b4e5e89414f82267c89956088a25056765c37f61"
+    }
+  },
+  "gate_profile": "chunk-ppl",
+  "model": {
+    "head_dim": 128,
+    "id": "Qwen/Qwen3-4B",
+    "kv_heads": 8,
+    "layers": 36,
+    "query_heads": 32,
+    "revision": "1cfa9a7208912126459214e8b04321603b3df60c"
+  },
+  "reference_dir": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem",
+  "schema_version": 1,
+  "summary": {
+    "argmax_rate": 1.0,
+    "cache_byte_exact": null,
+    "passed": true,
+    "same_invocation_shadow": {
+      "calls": 288,
+      "coverage": {
+        "actual_calls": 288,
+        "expected_calls": 288,
+        "matched_sequences": [
+          128,
+          256,
+          384,
+          512,
+          640,
+          768,
+          896,
+          1024
+        ],
+        "mode": "selected",
+        "reference_algorithm": "packed-online",
+        "requested_sequences": [
+          128,
+          256,
+          384,
+          512,
+          640,
+          768,
+          896,
+          1024
+        ]
+      },
+      "enabled": true,
+      "max_normalized_max_abs_gate": 5e-05,
+      "max_relative_rms_gate": 0.0002,
+      "min_cosine_gate": 0.999999,
+      "minimum_cosine": 1.0,
+      "worst_max_abs": 6.86646e-05,
+      "worst_normalized_max_abs": 3.37381e-06,
+      "worst_relative_rms": 1.54062e-06
+    },
+    "same_invocation_shadow_passed": true,
+    "worst_cosine": 0.9999515981791741,
+    "worst_max_abs": 0.16015625,
+    "worst_normalized_max_abs": 0.003998316498316498,
+    "worst_relative_rms": 0.010912812263556296
+  },
+  "tensors": {
+    "chunk_000_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999993165660236,
+      "max_abs": 0.05078125,
+      "normalized_max_abs": 0.0012745098039215687,
+      "relative_rms": 0.0011691865698714892,
+      "worst_row_cosine": 0.9999887802300269,
+      "worst_row_max_abs": 0.05078125,
+      "worst_row_normalized_max_abs": 0.0025619128949615714,
+      "worst_row_relative_rms": 0.005103690537009543
+    },
+    "chunk_001_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999993287984433,
+      "max_abs": 0.08203125,
+      "normalized_max_abs": 0.0019401330376940134,
+      "relative_rms": 0.0011618541057792416,
+      "worst_row_cosine": 0.999989725310049,
+      "worst_row_max_abs": 0.08203125,
+      "worst_row_normalized_max_abs": 0.0038910505836575876,
+      "worst_row_relative_rms": 0.0056581920040791964
+    },
+    "chunk_002_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999993004709887,
+      "max_abs": 0.109375,
+      "normalized_max_abs": 0.0027888446215139444,
+      "relative_rms": 0.0011872451743402562,
+      "worst_row_cosine": 0.999974356642692,
+      "worst_row_max_abs": 0.109375,
+      "worst_row_normalized_max_abs": 0.003436426116838488,
+      "worst_row_relative_rms": 0.007179925184506198
+    },
+    "chunk_003_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999982345710852,
+      "max_abs": 0.16015625,
+      "normalized_max_abs": 0.003790680473372781,
+      "relative_rms": 0.001890702282955287,
+      "worst_row_cosine": 0.9999604785111095,
+      "worst_row_max_abs": 0.16015625,
+      "worst_row_normalized_max_abs": 0.003790680473372781,
+      "worst_row_relative_rms": 0.010407989839369844
+    },
+    "chunk_004_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999991472923828,
+      "max_abs": 0.0859375,
+      "normalized_max_abs": 0.0021551724137931034,
+      "relative_rms": 0.0013059387388597748,
+      "worst_row_cosine": 0.9999515981791741,
+      "worst_row_max_abs": 0.0859375,
+      "worst_row_normalized_max_abs": 0.0034482758620689655,
+      "worst_row_relative_rms": 0.009936007964536146
+    },
+    "chunk_005_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999995585993243,
+      "max_abs": 0.11328125,
+      "normalized_max_abs": 0.002621113521330441,
+      "relative_rms": 0.0009541956404421569,
+      "worst_row_cosine": 0.9999933486722988,
+      "worst_row_max_abs": 0.11328125,
+      "worst_row_normalized_max_abs": 0.0029210314262691378,
+      "worst_row_relative_rms": 0.0038114090122438157
+    },
+    "chunk_006_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999985088002393,
+      "max_abs": 0.15234375,
+      "normalized_max_abs": 0.003239202657807309,
+      "relative_rms": 0.0017273652114156363,
+      "worst_row_cosine": 0.999980651171988,
+      "worst_row_max_abs": 0.15234375,
+      "worst_row_normalized_max_abs": 0.003998316498316498,
+      "worst_row_relative_rms": 0.010912812263556296
+    },
+    "chunk_007_logits.f32": {
+      "argmax_matches": 128,
+      "argmax_rate": 1.0,
+      "argmax_rows": 128,
+      "cosine": 0.9999995198424166,
+      "max_abs": 0.09375,
+      "normalized_max_abs": 0.002238805970149254,
+      "relative_rms": 0.0009823869079378402,
+      "worst_row_cosine": 0.999987442712774,
+      "worst_row_max_abs": 0.09375,
+      "worst_row_normalized_max_abs": 0.003121748178980229,
+      "worst_row_relative_rms": 0.005012286586085414
+    }
+  },
+  "thresholds": {
+    "max_absolute_error": null,
+    "max_normalized_absolute_error": 0.04,
+    "max_relative_rms": 0.03,
+    "min_argmax_rate": 0.99,
+    "min_cosine": 0.9995,
+    "require_cache_byte_exact": false
+  }
+}

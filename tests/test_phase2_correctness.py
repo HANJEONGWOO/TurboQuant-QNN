@@ -717,6 +717,25 @@ def test_device_log_rejects_duplicates_wrong_mode_and_teacher_token_tamper():
     }
     verify_device_case_log(phase5, log, **kwargs)
 
+    current_mode_log = log.replace(
+        "dump_intermediates=1 input_ids=",
+        "dump_intermediates=1 cpu_attention_algorithm=two-pass "
+        "attention_shadow_reference=two-pass attention_shadow_sequences=none "
+        "input_ids=",
+        1,
+    )
+    verify_device_case_log(phase5, current_mode_log, **kwargs)
+    with pytest.raises(RuntimeError, match="FULL_MODEL_MODE"):
+        verify_device_case_log(
+            phase5,
+            current_mode_log.replace(
+                "cpu_attention_algorithm=two-pass",
+                "cpu_attention_algorithm=packed-online",
+                1,
+            ),
+            **kwargs,
+        )
+
     hidden = next(line for line in log.splitlines() if line.startswith("LAYER_HIDDEN "))
     with pytest.raises(RuntimeError, match="checkpoint"):
         verify_device_case_log(phase5, log + "\n" + hidden, **kwargs)

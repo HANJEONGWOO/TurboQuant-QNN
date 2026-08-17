@@ -77,6 +77,7 @@ CALIBRATION_POLICIES = ("fp16", "tq4-lm-wht")
 FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/phase2_full_model.cpp",
     "device/tq_kv_append_htp.cpp",
+    "device/tq_decode_attention_htp.cpp",
     "device/turboquant_custom_op_api.h",
 )
 CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA = 1
@@ -245,10 +246,50 @@ _CHUNK_PPL_SUMMARY_RE = re.compile(
     r"^CHUNK_PPL_SUMMARY chunks=(\d+) input_tokens=(\d+) targets=(\d+) "
     r"final_cache_tokens=(\d+) unscored_logits=(\d+) mode=(\S+) pid=(\d+)$"
 )
+_CHUNK_CANARY_MODE_RE = re.compile(
+    r"^CHUNK_CANARY_MODE profile=(\S+) chunk_size=(\d+) chunk_limit=(\d+) "
+    r"input_tokens=(\d+) diagnostic_targets=(\d+) ppl_eligible=0 pid=(\d+)$"
+)
+_CHUNK_CANARY_LOGITS_RE = re.compile(
+    r"^CHUNK_CANARY_LOGITS step=(\S+) chunk=(\d+) position=(\d+) rows=(\d+) "
+    r"diagnostic_rows=(\d+) target_start=(\d+) target_stop=(\d+) path=(\S+) "
+    r"mode=(\S+) ppl_eligible=0 pid=(\d+)$"
+)
+_CHUNK_CANARY_SUMMARY_RE = re.compile(
+    r"^CHUNK_CANARY_SUMMARY chunks=(\d+) input_tokens=(\d+) "
+    r"diagnostic_targets=(\d+) final_cache_tokens=(\d+) unscored_logits=(\d+) "
+    r"ppl_eligible=0 mode=(\S+) pid=(\d+)$"
+)
 _A16_SUMMARY_RE = re.compile(
     r"^A16_SATURATION_SUMMARY calls=(\d+) input_low=(\d+) input_high=(\d+) "
     r"output_low=(\d+) output_high=(\d+) pid=(\d+)$"
 )
+_PHASE7_MODE_RE = re.compile(
+    r"^PHASE7_MODE performance=1 clock=steady_clock unit=ns "
+    r"prefill_tokens=(\d+) decode_steps=(\d+) "
+    r"kv_mode=(fp16|tq4-lm-wht) token_mode=(teacher|greedy) pid=(\d+)$"
+)
+
+
+def _phase7_step_fields(line: str) -> dict[str, str]:
+    """Parse one performance step enough for full-model execution gating.
+
+    ``phase2.performance.parse_performance_log`` owns the complete Phase-7
+    timing schema.  The deployment verifier intentionally checks only the
+    execution identity and model-derived call counts needed to replace the
+    granular markers suppressed by ``--performance 1``.
+    """
+
+    parts = line.split()
+    if not parts or parts[0] != "PHASE7_STEP":
+        raise RuntimeError("invalid PHASE7_STEP marker")
+    fields: dict[str, str] = {}
+    for token in parts[1:]:
+        key, separator, value = token.partition("=")
+        if not separator or not key or not value or key in fields:
+            raise RuntimeError("malformed or duplicate PHASE7_STEP field")
+        fields[key] = value
+    return fields
 
 
 def canonical_json(value: object) -> bytes:
@@ -784,15 +825,31 @@ def execution_graph_shapes(profile: str) -> tuple[str, ...]:
     raise ValueError(f"unsupported full-model execution profile: {profile}")
 
 
-def execution_steps(manifest: Mapping[str, object]) -> list[tuple[str, int]]:
+def _validate_chunk_limit(
+    manifest: Mapping[str, object], chunk_limit: int | None
+) -> int | None:
+    if chunk_limit is None:
+        return None
+    if type(chunk_limit) is not int or chunk_limit != 1:
+        raise ValueError("bounded chunk diagnostic accepts only chunk_limit=1")
+    if manifest_execution_profile(manifest) != EXECUTION_PROFILE_CHUNK_PPL_128:
+        raise ValueError("chunk_limit requires a chunk_ppl_128 artifact")
+    return chunk_limit
+
+
+def execution_steps(
+    manifest: Mapping[str, object], *, chunk_limit: int | None = None
+) -> list[tuple[str, int]]:
     """Return runtime step names and graph rows for one validated profile."""
 
     profile = manifest_execution_profile(manifest)
     schedule = manifest["schedule"]
+    _validate_chunk_limit(manifest, chunk_limit)
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
+        chunks = int(schedule["chunks"]) if chunk_limit is None else chunk_limit
         return [
             (f"chunk_{index:03d}", int(schedule["chunk_size"]))
-            for index in range(int(schedule["chunks"]))
+            for index in range(chunks)
         ]
     steps = [("prefill", int(schedule["prefill_tokens"]))]
     steps.extend(
@@ -802,11 +859,28 @@ def execution_steps(manifest: Mapping[str, object]) -> list[tuple[str, int]]:
     return steps
 
 
-def execution_input_tokens(manifest: Mapping[str, object]) -> int:
+def execution_input_tokens(
+    manifest: Mapping[str, object], *, chunk_limit: int | None = None
+) -> int:
     schedule = manifest["schedule"]
+    _validate_chunk_limit(manifest, chunk_limit)
     if manifest_execution_profile(manifest) == EXECUTION_PROFILE_CHUNK_PPL_128:
+        if chunk_limit is not None:
+            return int(schedule["chunk_size"]) * chunk_limit
         return int(schedule["input_tokens"])
     return int(schedule["prefill_tokens"]) + int(schedule["decode_steps"])
+
+
+def active_tq4_capacity(manifest: Mapping[str, object]) -> int:
+    """Return the smallest CURRENT_PACKED capacity with dense norm planes.
+
+    TQ4 norm metadata stores one FP16 value per token and aligns every head to
+    64 bytes.  Rounding to 32 tokens removes inter-head padding so one QNN
+    tensor memhandle can address the complete norm plane directly.
+    """
+
+    tokens = execution_input_tokens(manifest)
+    return ((tokens + 31) // 32) * 32
 
 
 def lm_head_graph_key(shape: str) -> str:
@@ -1027,6 +1101,34 @@ def geometry_kv_interface(
     projection.pop("qnn_client_buffer_alignment", None)
     descriptor["scope"] = "all_decoder_layers_geometry"
     descriptor["abi_id"] = sha256_bytes(canonical_json(descriptor))
+    return descriptor
+
+
+def runtime_kv_interface(
+    manifest: Mapping[str, object], *, kv_mode: str, kv_capacity: str
+) -> dict[str, object]:
+    """Return the exact cache descriptor instantiated by the native runner.
+
+    The immutable manifest describes the plan-capacity TQ4 allocation.  Phase
+    4 may deliberately allocate only the active schedule while preserving the
+    manifest ABI identity embedded by ``full_model.plan``.  Verification must
+    therefore recompute offsets/strides for the smaller allocation without
+    pretending that the immutable manifest itself changed.
+    """
+
+    if kv_mode not in ("fp16", "tq4-lm-wht"):
+        raise ValueError(f"unsupported runtime KV mode: {kv_mode}")
+    if kv_capacity not in ("plan", "active"):
+        raise ValueError(f"unsupported runtime KV capacity: {kv_capacity}")
+    manifest_descriptor = manifest["device_kv_interface"]
+    if kv_mode == "fp16" or kv_capacity == "plan":
+        return dict(manifest_descriptor)
+    descriptor = geometry_kv_interface(
+        manifest["model"], max_tokens=active_tq4_capacity(manifest)
+    )
+    # The runner obtains this identity from cache.abi_id in full_model.plan;
+    # capacity changes the concrete plane geometry, not the selected ABI.
+    descriptor["abi_id"] = manifest_descriptor["abi_id"]
     return descriptor
 
 
@@ -1772,21 +1874,25 @@ def parse_plan(text: str) -> dict[str, str]:
     return result
 
 
-def expected_execution(manifest: Mapping[str, object]) -> tuple[list[tuple], list[tuple]]:
-    events = expected_event_stream(manifest)
+def expected_execution(
+    manifest: Mapping[str, object], *, chunk_limit: int | None = None
+) -> tuple[list[tuple], list[tuple]]:
+    events = expected_event_stream(manifest, chunk_limit=chunk_limit)
     htp = [event[1:] for event in events if event[0] == "HTP"]
     kv = [event[1:] for event in events if event[0] == "KV"]
     return htp, kv
 
 
-def expected_event_stream(manifest: Mapping[str, object]) -> list[tuple]:
+def expected_event_stream(
+    manifest: Mapping[str, object], *, chunk_limit: int | None = None
+) -> list[tuple]:
     """Return the exact CPU-KV/HTP interleaving required by the native runner."""
 
     model = manifest["model"]
     schedule = manifest["schedule"]
     graphs = manifest["graphs"]
     profile = manifest_execution_profile(manifest)
-    steps = execution_steps(manifest)
+    steps = execution_steps(manifest, chunk_limit=chunk_limit)
     events: list[tuple] = []
     prior = 0
     for step, rows in steps:
@@ -1821,6 +1927,7 @@ def verify_device_log(
     *,
     expected_kv_mode: str | None = None,
     expected_output_dir: str | None = None,
+    chunk_limit: int | None = None,
 ) -> dict[str, object]:
     validate_full_model_manifest(manifest)
     if "HOST_" in log:
@@ -1882,14 +1989,130 @@ def verify_device_log(
     ):
         raise RuntimeError("resident context/weight marker is missing or uses another PID")
     resident = resident_matches[0].group(0)
-    first_htp = next((i for i, line in enumerate(lines) if line.startswith("HTP_GRAPH ")), None)
+    phase7_mode_lines = [
+        line for line in lines if line.startswith("PHASE7_MODE ")
+    ]
+    if len(phase7_mode_lines) > 1:
+        raise RuntimeError("expected at most one PHASE7_MODE marker")
+    performance_mode = bool(phase7_mode_lines)
+    _validate_chunk_limit(manifest, chunk_limit)
+    expected_steps = execution_steps(manifest, chunk_limit=chunk_limit)
+    expected_htp, expected_kv = expected_execution(
+        manifest, chunk_limit=chunk_limit
+    )
+    verified_htp_calls = 0
+    verified_kv_commits = 0
+    if performance_mode:
+        mode_match = _PHASE7_MODE_RE.fullmatch(phase7_mode_lines[0])
+        if mode_match is None:
+            raise RuntimeError(
+                "performance execution requires one exact PHASE7_MODE performance=1 marker"
+            )
+        if manifest_execution_profile(manifest) != EXECUTION_PROFILE_PHASE2_DEFAULT:
+            raise RuntimeError("chunk PPL execution cannot use Phase-7 performance mode")
+        if (
+            int(mode_match.group(1)) != expected_steps[0][1]
+            or int(mode_match.group(2)) != len(expected_steps) - 1
+            or int(mode_match.group(5)) != pid
+        ):
+            raise RuntimeError("PHASE7_MODE schedule/PID differs from the manifest")
+
+        phase7_step_lines = [
+            line for line in lines if line.startswith("PHASE7_STEP ")
+        ]
+        if len(phase7_step_lines) != len(expected_steps):
+            raise RuntimeError(
+                "performance execution PHASE7_STEP count differs from the manifest"
+            )
+        layer_count = int(manifest["model"]["num_hidden_layers"])
+        required_counts = {
+            "projection_calls": 4 * layer_count,
+            "mlp_calls": 3 * layer_count,
+            "lm_head_calls": 1,
+            "attention_calls": layer_count,
+        }
+        attention_backends: set[str] = set()
+        for line, (expected_step, expected_rows) in zip(
+            phase7_step_lines, expected_steps, strict=True
+        ):
+            fields = _phase7_step_fields(line)
+            required = {
+                "step",
+                "rows",
+                "duration_ns",
+                "attention_backend",
+                "pid",
+                *required_counts,
+            }
+            missing = sorted(required - fields.keys())
+            if missing:
+                raise RuntimeError(
+                    f"PHASE7_STEP is missing execution fields: {missing}"
+                )
+            try:
+                actual_rows = int(fields["rows"])
+                duration_ns = int(fields["duration_ns"])
+                actual_pid = int(fields["pid"])
+                actual_counts = {
+                    key: int(fields[key]) for key in required_counts
+                }
+            except ValueError as error:
+                raise RuntimeError("PHASE7_STEP execution fields must be integers") from error
+            if (
+                fields["step"] != expected_step
+                or actual_rows != expected_rows
+                or duration_ns <= 0
+                or actual_pid != pid
+                or actual_counts != required_counts
+            ):
+                raise RuntimeError(
+                    "PHASE7_STEP schedule/call-count/PID differs from the decoder plan"
+                )
+            backend = fields["attention_backend"]
+            if backend not in ("cpu", "htp"):
+                raise RuntimeError("PHASE7_STEP attention backend is unsupported")
+            attention_backends.add(backend)
+            verified_htp_calls += (
+                actual_counts["projection_calls"]
+                + actual_counts["mlp_calls"]
+                + actual_counts["lm_head_calls"]
+            )
+            verified_kv_commits += actual_counts["attention_calls"]
+        if len(attention_backends) != 1:
+            raise RuntimeError("PHASE7_STEP attention backend changes within one run")
+        if (
+            verified_htp_calls != len(expected_htp)
+            or verified_kv_commits != len(expected_kv)
+        ):
+            raise RuntimeError("Phase-7 aggregate execution differs from the manifest")
+    elif any(line.startswith("PHASE7_STEP ") for line in lines):
+        raise RuntimeError("PHASE7_STEP marker requires explicit performance mode")
+
+    first_htp = next(
+        (i for i, line in enumerate(lines) if line.startswith("HTP_GRAPH ")),
+        None,
+    )
+    # Performance mode suppresses granular graph/KV/logit chatter.  The exact
+    # PHASE7_MODE/STEP checks above make this an explicit protocol, never an
+    # inference from missing HTP_GRAPH markers.
+    first_execution = first_htp
+    if performance_mode:
+        first_execution = next(
+            (i for i, line in enumerate(lines) if line.startswith("PHASE7_STEP ")),
+            None,
+        )
     if (
-        first_htp is None
-        or lines.index(switching_ready) >= first_htp
-        or any(lines.index(match.group(0)) >= first_htp for match in config_matches)
-        or any(lines.index(match.group(0)) >= first_htp for match in mmap_matches)
-        or lines.index(all_ready) >= first_htp
-        or lines.index(resident) >= first_htp
+        first_execution is None
+        or lines.index(switching_ready) >= first_execution
+        or any(
+            lines.index(match.group(0)) >= first_execution
+            for match in config_matches
+        )
+        or any(
+            lines.index(match.group(0)) >= first_execution for match in mmap_matches
+        )
+        or lines.index(all_ready) >= first_execution
+        or lines.index(resident) >= first_execution
     ):
         raise RuntimeError("execution began before all contexts and weights were resident")
 
@@ -1898,18 +2121,24 @@ def verify_device_log(
         (match.group(1), match.group(2), match.group(3), match.group(4))
         for match in htp_matches
     ]
-    expected_htp, expected_kv = expected_execution(manifest)
-    if actual_htp != expected_htp:
-        raise RuntimeError(
-            "HTP graph execution order differs from the 28-layer plan; "
-            f"expected exactly {len(expected_htp)} calls"
-        )
-    if len(actual_htp) != len(expected_htp) or any(
-        int(match.group(5)) != pid for match in htp_matches
-    ):
-        raise RuntimeError(
-            f"HTP execution did not contain exactly {len(expected_htp)} calls in one PID"
-        )
+    if performance_mode:
+        if htp_matches:
+            raise RuntimeError(
+                "performance execution mixed PHASE7_STEP and HTP_GRAPH markers"
+            )
+    else:
+        if actual_htp != expected_htp:
+            raise RuntimeError(
+                "HTP graph execution order differs from the decoder plan; "
+                f"expected exactly {len(expected_htp)} calls"
+            )
+        if len(actual_htp) != len(expected_htp) or any(
+            int(match.group(5)) != pid for match in htp_matches
+        ):
+            raise RuntimeError(
+                f"HTP execution did not contain exactly {len(expected_htp)} calls in one PID"
+            )
+        verified_htp_calls = len(actual_htp)
     weight_profile = manifest_weight_profile(manifest)
     if weight_profile == WEIGHT_PROFILE_ALL_FP16:
         transport_ready = (
@@ -1942,8 +2171,17 @@ def verify_device_log(
         (match.group(1), int(match.group(2)), int(match.group(3)), int(match.group(4)))
         for match in kv_matches
     ]
-    if actual_kv != expected_kv or any(int(match.group(5)) != pid for match in kv_matches):
-        raise RuntimeError("28-layer KV transition order/state differs")
+    if performance_mode:
+        if kv_matches:
+            raise RuntimeError(
+                "performance execution emitted granular KV_LAYER_COMMIT markers"
+            )
+    else:
+        if actual_kv != expected_kv or any(
+            int(match.group(5)) != pid for match in kv_matches
+        ):
+            raise RuntimeError("decoder KV transition order/state differs")
+        verified_kv_commits = len(actual_kv)
     actual_events = []
     for line in lines:
         htp_match = _HTP_RE.fullmatch(line)
@@ -1969,11 +2207,12 @@ def verify_device_log(
                     int(kv_match.group(4)),
                 )
             )
-    if actual_events != expected_event_stream(manifest):
+    if not performance_mode and actual_events != expected_event_stream(
+        manifest, chunk_limit=chunk_limit
+    ):
         raise RuntimeError("HTP and CPU KV events are not interleaved in decoder execution order")
 
     logits_matches = [match for line in lines if (match := _LOGITS_RE.fullmatch(line))]
-    expected_steps = execution_steps(manifest)
     actual_logits = [
         (match.group(1), int(match.group(2)), int(match.group(3)), int(match.group(4)))
         for match in logits_matches
@@ -1981,116 +2220,251 @@ def verify_device_log(
     expected_logits = [
         (step, rows, int(manifest["model"]["vocab_size"]), 1) for step, rows in expected_steps
     ]
-    if actual_logits != expected_logits or any(int(match.group(6)) != pid for match in logits_matches):
+    if performance_mode:
+        if logits_matches:
+            raise RuntimeError(
+                "performance execution emitted correctness FULL_MODEL_LOGITS markers"
+            )
+    elif actual_logits != expected_logits or any(
+        int(match.group(6)) != pid for match in logits_matches
+    ):
         raise RuntimeError("device logits markers differ in shape/finiteness/PID")
 
     chunk_report = None
+    chunk_canary_report = None
     if manifest_execution_profile(manifest) == EXECUTION_PROFILE_CHUNK_PPL_128:
         if expected_kv_mode not in ("fp16", "tq4-lm-wht"):
-            raise ValueError("chunk PPL log verification requires one explicit KV mode")
+            raise ValueError("chunk log verification requires one explicit KV mode")
         if not expected_output_dir or "/" in expected_output_dir:
-            raise ValueError("chunk PPL log verification requires one safe output directory")
-        mode_matches = [
-            match for line in lines if (match := _CHUNK_PPL_MODE_RE.fullmatch(line))
-        ]
-        expected_mode = (
-            EXECUTION_PROFILE_CHUNK_PPL_128,
-            CHUNK_PPL_ROWS,
-            CHUNK_PPL_CHUNKS,
-            CHUNK_PPL_INPUT_TOKENS,
-            CHUNK_PPL_TARGETS,
-            CHUNK_PPL_ROWS - 1,
-            pid,
-        )
-        actual_modes = [
-            (
-                match.group(1),
-                *(int(match.group(index)) for index in range(2, 8)),
+            raise ValueError("chunk log verification requires one safe output directory")
+        if chunk_limit is not None:
+            forbidden_ppl = any(
+                line.startswith(
+                    ("CHUNK_PPL_MODE ", "CHUNK_PPL_LOGITS ", "CHUNK_PPL_SUMMARY ")
+                )
+                for line in lines
             )
-            for match in mode_matches
-        ]
-        if actual_modes != [expected_mode]:
-            raise RuntimeError(f"chunk PPL mode marker differs: {actual_modes}")
-
-        chunk_matches = [
-            match
-            for line in lines
-            if (match := _CHUNK_PPL_LOGITS_RE.fullmatch(line))
-        ]
-        expected_chunk_logits = []
-        for index in range(CHUNK_PPL_CHUNKS):
-            position = index * CHUNK_PPL_ROWS
-            scored_rows = (
-                CHUNK_PPL_ROWS
-                if index + 1 < CHUNK_PPL_CHUNKS
-                else CHUNK_PPL_ROWS - 1
+            if forbidden_ppl:
+                raise RuntimeError(
+                    "bounded chunk diagnostic must not emit a chunk PPL marker"
+                )
+            mode_matches = [
+                match
+                for line in lines
+                if (match := _CHUNK_CANARY_MODE_RE.fullmatch(line))
+            ]
+            expected_mode = (
+                EXECUTION_PROFILE_CHUNK_PPL_128,
+                CHUNK_PPL_ROWS,
+                1,
+                CHUNK_PPL_ROWS,
+                CHUNK_PPL_ROWS - 1,
+                pid,
             )
-            expected_chunk_logits.append(
+            actual_modes = [
                 (
-                    f"chunk_{index:03d}",
-                    index,
-                    position,
+                    match.group(1),
+                    *(int(match.group(index)) for index in range(2, 7)),
+                )
+                for match in mode_matches
+            ]
+            if actual_modes != [expected_mode]:
+                raise RuntimeError(
+                    f"bounded chunk diagnostic mode marker differs: {actual_modes}"
+                )
+
+            logits_matches_canary = [
+                match
+                for line in lines
+                if (match := _CHUNK_CANARY_LOGITS_RE.fullmatch(line))
+            ]
+            actual_canary_logits = [
+                (
+                    match.group(1),
+                    *(int(match.group(index)) for index in range(2, 8)),
+                    match.group(8),
+                    match.group(9),
+                    int(match.group(10)),
+                )
+                for match in logits_matches_canary
+            ]
+            expected_canary_logits = [
+                (
+                    "chunk_000",
+                    0,
+                    0,
                     CHUNK_PPL_ROWS,
-                    scored_rows,
-                    position + 1,
-                    position + 1 + scored_rows,
-                    f"{expected_output_dir}/chunk_{index:03d}_logits.f32",
+                    CHUNK_PPL_ROWS - 1,
+                    1,
+                    CHUNK_PPL_ROWS,
+                    f"{expected_output_dir}/chunk_000_logits.f32",
                     expected_kv_mode,
                     pid,
                 )
-            )
-        actual_chunk_logits = [
-            (
-                match.group(1),
-                *(int(match.group(index)) for index in range(2, 8)),
-                match.group(8),
-                match.group(9),
-                int(match.group(10)),
-            )
-            for match in chunk_matches
-        ]
-        if actual_chunk_logits != expected_chunk_logits:
-            raise RuntimeError("chunk PPL scored-row/target/path markers differ")
-
-        summary_matches = [
-            match
-            for line in lines
-            if (match := _CHUNK_PPL_SUMMARY_RE.fullmatch(line))
-        ]
-        actual_summaries = [
-            (
-                *(int(match.group(index)) for index in range(1, 6)),
-                match.group(6),
-                int(match.group(7)),
-            )
-            for match in summary_matches
-        ]
-        expected_summary = (
-            CHUNK_PPL_CHUNKS,
-            CHUNK_PPL_INPUT_TOKENS,
-            CHUNK_PPL_TARGETS,
-            CHUNK_PPL_INPUT_TOKENS,
-            1,
-            expected_kv_mode,
-            pid,
-        )
-        if actual_summaries != [expected_summary]:
-            raise RuntimeError(f"chunk PPL summary marker differs: {actual_summaries}")
-        chunk_report = {
-            "profile": EXECUTION_PROFILE_CHUNK_PPL_128,
-            "kv_mode": expected_kv_mode,
-            "chunk_size": CHUNK_PPL_ROWS,
-            "chunks": CHUNK_PPL_CHUNKS,
-            "input_tokens": CHUNK_PPL_INPUT_TOKENS,
-            "target_count": CHUNK_PPL_TARGETS,
-            "scored_rows": [
-                CHUNK_PPL_ROWS
-                for _ in range(CHUNK_PPL_CHUNKS - 1)
             ]
-            + [CHUNK_PPL_ROWS - 1],
-        }
+            if actual_canary_logits != expected_canary_logits:
+                raise RuntimeError(
+                    "bounded chunk diagnostic row/target/path marker differs"
+                )
+
+            summary_matches = [
+                match
+                for line in lines
+                if (match := _CHUNK_CANARY_SUMMARY_RE.fullmatch(line))
+            ]
+            actual_summaries = [
+                (
+                    *(int(match.group(index)) for index in range(1, 6)),
+                    match.group(6),
+                    int(match.group(7)),
+                )
+                for match in summary_matches
+            ]
+            expected_summary = (
+                1,
+                CHUNK_PPL_ROWS,
+                CHUNK_PPL_ROWS - 1,
+                CHUNK_PPL_ROWS,
+                1,
+                expected_kv_mode,
+                pid,
+            )
+            if actual_summaries != [expected_summary]:
+                raise RuntimeError(
+                    f"bounded chunk diagnostic summary differs: {actual_summaries}"
+                )
+            chunk_canary_report = {
+                "profile": "chunk_canary_1",
+                "source_profile": EXECUTION_PROFILE_CHUNK_PPL_128,
+                "kv_mode": expected_kv_mode,
+                "chunk_size": CHUNK_PPL_ROWS,
+                "chunk_limit": 1,
+                "input_tokens": CHUNK_PPL_ROWS,
+                "diagnostic_target_count": CHUNK_PPL_ROWS - 1,
+                "ppl_eligible": False,
+            }
+        else:
+            if any(
+                line.startswith(
+                    (
+                        "CHUNK_CANARY_MODE ",
+                        "CHUNK_CANARY_LOGITS ",
+                        "CHUNK_CANARY_SUMMARY ",
+                    )
+                )
+                for line in lines
+            ):
+                raise RuntimeError("full chunk PPL run emitted a canary marker")
+            mode_matches = [
+                match for line in lines if (match := _CHUNK_PPL_MODE_RE.fullmatch(line))
+            ]
+            expected_mode = (
+                EXECUTION_PROFILE_CHUNK_PPL_128,
+                CHUNK_PPL_ROWS,
+                CHUNK_PPL_CHUNKS,
+                CHUNK_PPL_INPUT_TOKENS,
+                CHUNK_PPL_TARGETS,
+                CHUNK_PPL_ROWS - 1,
+                pid,
+            )
+            actual_modes = [
+                (
+                    match.group(1),
+                    *(int(match.group(index)) for index in range(2, 8)),
+                )
+                for match in mode_matches
+            ]
+            if actual_modes != [expected_mode]:
+                raise RuntimeError(f"chunk PPL mode marker differs: {actual_modes}")
+
+            chunk_matches = [
+                match
+                for line in lines
+                if (match := _CHUNK_PPL_LOGITS_RE.fullmatch(line))
+            ]
+            expected_chunk_logits = []
+            for index in range(CHUNK_PPL_CHUNKS):
+                position = index * CHUNK_PPL_ROWS
+                scored_rows = (
+                    CHUNK_PPL_ROWS
+                    if index + 1 < CHUNK_PPL_CHUNKS
+                    else CHUNK_PPL_ROWS - 1
+                )
+                expected_chunk_logits.append(
+                    (
+                        f"chunk_{index:03d}",
+                        index,
+                        position,
+                        CHUNK_PPL_ROWS,
+                        scored_rows,
+                        position + 1,
+                        position + 1 + scored_rows,
+                        f"{expected_output_dir}/chunk_{index:03d}_logits.f32",
+                        expected_kv_mode,
+                        pid,
+                    )
+                )
+            actual_chunk_logits = [
+                (
+                    match.group(1),
+                    *(int(match.group(index)) for index in range(2, 8)),
+                    match.group(8),
+                    match.group(9),
+                    int(match.group(10)),
+                )
+                for match in chunk_matches
+            ]
+            if actual_chunk_logits != expected_chunk_logits:
+                raise RuntimeError("chunk PPL scored-row/target/path markers differ")
+
+            summary_matches = [
+                match
+                for line in lines
+                if (match := _CHUNK_PPL_SUMMARY_RE.fullmatch(line))
+            ]
+            actual_summaries = [
+                (
+                    *(int(match.group(index)) for index in range(1, 6)),
+                    match.group(6),
+                    int(match.group(7)),
+                )
+                for match in summary_matches
+            ]
+            expected_summary = (
+                CHUNK_PPL_CHUNKS,
+                CHUNK_PPL_INPUT_TOKENS,
+                CHUNK_PPL_TARGETS,
+                CHUNK_PPL_INPUT_TOKENS,
+                1,
+                expected_kv_mode,
+                pid,
+            )
+            if actual_summaries != [expected_summary]:
+                raise RuntimeError(f"chunk PPL summary marker differs: {actual_summaries}")
+            chunk_report = {
+                "profile": EXECUTION_PROFILE_CHUNK_PPL_128,
+                "kv_mode": expected_kv_mode,
+                "chunk_size": CHUNK_PPL_ROWS,
+                "chunks": CHUNK_PPL_CHUNKS,
+                "input_tokens": CHUNK_PPL_INPUT_TOKENS,
+                "target_count": CHUNK_PPL_TARGETS,
+                "scored_rows": [
+                    CHUNK_PPL_ROWS
+                    for _ in range(CHUNK_PPL_CHUNKS - 1)
+                ]
+                + [CHUNK_PPL_ROWS - 1],
+            }
     elif any(
-        line.startswith(("CHUNK_PPL_MODE ", "CHUNK_PPL_LOGITS ", "CHUNK_PPL_SUMMARY "))
+        line.startswith(
+            (
+                "CHUNK_PPL_MODE ",
+                "CHUNK_PPL_LOGITS ",
+                "CHUNK_PPL_SUMMARY ",
+                "CHUNK_CANARY_MODE ",
+                "CHUNK_CANARY_LOGITS ",
+                "CHUNK_CANARY_SUMMARY ",
+            )
+        )
         for line in lines
     ):
         raise RuntimeError("legacy Phase-5 execution emitted an unexpected chunk PPL marker")
@@ -2102,8 +2476,14 @@ def verify_device_log(
         "file_backed_context_mmaps": len(mmap_matches),
         "persistent_context_configs": len(config_matches),
         "graphs_resident": graph_count,
-        "htp_calls": len(htp_matches),
-        "kv_commits": len(kv_matches),
+        "htp_calls": verified_htp_calls,
+        "kv_commits": verified_kv_commits,
+        "performance": performance_mode,
+        "execution_evidence": (
+            "phase7_step_aggregate" if performance_mode else "granular_markers"
+        ),
+        "htp_graph_markers": len(htp_matches),
+        "kv_commit_markers": len(kv_matches),
         "logits_steps": [match.group(1) for match in logits_matches],
         "a16_saturation": {
             "input_low": 0,
@@ -2115,6 +2495,8 @@ def verify_device_log(
     }
     if chunk_report is not None:
         result["chunk_ppl"] = chunk_report
+    if chunk_canary_report is not None:
+        result["chunk_canary"] = chunk_canary_report
     return result
 
 
@@ -2124,10 +2506,13 @@ def verify_pulled_outputs(
     cache_path: str | Path,
     *,
     kv_mode: str,
+    kv_capacity: str = "plan",
+    chunk_limit: int | None = None,
 ) -> dict[str, object]:
     output_dir = Path(output_dir)
     vocab = int(manifest["model"]["vocab_size"])
-    steps = execution_steps(manifest)
+    _validate_chunk_limit(manifest, chunk_limit)
+    steps = execution_steps(manifest, chunk_limit=chunk_limit)
     outputs = {}
     for step, rows in steps:
         path = output_dir / f"{step}_logits.f32"
@@ -2147,7 +2532,7 @@ def verify_pulled_outputs(
                 "sha256": sha256_file(path),
             }
         )
-    expected_tokens = execution_input_tokens(manifest)
+    expected_tokens = execution_input_tokens(manifest, chunk_limit=chunk_limit)
     if kv_mode == "fp16":
         # Import lazily: correctness owns the production F16KVD1 parser and
         # imports these full-model contracts itself.
@@ -2157,14 +2542,39 @@ def verify_pulled_outputs(
             cache_path,
             manifest["device_kv_interface"],
             expected_tokens=expected_tokens,
+            # A bounded chunk canary commits fewer tokens but deliberately
+            # keeps the production schedule-sized allocation so the same
+            # persistent plane handles/model geometry are exercised.
+            expected_capacity=execution_input_tokens(manifest),
         )
     elif kv_mode == "tq4-lm-wht":
-        cache = inspect_device_kv_cache(cache_path, manifest["device_kv_interface"])
+        cache = inspect_device_kv_cache(
+            cache_path,
+            runtime_kv_interface(
+                manifest, kv_mode=kv_mode, kv_capacity=kv_capacity
+            ),
+        )
     else:
         raise ValueError(f"unsupported pulled-output KV mode: {kv_mode}")
     if cache["sequence_lengths"] != [expected_tokens] * int(manifest["model"]["num_hidden_layers"]):
         raise ValueError("not every device KV layer reached the final sequence length")
     cache_path = Path(cache_path)
+    if chunk_limit is not None:
+        expected_inventory = {
+            *(f"{step}_logits.f32" for step, _rows in steps),
+            cache_path.name,
+        }
+        actual_inventory = {
+            path.relative_to(output_dir).as_posix()
+            for path in output_dir.rglob("*")
+            if path.is_file()
+        }
+        if actual_inventory != expected_inventory:
+            raise ValueError(
+                "bounded chunk diagnostic output inventory differs: "
+                f"actual={sorted(actual_inventory)} "
+                f"expected={sorted(expected_inventory)}"
+            )
     return {
         "outputs": outputs,
         "cache": cache,
@@ -2237,11 +2647,6 @@ def optional_stage_files() -> set[str]:
     """
 
     return {
-        # The CDSP resolves an op-package skel relative to the process working
-        # directory, and the device script runs the runner from the stage root.
-        # Staging the skel only under kv_append/ makes QnnContext_create fail
-        # with 4007, so it lives at the root beside libQnnHtpV81Skel.so.
-        "libOpPkgExample_v81skel.so",
         "kv_append/libOpPkgExample_arm.so",
         "kv_append/libOpPkgExample_v81skel.so",
         "kv_append/libqnn_tqkv_decode.so",
@@ -2255,6 +2660,35 @@ def optional_stage_files() -> set[str]:
     }
 
 
+def optional_shared_htp_stage_files() -> set[str]:
+    """Files shared by append and attention adapters in the process cwd."""
+
+    return {"libOpPkgExample_v81skel.so"}
+
+
+def optional_attention_stage_files() -> set[str]:
+    """Stage artifacts required only by ``--attention-backend htp``.
+
+    Models are row-shape specific and model-geometry specific.  A stage is
+    therefore allowed to carry either the default M=16/M=1 pair or the
+    chunk-PPL M=128 pair, but never a partial encoding pair.  The stage command
+    selects the exact pair for its manifest and copies them under these stable
+    runtime names.
+    """
+
+    return {
+        "kv_attention/phase4_attention_build_receipt.json",
+        "kv_attention/libOpPkgExample_arm.so",
+        "kv_attention/libOpPkgExample_v81skel.so",
+        "kv_attention/libqnn_tqattn_fp16_decode.so",
+        "kv_attention/libqnn_tqattn_fp16_prefill_r16.so",
+        "kv_attention/libqnn_tqattn_fp16_prefill_r128.so",
+        "kv_attention/libqnn_tqattn_tq4_decode.so",
+        "kv_attention/libqnn_tqattn_tq4_prefill_r16.so",
+        "kv_attention/libqnn_tqattn_tq4_prefill_r128.so",
+    }
+
+
 def assert_minimal_stage(
     paths: Iterable[str],
     *,
@@ -2263,17 +2697,26 @@ def assert_minimal_stage(
 ) -> None:
     actual = {str(value) for value in paths}
     allowed = expected_stage_files(num_layers)
-    optional = optional_stage_files()
+    optional_groups = (optional_stage_files(), optional_attention_stage_files())
+    shared = optional_shared_htp_stage_files()
+    optional = set().union(*optional_groups, shared)
     unexpected = sorted(actual - allowed - optional)
     if unexpected:
         raise ValueError(f"forbidden non-runtime artifact in Phase-5 stage: {unexpected}")
-    present_optional = actual & optional
-    if present_optional and present_optional != optional:
-        missing_optional = sorted(optional - actual)
-        raise ValueError(
-            "Phase-5 stage carries a partial HTP KV-append adapter; "
-            f"missing={missing_optional}"
-        )
+    labels = ("KV-append", "decode-attention")
+    for label, group in zip(labels, optional_groups):
+        present_optional = actual & group
+        if present_optional and present_optional != group:
+            missing_optional = sorted(group - actual)
+            raise ValueError(
+                f"Phase-5 stage carries a partial HTP {label} adapter; "
+                f"missing={missing_optional}"
+            )
+    any_adapter = any(actual & group for group in optional_groups)
+    if any_adapter and not shared.issubset(actual):
+        raise ValueError("HTP adapter stage is missing the process-cwd V81 package")
+    if (actual & shared) and not any_adapter:
+        raise ValueError("stage carries an orphan process-cwd HTP op package")
     if require_complete and actual - optional != allowed:
         missing = sorted(allowed - actual)
         raise ValueError(f"Phase-5 stage is incomplete; missing={missing}")

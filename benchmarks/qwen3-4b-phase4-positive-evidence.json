@@ -1,0 +1,823 @@
+{
+  "archives": {
+    "attention_build_receipt": {
+      "encoding": "gzip",
+      "raw_bytes": 2551,
+      "raw_sha256": "f27525360a168d7d3ccc32905109d19c37db5d986702a65adedfc8e124e6d0ec",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/attention_build_receipt.json.gz",
+      "stored_bytes": 1295,
+      "stored_sha256": "4b6e138bce0de2f9e840edec58c97a65a4308f3a528322bd1f17c05b1c5b7e9b"
+    },
+    "fp16_cpu_metrics": {
+      "encoding": "gzip",
+      "raw_bytes": 48018,
+      "raw_sha256": "4bbd5fcf3bb88f4ba2764f773908b70cb69b7f3c94614f58bb8769942a38739e",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_cpu_metrics.json.gz",
+      "stored_bytes": 17132,
+      "stored_sha256": "28a716f2908b4eeb738b593737b142bf5f942b4d678891cd8e028f9712e15bf1"
+    },
+    "fp16_cpu_nll_trace": {
+      "encoding": "gzip",
+      "raw_bytes": 4092,
+      "raw_sha256": "d7cc143fcb984ae9cf5644cbbfb85fb8ee9961d85933967ed2f80b2316811137",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_cpu_nll_trace.f32.gz",
+      "stored_bytes": 3765,
+      "stored_sha256": "d05cda650107a0c712877f8511212afdd6089266fc2cae0eb2f0eda0fb5b5a6e"
+    },
+    "fp16_cpu_packed_online_metrics": {
+      "encoding": "gzip",
+      "raw_bytes": 48036,
+      "raw_sha256": "d2ed6fcf3c297ca959adf1431e9ae3e1ecaee6fdee6a37a3f70cd6ffaf10c57c",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_cpu_packed_online_metrics.json.gz",
+      "stored_bytes": 17139,
+      "stored_sha256": "30d9dc4dfc374d6cdecf4ba9d2a221fadd099171b604f5c417606b9a455529cd"
+    },
+    "fp16_cpu_packed_online_nll_trace": {
+      "encoding": "gzip",
+      "raw_bytes": 4092,
+      "raw_sha256": "ef68fd4a7f5d74139d7ec7cc989e829f185d8151934dd4143054f5149efc6ba0",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_cpu_packed_online_nll_trace.f32.gz",
+      "stored_bytes": 3752,
+      "stored_sha256": "598131afdf29c4f206f8dbdf1402355aa94644c9061b323b011ee88cd725e729"
+    },
+    "fp16_cpu_packed_online_runner_log": {
+      "encoding": "gzip",
+      "raw_bytes": 460392,
+      "raw_sha256": "387dbe8252bf59564c4e89d0b4e5e89414f82267c89956088a25056765c37f61",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_cpu_packed_online_runner_log.log.gz",
+      "stored_bytes": 43404,
+      "stored_sha256": "3f09008da149a2ec22288208a0396ccc2f18a6307da7a412405e957945dbb914"
+    },
+    "fp16_cpu_runner_log": {
+      "encoding": "gzip",
+      "raw_bytes": 460253,
+      "raw_sha256": "73148505dde853c41980b03f9e256dc1c12f2525d36429dabe702570659b725c",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_cpu_runner_log.log.gz",
+      "stored_bytes": 43379,
+      "stored_sha256": "52339cbf0cb85851a6969b4703861f51da37b29f3d1612c9898fc325ad21cdfd"
+    },
+    "fp16_htp_metrics": {
+      "encoding": "gzip",
+      "raw_bytes": 49426,
+      "raw_sha256": "6885e508345ad08527358f4b2d54240d38547f26a2e0f0d9852ff955fc3d024a",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_htp_metrics.json.gz",
+      "stored_bytes": 17554,
+      "stored_sha256": "3091fcd57e87b1ec108caa4356a23f49485f8fec180c61c56e02c306d6ff973b"
+    },
+    "fp16_htp_nll_trace": {
+      "encoding": "gzip",
+      "raw_bytes": 4092,
+      "raw_sha256": "6131452b6b052d1d52b0a35952dcd8c5fe47bfbe61da5c9c8197ee30192b9658",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_htp_nll_trace.f32.gz",
+      "stored_bytes": 3758,
+      "stored_sha256": "685187bfbcfdf35c72797bd7ee1d831e78bb65fe6064235babd24dcd3a36dd08"
+    },
+    "fp16_htp_runner_log": {
+      "encoding": "gzip",
+      "raw_bytes": 510557,
+      "raw_sha256": "ba71482ed6d3d6909fa22de913d6cc3289c9e13e58d5863a26d42c2f8ee17889",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/fp16_htp_runner_log.log.gz",
+      "stored_bytes": 43988,
+      "stored_sha256": "1e135b8564a5ad48cb7353198399a9b8f3b148ecb4aab29e7904b8e6948c8da2"
+    },
+    "full_model_plan": {
+      "encoding": "gzip",
+      "raw_bytes": 182609,
+      "raw_sha256": "7a65777ffca73e503ee98267bfdba7b1b959b1fb82251dce81186c15dcaa10a1",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/full_model_plan.plan.gz",
+      "stored_bytes": 13085,
+      "stored_sha256": "bb2c273813e88f7c4b86856468415bd5c8251a6385b1c96934be73bff9eb00cc"
+    },
+    "model_manifest": {
+      "encoding": "gzip",
+      "raw_bytes": 716826,
+      "raw_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/model_manifest.json.gz",
+      "stored_bytes": 74778,
+      "stored_sha256": "ea37a135c1848ada756a8d1b02066141db5535dca1f84fbfecbc821dbf7e1f6d"
+    },
+    "stage_provenance": {
+      "encoding": "gzip",
+      "raw_bytes": 39714,
+      "raw_sha256": "abb8085384b2111ee10cdef61de2bae1ef30104e260e357214122581072e7a2c",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/stage_provenance.json.gz",
+      "stored_bytes": 14960,
+      "stored_sha256": "5ddafb867deeaef57aa2454ddbd6bfd3cc048fc1764d3fde75957a9345352b78"
+    },
+    "tq4_cpu_metrics": {
+      "encoding": "gzip",
+      "raw_bytes": 47997,
+      "raw_sha256": "f26704c89bc2f195e90b4260ea920857db15d7f910c01e7847d0f3ec3bdf99ed",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_cpu_metrics.json.gz",
+      "stored_bytes": 17114,
+      "stored_sha256": "ec4f51f09a42a3a29ee75b343d6f1b8ec4b505926d3d8b853ac42ec0e68d0a74"
+    },
+    "tq4_cpu_nll_trace": {
+      "encoding": "gzip",
+      "raw_bytes": 4092,
+      "raw_sha256": "caa832f8bcfb7e2da6d6d235277ca7d4089ed81150fb60f21049a8bbdf3d7574",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_cpu_nll_trace.f32.gz",
+      "stored_bytes": 3818,
+      "stored_sha256": "9f1bf8bbd2e71f567b05532df99fa6877c014780babd30e943256e9398f2dc9f"
+    },
+    "tq4_cpu_packed_online_metrics": {
+      "encoding": "gzip",
+      "raw_bytes": 48015,
+      "raw_sha256": "48381976b7f18f56dc85f8b6020a9f0298b30905609c2204fab540ef7c87c866",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_cpu_packed_online_metrics.json.gz",
+      "stored_bytes": 17121,
+      "stored_sha256": "96ccb9bfefaefd5b0c50ff71839d23f571f1f7450d39708bcdde09246a483a6c"
+    },
+    "tq4_cpu_packed_online_nll_trace": {
+      "encoding": "gzip",
+      "raw_bytes": 4092,
+      "raw_sha256": "43c1bb8159c5f23e5aabd09dd474bee8aed79740845b18c83f240fc91e37d823",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_cpu_packed_online_nll_trace.f32.gz",
+      "stored_bytes": 3809,
+      "stored_sha256": "86c812e526aa3a3e92080d0b183584d79199e87091be1d7114d24a779b936115"
+    },
+    "tq4_cpu_packed_online_runner_log": {
+      "encoding": "gzip",
+      "raw_bytes": 462086,
+      "raw_sha256": "6c5d1cec1ec66046fa826133b0b84d59608012227eec3c7309259fa86177cf82",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_cpu_packed_online_runner_log.log.gz",
+      "stored_bytes": 43504,
+      "stored_sha256": "18d8dcaf4d5e3aeb3728f17239d49e184a0b373f467df755e65731b451e2a0fd"
+    },
+    "tq4_cpu_runner_log": {
+      "encoding": "gzip",
+      "raw_bytes": 461957,
+      "raw_sha256": "a602a98b918878aee34cb412c77e3e130db0263efa13e0b527490250d3d54a08",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_cpu_runner_log.log.gz",
+      "stored_bytes": 43327,
+      "stored_sha256": "a37ef47555a37fecd167ba0d3c97a1f3011044d40fdae26be846c8cb0d85b087"
+    },
+    "tq4_htp_metrics": {
+      "encoding": "gzip",
+      "raw_bytes": 49407,
+      "raw_sha256": "ea3f40646254c47fe4bc0cba2ebe80891f48ce41fb8b2b26f6b7e55699b78953",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_htp_metrics.json.gz",
+      "stored_bytes": 17531,
+      "stored_sha256": "b4fa3c5dcde2b724e422635d7141a5d38e761ca2f9fb89fe3e16b2984f8cf156"
+    },
+    "tq4_htp_nll_trace": {
+      "encoding": "gzip",
+      "raw_bytes": 4092,
+      "raw_sha256": "c3637fd14b7041b202e9027909010ef57ea84173b0824c74ff142a81d7f24ec4",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_htp_nll_trace.f32.gz",
+      "stored_bytes": 3766,
+      "stored_sha256": "3d9621394c7a2370e63f49519eca5a9603e86d7b3af91f182270a378ee6d834d"
+    },
+    "tq4_htp_runner_log": {
+      "encoding": "gzip",
+      "raw_bytes": 512252,
+      "raw_sha256": "f53a8a92245ebe75589a58eda6923da6349bb6720a97b0480c5ff0fdeb193c67",
+      "repo_path": "benchmarks/evidence/qwen3-4b-phase4-positive-v2/tq4_htp_runner_log.log.gz",
+      "stored_bytes": 43989,
+      "stored_sha256": "3ae019af62ed5d476e79d4cdecb0badff0ef23aa9db0253fb69fad3639678887"
+    }
+  },
+  "capture_contract": {
+    "logits": "not copied; external path, byte count, shape, and SHA-256 only",
+    "nll_traces": "six lossless 1,023-target FLOAT32_LE audit traces plus eight canonical FP32 chunk sums; published PPL is independently recomputed from the chunk sums without changing scorer semantics",
+    "overwrite": "forbidden",
+    "raw_evidence": "lossless deterministic gzip; verified after decompression",
+    "summary_fields_rederived": [
+      "results.fp16.cpu_attention.perplexity",
+      "results.fp16.cpu_attention.summed_nll_fp32",
+      "results.fp16.htp_attention.perplexity",
+      "results.fp16.htp_attention.summed_nll_fp32",
+      "results.fp16.htp_attention.relative_ppl_change_vs_cpu_packed_online_percent",
+      "results.fp16.htp_attention.persistent_attention_registrations",
+      "results.fp16.correctness.worst_relative_rms",
+      "results.fp16.correctness.minimum_cosine",
+      "results.fp16.correctness.worst_normalized_max_abs",
+      "results.fp16.correctness.argmax_rate",
+      "results.fp16.correctness.passed",
+      "results.fp16.same_invocation_shadow.calls",
+      "results.fp16.same_invocation_shadow.worst_relative_rms",
+      "results.fp16.same_invocation_shadow.minimum_cosine",
+      "results.fp16.same_invocation_shadow.worst_normalized_max_abs",
+      "results.fp16.same_invocation_shadow.passed",
+      "results.tq4_lm_wht.cpu_attention.perplexity",
+      "results.tq4_lm_wht.cpu_attention.summed_nll_fp32",
+      "results.tq4_lm_wht.htp_attention.perplexity",
+      "results.tq4_lm_wht.htp_attention.summed_nll_fp32",
+      "results.tq4_lm_wht.htp_attention.relative_ppl_change_vs_cpu_packed_online_percent",
+      "results.tq4_lm_wht.htp_attention.persistent_attention_registrations",
+      "results.tq4_lm_wht.correctness.worst_relative_rms",
+      "results.tq4_lm_wht.correctness.minimum_cosine",
+      "results.tq4_lm_wht.correctness.worst_normalized_max_abs",
+      "results.tq4_lm_wht.correctness.argmax_rate",
+      "results.tq4_lm_wht.correctness.passed",
+      "results.tq4_lm_wht.same_invocation_shadow.calls",
+      "results.tq4_lm_wht.same_invocation_shadow.worst_relative_rms",
+      "results.tq4_lm_wht.same_invocation_shadow.minimum_cosine",
+      "results.tq4_lm_wht.same_invocation_shadow.worst_normalized_max_abs",
+      "results.tq4_lm_wht.same_invocation_shadow.passed",
+      "results.fp16.cpu_packed_online_attention.perplexity",
+      "results.fp16.cpu_packed_online_attention.summed_nll_fp32",
+      "results.fp16.cpu_packed_online_attention.relative_ppl_change_vs_cpu_two_pass_percent",
+      "results.fp16.htp_attention.relative_ppl_change_vs_cpu_two_pass_percent",
+      "results.fp16.recurrence_plus_backend_diagnostic.worst_relative_rms",
+      "results.fp16.recurrence_plus_backend_diagnostic.minimum_cosine",
+      "results.fp16.recurrence_plus_backend_diagnostic.worst_normalized_max_abs",
+      "results.fp16.recurrence_plus_backend_diagnostic.argmax_rate",
+      "results.fp16.recurrence_plus_backend_diagnostic.passed",
+      "results.tq4_lm_wht.cpu_packed_online_attention.perplexity",
+      "results.tq4_lm_wht.cpu_packed_online_attention.summed_nll_fp32",
+      "results.tq4_lm_wht.cpu_packed_online_attention.relative_ppl_change_vs_cpu_two_pass_percent",
+      "results.tq4_lm_wht.htp_attention.relative_ppl_change_vs_cpu_two_pass_percent",
+      "results.tq4_lm_wht.recurrence_plus_backend_diagnostic.worst_relative_rms",
+      "results.tq4_lm_wht.recurrence_plus_backend_diagnostic.minimum_cosine",
+      "results.tq4_lm_wht.recurrence_plus_backend_diagnostic.worst_normalized_max_abs",
+      "results.tq4_lm_wht.recurrence_plus_backend_diagnostic.argmax_rate",
+      "results.tq4_lm_wht.recurrence_plus_backend_diagnostic.passed",
+      "results.quantization_quality.cpu_two_pass_tq4_ppl_increase_vs_fp16_percent",
+      "results.quantization_quality.cpu_packed_online_tq4_ppl_increase_vs_fp16_percent",
+      "results.quantization_quality.htp_packed_online_tq4_ppl_increase_vs_fp16_percent"
+    ]
+  },
+  "logits": {
+    "fp16_cpu": [
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_000_logits.f32",
+        "scored_rows": 128,
+        "sha256": "4806f1c245ff6f0ea7c539f20601504d347fa1d46983bf576fdc7b9ef221e1aa",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_001_logits.f32",
+        "scored_rows": 128,
+        "sha256": "5a60a973f23151e034d4aac3f280e9221a0c9b67204a0abf3cddf44168b884a7",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_002_logits.f32",
+        "scored_rows": 128,
+        "sha256": "1b44de1600f702f4aed8e448f532688db3419f93edb3aa0720740f22b09bd549",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_003_logits.f32",
+        "scored_rows": 128,
+        "sha256": "0411c2e7bafdec38c1aec4cbf460574ad1508178bf7deb77798a718c9bf58a3a",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_004_logits.f32",
+        "scored_rows": 128,
+        "sha256": "3796165b01dc852c9d95e66edbee92d5e10dc2c13d152c1f9bc5577dedaa452e",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_005_logits.f32",
+        "scored_rows": 128,
+        "sha256": "646e2c47a3d5bf30d83c7d25439a9cdaaa7085e993ee52088ca4db61fbb47060",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_006_logits.f32",
+        "scored_rows": 128,
+        "sha256": "9c9d01ce4c6e8b15c7004b228a4d852aa25300ab0501afbab240d84101b0ed89",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_attention_rpcmem/chunk_007_logits.f32",
+        "scored_rows": 127,
+        "sha256": "08a9242e0ee692ce244390164350ca067eb1e0866ab60ba16793433fc9e24535",
+        "shape": [
+          128,
+          151936
+        ]
+      }
+    ],
+    "fp16_cpu_packed_online": [
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_000_logits.f32",
+        "scored_rows": 128,
+        "sha256": "0656c08273980c9129e2297ffd944500a41a1843b507dcc2389be2ef54b6f277",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_001_logits.f32",
+        "scored_rows": 128,
+        "sha256": "223bd4a90165a2ace80f5a7820b219086f7ee73eab7ea53a7f8b1fd19c185b22",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_002_logits.f32",
+        "scored_rows": 128,
+        "sha256": "2644b0218a8a58eba3295747239707a2ee5b2d99423901dcc1e2d394ecedaa63",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_003_logits.f32",
+        "scored_rows": 128,
+        "sha256": "91a6631c8002469657cc686cd1b2e071303ee74a3a73febb57ce407cec71c4ac",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_004_logits.f32",
+        "scored_rows": 128,
+        "sha256": "1b74e3ca69db4a310e554a62cc9e6e371e46fd94a67c9443d92ae0b280510796",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_005_logits.f32",
+        "scored_rows": 128,
+        "sha256": "47fe4ee89eb2a47ad3f9cda720ad5fdd28fe9868f8541588bb538f857f6596c3",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_006_logits.f32",
+        "scored_rows": 128,
+        "sha256": "72eaab9c913687e20f1872fcd4a06265b65340dcfc9601049d0c953a9bffda7f",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.cpu_packed_online.rpcmem/chunk_007_logits.f32",
+        "scored_rows": 127,
+        "sha256": "49fc3f222c18eb1693544add1db8d1bd443099ec22f63e5672bfc6ca68f45088",
+        "shape": [
+          128,
+          151936
+        ]
+      }
+    ],
+    "fp16_htp": [
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_000_logits.f32",
+        "scored_rows": 128,
+        "sha256": "05f6208298e61b77437ff67df863324d8be7f6bce6047e15521eaee36fad4deb",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_001_logits.f32",
+        "scored_rows": 128,
+        "sha256": "89d64b850f5d80094fd427fdb9e745a703130a34604a1f621c8bb9e2776959f9",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_002_logits.f32",
+        "scored_rows": 128,
+        "sha256": "2353fe45127d40cc87a785d12cf3be330c284a95347c92f3d9fd559176250f7a",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_003_logits.f32",
+        "scored_rows": 128,
+        "sha256": "a0ab1ac9de6150496e1b7247250ad80ffcf6852be4be841dae9afd0d50ef56bb",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_004_logits.f32",
+        "scored_rows": 128,
+        "sha256": "5a0e7244e0015bcb473da22d101d0768938dd4baa1dbfc09ba13d015d2435bf4",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_005_logits.f32",
+        "scored_rows": 128,
+        "sha256": "d6255b516dc3f624d5acaa38ae7fc4c657ad5aee509d3b12e0fad2789592d64b",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_006_logits.f32",
+        "scored_rows": 128,
+        "sha256": "8914d3d9c1df07df3d395151324f8fccba17aaa37fe54fa9ebdf4eba42ffbbdc",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-fp16.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_007_logits.f32",
+        "scored_rows": 127,
+        "sha256": "f3e6990b0dac20641b16888d444828613441efac2f1140a281d7907154c8d03c",
+        "shape": [
+          128,
+          151936
+        ]
+      }
+    ],
+    "tq4_cpu": [
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_000_logits.f32",
+        "scored_rows": 128,
+        "sha256": "dd527214201a29741df68c5a0bb95c0cb6c8e6abdcfc247c2c0f120b5abb2e95",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_001_logits.f32",
+        "scored_rows": 128,
+        "sha256": "197342e544de57f54ce22af100e07fabd9f6becb1288d15f25822e58c9150b86",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_002_logits.f32",
+        "scored_rows": 128,
+        "sha256": "d87dc7e843e98599f57fc10330bdf4552f0c39edd0f9d3a594bb7579635fa8b8",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_003_logits.f32",
+        "scored_rows": 128,
+        "sha256": "5a08b41364ce1ded726a2f09c1c0364815d35e386cf65c5d3ef6c930aee6da57",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_004_logits.f32",
+        "scored_rows": 128,
+        "sha256": "3dbd0e3eff85a60ac7380fe614fbefda8d804a417c406911a3b42f7605160f0a",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_005_logits.f32",
+        "scored_rows": 128,
+        "sha256": "49737f0a9dac25194d2ad2a4d39bc0373cef5bfb64b9d55beb609e7e169d68d9",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_006_logits.f32",
+        "scored_rows": 128,
+        "sha256": "ab1c751ce57dbd7592a7f753373fb3bb404b9e7d390bf2f72be7f6b31f0de25d",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_attention_rpcmem/chunk_007_logits.f32",
+        "scored_rows": 127,
+        "sha256": "f8581886ee48216502b16e69235b668858ada0ce74abbc7eb7160b0abba91710",
+        "shape": [
+          128,
+          151936
+        ]
+      }
+    ],
+    "tq4_cpu_packed_online": [
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_000_logits.f32",
+        "scored_rows": 128,
+        "sha256": "d64ca08471becaa475e27206390cac01474a85b11206a7a27f860ce7af8e70e3",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_001_logits.f32",
+        "scored_rows": 128,
+        "sha256": "f46821db52d160b360846c8f47fafb88be7509e56ff08a94f77e1d2b9ce23193",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_002_logits.f32",
+        "scored_rows": 128,
+        "sha256": "545d4a34f06c01f8d98f16448a97a0c8f801a93278a918122e1abd1b5b1444f5",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_003_logits.f32",
+        "scored_rows": 128,
+        "sha256": "bb7b8953aab9239095aa9bcb67456de8dc6b842b9505920a628f42e8cd227cc8",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_004_logits.f32",
+        "scored_rows": 128,
+        "sha256": "641401b6af57c453ce2a1f9b210e930af217ad697ead17e074bcdc28d943fe8a",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_005_logits.f32",
+        "scored_rows": 128,
+        "sha256": "5a72912fc4e8089073e3bbeb4b4a25d65afee330e915db5efb7b1c085c38de39",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_006_logits.f32",
+        "scored_rows": 128,
+        "sha256": "b364494f9a655190faa700ec70d4bd761fb70a57b1eca885226bbed0864fef8e",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.cpu_packed_online.rpcmem/chunk_007_logits.f32",
+        "scored_rows": 127,
+        "sha256": "e05d5cec98829b9acc0ee10de8b919d8ccc33bf05dadb054bb4c3f4caa3dbe5a",
+        "shape": [
+          128,
+          151936
+        ]
+      }
+    ],
+    "tq4_htp": [
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_000_logits.f32",
+        "scored_rows": 128,
+        "sha256": "521e268719185be81e4634f031022047ea4d1b0dcd0d91fd02a4b3f8e8ab1a1e",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_001_logits.f32",
+        "scored_rows": 128,
+        "sha256": "8ab5bcd1991a21dbef1e63d44a08c64bce3831ab7c7f209660f2cde597755be8",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_002_logits.f32",
+        "scored_rows": 128,
+        "sha256": "d65f14766742b63c4caefec623ec8c9e02a23b592712504eda23ac81566009a6",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_003_logits.f32",
+        "scored_rows": 128,
+        "sha256": "2f5ad2c64ce4c0d461325dd8067cb733e812b27d0c3d7274d5ffee534b67cf5a",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_004_logits.f32",
+        "scored_rows": 128,
+        "sha256": "dc5b730c7ad3cd75518bfaf3ada1d4ea98b85a1c82255c256625d63877a3d5fc",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_005_logits.f32",
+        "scored_rows": 128,
+        "sha256": "6f8cec0e59470d0f2e9314306fde27f6de2b9d554bf27795e546ad7f227b9355",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_006_logits.f32",
+        "scored_rows": 128,
+        "sha256": "b36d8d3212c059aafa25164ac61e94b6dc8edae32de28e42dc8bb6fcba006016",
+        "shape": [
+          128,
+          151936
+        ]
+      },
+      {
+        "bytes": 77791232,
+        "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase4-reviewfix-chunk128-outputs-tq4-lm-wht.htp_attention.shadow_packed_online.s128-256-384-512-640-768-896-1024/chunk_007_logits.f32",
+        "scored_rows": 127,
+        "sha256": "be9007a6a62655ac91b3a5d09b21c3b8a9dddba89f1dbea5dd214ee7ffbf4ed6",
+        "shape": [
+          128,
+          151936
+        ]
+      }
+    ]
+  },
+  "nll_trace_results": {
+    "fp16_cpu": {
+      "canonical_perplexity": 9.962310750844026,
+      "canonical_summed_nll_fp32": 2351.681655883789,
+      "trace_math_fsum_perplexity": 9.962311225825646,
+      "trace_math_fsum_summed_nll_fp32": 2351.6817046582346,
+      "trace_minus_canonical_summed_nll_fp32": 4.877444553130772e-05
+    },
+    "fp16_cpu_packed_online": {
+      "canonical_perplexity": 9.962032287498266,
+      "canonical_summed_nll_fp32": 2351.653060913086,
+      "trace_math_fsum_perplexity": 9.962032275153636,
+      "trace_math_fsum_summed_nll_fp32": 2351.653059645417,
+      "trace_minus_canonical_summed_nll_fp32": -1.2676687219936866e-06
+    },
+    "fp16_htp": {
+      "canonical_perplexity": 9.96340900354186,
+      "canonical_summed_nll_fp32": 2351.7944259643555,
+      "trace_math_fsum_perplexity": 9.96340875872793,
+      "trace_math_fsum_summed_nll_fp32": 2351.7944008279133,
+      "trace_minus_canonical_summed_nll_fp32": -2.5136442218354205e-05
+    },
+    "tq4_cpu": {
+      "canonical_perplexity": 10.929988319258289,
+      "canonical_summed_nll_fp32": 2446.5149688720703,
+      "trace_math_fsum_perplexity": 10.929988774175857,
+      "trace_math_fsum_summed_nll_fp32": 2446.5150114504013,
+      "trace_minus_canonical_summed_nll_fp32": 4.257833097653929e-05
+    },
+    "tq4_cpu_packed_online": {
+      "canonical_perplexity": 11.03639613253984,
+      "canonical_summed_nll_fp32": 2456.4261169433594,
+      "trace_math_fsum_perplexity": 11.036396373105005,
+      "trace_math_fsum_summed_nll_fp32": 2456.4261392421386,
+      "trace_minus_canonical_summed_nll_fp32": 2.229877918580314e-05
+    },
+    "tq4_htp": {
+      "canonical_perplexity": 11.906368834833234,
+      "canonical_summed_nll_fp32": 2534.046142578125,
+      "trace_math_fsum_perplexity": 11.906369690493426,
+      "trace_math_fsum_summed_nll_fp32": 2534.0462160967904,
+      "trace_minus_canonical_summed_nll_fp32": 7.351866543103824e-05
+    }
+  },
+  "schema_version": 2,
+  "scope": "qwen3_4b_phase4_positive_raw_evidence",
+  "source_receipts": {
+    "fp16_backend_only_comparison": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-fp16-packed-online-comparison.json",
+      "sha256": "64631687b1955cc37a29cf04a56648f3e95554072fc49bf4dd1b2c46fea2f183"
+    },
+    "fp16_cpu_attention_ppl": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-fp16-cpu-attention-ppl.json",
+      "sha256": "bda0e0b2d1521e5d8e71aa163afc256cbbf1bc54017cdc36fccf22e41e2f6f5d"
+    },
+    "fp16_cpu_packed_online_attention_ppl": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-fp16-cpu-packed-online-attention-ppl.json",
+      "sha256": "36be8da241fe91623ef1305edccdc1a330129ce70d87bad0a7d01f1b0519bd3a"
+    },
+    "fp16_htp_attention_ppl": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-fp16-htp-attention-ppl.json",
+      "sha256": "597b5db489242649adf67e2bff338b00b441c7d12d3ea484e3f2a6814c2c0b22"
+    },
+    "fp16_recurrence_plus_backend_comparison": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-fp16-full-comparison.json",
+      "sha256": "ed32e7ab104ba15c71b8fd47ee63cb24b61b192147a17656b16d8309dc79f098"
+    },
+    "tq4_backend_only_comparison": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-tq4-packed-online-comparison.json",
+      "sha256": "8c0a9ae990be1c2c5704469cbb682b4c69f7f4309d8fc012d50d6ef3ef721ba1"
+    },
+    "tq4_cpu_attention_ppl": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-tq4-cpu-attention-ppl.json",
+      "sha256": "96f3b9f46e41be610d3feb6095410e2452fed5ccee8f83f62295b95c5a64acdf"
+    },
+    "tq4_cpu_packed_online_attention_ppl": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-tq4-cpu-packed-online-attention-ppl.json",
+      "sha256": "c73187a8654db7f9a5a76e438df3337f0d9e2034573b96697cef32c1b3088509"
+    },
+    "tq4_htp_attention_ppl": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-tq4-htp-attention-ppl.json",
+      "sha256": "69bc83ec54f06e6dc8e15b16d6cadaf8569f1497b2c91290791266b7ec61e08a"
+    },
+    "tq4_recurrence_plus_backend_comparison": {
+      "repo_path": "benchmarks/qwen3-4b-phase4-tq4-full-comparison.json",
+      "sha256": "03a6b32562fcf4c3ecc2cbebe995a19725ae6a524a724ed3311df1a9219fcbe1"
+    }
+  }
+}

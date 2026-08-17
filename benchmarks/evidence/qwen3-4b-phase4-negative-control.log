@@ -1,0 +1,45 @@
+FULL_MODEL_PID pid=19242
+FULL_MODEL_MODE kv_mode=fp16 token_mode=teacher decode_steps=0 dump_intermediates=0 cpu_attention_algorithm=packed-online attention_shadow_reference=two-pass attention_shadow_sequences=none input_ids=input_ids.i32 output_dir=outputs_fp16.htp_attention.canary_chunk1 cache_path=tq_cache_fp16.htp_attention.canary_chunk1.bin pid=19242
+FP16_TRANSPORT_READY abi=fp16_ieee_direct_v1 method=direct_ieee_fp16 rounding=IEEE_RNE calibration=none pid=19242
+FULL_MODEL_RSS phase=resident_vectors vm_size_kb=19407932 rss_kb=765312 hwm_kb=1523468 pid=19242
+FULL_MODEL_RESIDENT_READY static_bytes=778776832 context_bytes=8062443096 checksum=8085531972 pid=19242
+QNN_CONTEXT_SWITCHING_READY persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_RUNTIME_READY backend_create=1 device_create=1 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=0 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=0 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=0 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=1 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=1 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=1 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=2 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=2 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=2 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=3 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=3 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=3 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=4 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=4 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=4 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=5 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=5 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=5 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=6 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=6 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=6 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=7 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=7 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=7 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=8 bytes=809223848 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=8 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=8 graphs=28 pid=19242
+QNN_CONTEXT_BINARY_MMAP shard=9 bytes=779428464 advice=dontneed pid=19242
+QNN_CONTEXT_CONFIG shard=9 persistent_binary=1 memory_limit_hint_mb=512 pid=19242
+QNN_CONTEXT_READY shard=9 graphs=1 pid=19242
+FULL_MODEL_CONTEXTS_READY count=10 graphs=253 pid=19242
+FULL_MODEL_RSS phase=qnn_contexts vm_size_kb=20866304 rss_kb=776240 hwm_kb=1537284 pid=19242
+KV_APPEND_ADAPTER_READY backend=htp adapter_dir=/data/local/tmp/turboquant-qwen3-4b-fp16-chunk128/kv_append v81_package=libOpPkgExample_v81skel.so pid=19242
+ # LIBNATIVE: No alternate configuration present in libnative_tls.conf or from LIBNATIVE_CONFIG environment variable - using default thread-local behavior.
+KV_APPEND_ADAPTER_PREPARED backend=htp encoding=16 rows=128 head_dim=128 allocation_identity=56538 pid=19242
+ATTENTION_ADAPTER_READY backend=htp adapter_dir=/data/local/tmp/turboquant-qwen3-4b-fp16-chunk128/kv_attention v81_package=libOpPkgExample_v81skel.so runtime=shared_append dispatch=one_layer_all_heads kv_access=direct_packed_tiles softmax=online pid=19242
+[ INFO ] Freeing graph in freeGraphInfousage: phase2_full_model --plan full_model.plan [--backend libQnnHtp.so] [--system libQnnSystem.so] [--kv-mode fp16|tq4-lm-wht] [--token-mode teacher|greedy] [--decode-steps N] [--chunk-size 128] [--chunk-limit 1] [--input-ids PATH] [--output-dir RELATIVE] [--cache-path RELATIVE] [--dump-intermediates 0|1] [--performance 0|1] [--kv-append-backend cpu|htp] [--kv-append-adapter-dir DIR] [--attention-backend cpu|htp] [--attention-adapter-dir DIR] [--cpu-attention-algorithm two-pass|packed-online] [--attention-shadow-reference two-pass|packed-online] [--attention-shadow-sequences 128,256,...] [--kv-store auto|file|rpcmem] [--kv-capacity plan|active]
+phase2_full_model: HTP attention adapter preparation failed: KV allocation is not rpcmem/ION backed

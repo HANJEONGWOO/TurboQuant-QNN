@@ -315,6 +315,12 @@ struct InputSet {
 // Per-KV-allocation QNN session.
 struct Session {
   QNN_INTERFACE_VER_TYPE q{};
+  // Provider object returned by QnnInterface_getProviders().  It is owned by
+  // backendDl and remains live for the whole Session.  The joint Phase-3/4
+  // path exposes this pointer together with backend/device so the attention
+  // adapter can create its contexts on this already-registered custom-op
+  // runtime instead of creating a third HTP backend in the process.
+  const QnnInterface_t* provider = nullptr;
   void* backendDl = nullptr;
   Qnn_LogHandle_t log = nullptr;
   Qnn_BackendHandle_t backend = nullptr;
@@ -322,6 +328,9 @@ struct Session {
   Qnn_ContextHandle_t ctx = nullptr;
   std::map<std::string, Graph> graphs;
   std::map<std::string, InputSet> inputs;
+  // Non-owning attention adapters explicitly lease this runtime.  The owner
+  // must not destroy or reconfigure the backend while any lease is live.
+  uint64_t runtime_borrowers = 0;
 
   Session() = default;
   Session(const Session&) = delete;
@@ -378,37 +387,24 @@ struct Session {
       // Attach to the host's backend/device.  Nothing backend-level is owned:
       // teardown must only free the context/graphs/memhandles created here.
       owns_backend = false;
+      provider = g_cfg.shared_provider;
       q = g_cfg.shared_provider->QNN_INTERFACE_VER_NAME;
       backend = g_cfg.shared_backend;
       device = g_cfg.shared_device;
       if (q.contextCreate == nullptr || q.contextFree == nullptr ||
           q.graphFinalize == nullptr || q.graphExecute == nullptr ||
           q.memRegister == nullptr || q.memDeRegister == nullptr ||
-          q.backendRegisterOpPackage == nullptr || backend == nullptr) {
+          backend == nullptr) {
         *why = "shared QNN interface is missing required entry points";
         return false;
       }
-      // The host registers both op packages on this backend BEFORE creating
-      // any context (an HTP requirement).  Re-registering here reports
-      // QNN_BACKEND_ERROR_OP_PACKAGE_DUPLICATE (4009), which is the expected
-      // confirmation; any other failure -- including REGISTRATION_FAILED from
-      // a late registration attempt -- stays fatal.
-      constexpr Qnn_ErrorHandle_t kOpPackageDuplicate = 4009;
-      Qnn_ErrorHandle_t rc = q.backendRegisterOpPackage(
-          backend, g_cfg.arm_pkg.c_str(), g_cfg.provider.c_str(), "CPU");
-      if (rc != QNN_SUCCESS && rc != kOpPackageDuplicate) {
-        *why = "registerOpPackage(ARM prepare, shared backend) failed rc=" +
-               std::to_string(static_cast<unsigned long long>(rc));
-        return false;
-      }
-      rc = q.backendRegisterOpPackage(backend, g_cfg.v81_pkg.c_str(),
-                                      g_cfg.provider.c_str(), "HTP");
-      if (rc != QNN_SUCCESS && rc != kOpPackageDuplicate) {
-        *why = "registerOpPackage(V81 HTP skel, shared backend) failed rc=" +
-               std::to_string(static_cast<unsigned long long>(rc));
-        return false;
-      }
-      rc = q.contextCreate(backend, device, nullptr, &ctx);
+      // The owner must have registered a package containing the append ops
+      // before lending this runtime.  Never re-register on a live shared
+      // backend: QAIRT 2.48 can dereference stale duplicate-provider metadata
+      // instead of returning a clean duplicate error.  Missing ops are caught
+      // fail-closed by compose/finalize below.
+      const Qnn_ErrorHandle_t rc =
+          q.contextCreate(backend, device, nullptr, &ctx);
       if (rc != QNN_SUCCESS) {
         *why = "QnnContext_create (shared backend) failed rc=" +
                std::to_string(static_cast<unsigned long long>(rc));
@@ -427,7 +423,8 @@ struct Session {
         count == 0 || providers == nullptr) {
       *why = "QnnInterface_getProviders failed"; return false;
     }
-    q = providers[0]->QNN_INTERFACE_VER_NAME;
+    provider = providers[0];
+    q = provider->QNN_INTERFACE_VER_NAME;
     if (q.backendCreate == nullptr || q.backendFree == nullptr ||
         q.contextCreate == nullptr || q.contextFree == nullptr ||
         q.graphFinalize == nullptr || q.graphExecute == nullptr ||
@@ -573,6 +570,36 @@ struct Session {
 };
 
 std::map<uint64_t, std::unique_ptr<Session>> g_sessions;
+bool g_shutdown_pending = false;
+
+bool has_active_runtime_borrowers() {
+  for (const auto& entry : g_sessions) {
+    if (entry.second != nullptr && entry.second->runtime_borrowers != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Call only when no borrowed runtime is live.  Session destruction must occur
+// before libcdsprpc is unloaded because its persistent input buffers use
+// rpcmem_free during teardown.
+void teardown_append_runtime() {
+  g_cfg.set = false;
+  g_cfg.shared_provider = nullptr;
+  g_cfg.shared_backend = nullptr;
+  g_cfg.shared_device = nullptr;
+  g_sessions.clear();
+  g_cfg = Config{};
+  g_shutdown_pending = false;
+  if (g_rpc != nullptr) {
+    dlclose(g_rpc);
+    g_rpc = nullptr;
+    g_alloc = nullptr;
+    g_free = nullptr;
+    g_tofd = nullptr;
+  }
+}
 
 void set_error(const TqKvAppendInvocation* inv, const char* message) {
   if (inv == nullptr || inv->error_message == nullptr || inv->error_message_bytes == 0) return;
@@ -605,6 +632,11 @@ extern "C" uint32_t tq_kv_append_htp_configure(
         backend[0] == '\0' || arm_pkg[0] == '\0' || v81_pkg[0] == '\0') {
       return TQ_STATUS_INVALID_ARGUMENT;
     }
+    // A shared attention adapter may still own contexts and memhandles on this
+    // backend.  Refuse reconfiguration rather than invalidating its handles.
+    if (has_active_runtime_borrowers() || g_shutdown_pending) {
+      return TQ_STATUS_EXECUTION_ERROR;
+    }
     // Re-configuring invalidates every session built from the previous paths.
     g_sessions.clear();
     g_cfg.shared_provider = nullptr;
@@ -618,6 +650,7 @@ extern "C" uint32_t tq_kv_append_htp_configure(
     g_cfg.model_tq4_decode = tq4_decode != nullptr ? tq4_decode : "";
     g_cfg.model_tq4_prefill = tq4_prefill != nullptr ? tq4_prefill : "";
     g_cfg.set = true;
+    g_shutdown_pending = false;
     return TQ_STATUS_OK;
   } catch (...) {
     return TQ_STATUS_EXECUTION_ERROR;
@@ -638,6 +671,9 @@ extern "C" uint32_t tq_kv_append_htp_configure_shared(
         v81_pkg[0] == '\0') {
       return TQ_STATUS_INVALID_ARGUMENT;
     }
+    if (has_active_runtime_borrowers() || g_shutdown_pending) {
+      return TQ_STATUS_EXECUTION_ERROR;
+    }
     g_sessions.clear();
     g_cfg.backend.clear();
     g_cfg.arm_pkg = arm_pkg;
@@ -650,6 +686,7 @@ extern "C" uint32_t tq_kv_append_htp_configure_shared(
     g_cfg.shared_backend = static_cast<Qnn_BackendHandle_t>(backend_handle);
     g_cfg.shared_device = static_cast<Qnn_DeviceHandle_t>(device_handle);
     g_cfg.set = true;
+    g_shutdown_pending = false;
     return TQ_STATUS_OK;
   } catch (...) {
     return TQ_STATUS_EXECUTION_ERROR;
@@ -707,6 +744,110 @@ extern "C" uint32_t tq_kv_append_htp_prepare(uint64_t allocation_identity,
   }
 }
 
+// Borrow the live custom-op runtime owned by the prepared append Session.
+// A successful call acquires one explicit lease.  The caller must release it
+// with tq_kv_append_htp_release_runtime() after destroying every context and
+// memhandle it created.  Shutdown is deferred and reconfiguration is rejected
+// while any lease is live, so misuse cannot turn these pointers into dangling
+// QNN handles.
+extern "C" uint32_t tq_kv_append_htp_borrow_runtime(
+    uint64_t allocation_identity, const void** qnn_provider,
+    void** backend_handle, void** device_handle, char* error_message,
+    uint64_t error_message_bytes) {
+  auto report = [&](const char* message) {
+    if (error_message != nullptr && error_message_bytes > 0) {
+      const size_t limit = static_cast<size_t>(error_message_bytes - 1);
+      const size_t length = std::strlen(message);
+      const size_t copied = length < limit ? length : limit;
+      std::memcpy(error_message, message, copied);
+      error_message[copied] = '\0';
+    }
+  };
+  try {
+    if (qnn_provider == nullptr || backend_handle == nullptr ||
+        device_handle == nullptr) {
+      report("borrow-runtime output pointer is null");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    *qnn_provider = nullptr;
+    *backend_handle = nullptr;
+    *device_handle = nullptr;
+    if (!g_cfg.set || g_shutdown_pending) {
+      report("append runtime is shutting down or not configured");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    const auto found = g_sessions.find(allocation_identity);
+    if (found == g_sessions.end() || found->second == nullptr) {
+      report("append session was not prepared");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    Session& session = *found->second;
+    if (!session.owns_backend || session.provider == nullptr ||
+        session.backend == nullptr) {
+      report("prepared append session has no live QNN runtime");
+      return TQ_STATUS_EXECUTION_ERROR;
+    }
+    if (session.runtime_borrowers ==
+        std::numeric_limits<uint64_t>::max()) {
+      report("append runtime lease count overflow");
+      return TQ_STATUS_EXECUTION_ERROR;
+    }
+    ++session.runtime_borrowers;
+    *qnn_provider = session.provider;
+    *backend_handle = session.backend;
+    *device_handle = session.device;
+    report("");
+    return TQ_STATUS_OK;
+  } catch (...) {
+    report("unknown append runtime borrow failure");
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+// Release one lease previously acquired by tq_kv_append_htp_borrow_runtime().
+// backend_handle identifies the unique owned Session runtime.  A bad or double
+// release fails closed and never tears down an unrelated backend.
+extern "C" uint32_t tq_kv_append_htp_release_runtime(
+    void* backend_handle, char* error_message, uint64_t error_message_bytes) {
+  auto report = [&](const char* message) {
+    if (error_message != nullptr && error_message_bytes > 0) {
+      const size_t limit = static_cast<size_t>(error_message_bytes - 1);
+      const size_t length = std::strlen(message);
+      const size_t copied = length < limit ? length : limit;
+      std::memcpy(error_message, message, copied);
+      error_message[copied] = '\0';
+    }
+  };
+  try {
+    if (backend_handle == nullptr) {
+      report("release-runtime backend handle is null");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    Session* matched = nullptr;
+    for (auto& entry : g_sessions) {
+      if (entry.second != nullptr &&
+          entry.second->backend ==
+              static_cast<Qnn_BackendHandle_t>(backend_handle)) {
+        matched = entry.second.get();
+        break;
+      }
+    }
+    if (matched == nullptr || matched->runtime_borrowers == 0) {
+      report("append runtime lease is not active");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    --matched->runtime_borrowers;
+    const bool finish_deferred_shutdown =
+        g_shutdown_pending && !has_active_runtime_borrowers();
+    report("");
+    if (finish_deferred_shutdown) teardown_append_runtime();
+    return TQ_STATUS_OK;
+  } catch (...) {
+    report("unknown append runtime release failure");
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
 extern "C" void tq_kv_append_htp_counters(
     uint64_t* calls, uint64_t* executes, uint64_t* input_copies,
     uint64_t* input_copy_bytes, uint64_t* kv_output_staging,
@@ -739,16 +880,17 @@ extern "C" void tq_kv_append_htp_reset_counters(void) { g_counters = Counters{};
 
 extern "C" void tq_kv_append_htp_shutdown(void) {
   try {
-    g_sessions.clear();   // Session dtors free QNN state (and their rpcmem)
+    // Stop new append/borrow calls immediately, but preserve the QNN owner
+    // until every attention borrower has destroyed its contexts/memhandles and
+    // explicitly released its lease.
+    g_cfg.set = false;
+    if (has_active_runtime_borrowers()) {
+      g_shutdown_pending = true;
+      return;
+    }
+    teardown_append_runtime();
   } catch (...) {
     // never propagate out of shutdown
-  }
-  if (g_rpc != nullptr) {
-    dlclose(g_rpc);
-    g_rpc = nullptr;
-    g_alloc = nullptr;
-    g_free = nullptr;
-    g_tofd = nullptr;
   }
 }
 

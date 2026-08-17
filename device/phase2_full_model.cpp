@@ -3,7 +3,8 @@
 // Phase-2 full-model Android runner for the supported Qwen3 baselines. The process keeps every
 // offline-prepared QNN context binary file-backed and every CPU-side model
 // constant alive, creates the HTP backend/device exactly once, retrieves all
-// graph handles, and interleaves native HTP linears with CPU attention.
+// graph handles, and interleaves native HTP linears with the selected CPU or
+// fused-HTP attention implementation.
 //
 // The runner deliberately consumes native QNN uFxp16 tensors.  It does not use
 // qnn-net-run, temporary tensor files, a host process, or a host fallback.
@@ -76,6 +77,12 @@ constexpr size_t kExpectedHeadDim = 128;
 constexpr size_t kExpectedVocabSize = 151936;
 constexpr size_t kExpectedPrefillTokens = 16;
 constexpr size_t kExpectedDecodeSteps = 2;
+// Op-local HTP-vs-CPU parity gates for one attention invocation.  These are
+// deliberately distinct from the much looser end-to-end smoke thresholds,
+// which include error propagated through later decoder layers.
+constexpr double kAttentionShadowMaxRelativeRms = 2.0e-4;
+constexpr double kAttentionShadowMinCosine = 0.999999;
+constexpr double kAttentionShadowMaxNormalizedMaxAbs = 5.0e-5;
 // The quality-comparison profile executes eight static M=128 graphs.  Its
 // eighth input block includes token 1023 so every QNN invocation has the same
 // shape; only that block's final causal logit lacks a target and is unscored.
@@ -1358,6 +1365,10 @@ extern "C" uint32_t tq_kv_append_htp_configure(const char*, const char*,
                                                const char*);
 extern "C" uint32_t tq_kv_append_htp_prepare(uint64_t, uint32_t, uint32_t,
                                              uint32_t, char*, uint64_t);
+extern "C" uint32_t tq_kv_append_htp_borrow_runtime(
+    uint64_t, const void**, void**, void**, char*, uint64_t);
+extern "C" uint32_t tq_kv_append_htp_release_runtime(
+    void*, char*, uint64_t);
 extern "C" void tq_kv_append_htp_counters(uint64_t*, uint64_t*, uint64_t*,
                                           uint64_t*, uint64_t*, uint64_t*,
                                           uint64_t*, uint64_t*);
@@ -1374,7 +1385,31 @@ struct HtpAppendAdapterGuard {
     if (active) tq_kv_append_htp_shutdown();
   }
 };
+
+// Covers the narrow interval after borrow_runtime() increments the owner's
+// lease count and before configure_shared() adopts that lease.  Any exception
+// or configuration failure releases it; after successful adoption attention's
+// shutdown owns the release obligation.
+struct HtpAppendRuntimeLeaseGuard {
+  void* backend_handle = nullptr;
+  bool active = false;
+  ~HtpAppendRuntimeLeaseGuard() {
+    if (!active) return;
+    std::array<char, 512> release_error{};
+    (void)tq_kv_append_htp_release_runtime(
+        backend_handle, release_error.data(), release_error.size());
+  }
+};
 #endif  // TQ_WITH_HTP_APPEND
+
+#ifdef TQ_WITH_HTP_ATTENTION
+struct HtpAttentionAdapterGuard {
+  bool active = false;
+  ~HtpAttentionAdapterGuard() {
+    if (active) tq_decode_attention_htp_shutdown();
+  }
+};
+#endif  // TQ_WITH_HTP_ATTENTION
 
 void head_norm_rope(std::vector<float>* states, size_t rows, size_t heads,
                     size_t head_dim, const std::vector<float>& norm_weight,
@@ -1466,6 +1501,52 @@ struct AttentionResult {
   std::vector<float> output;
   AttentionPerformance performance;
 };
+
+struct AttentionShadowMetrics {
+  double relative_rms = 0.0;
+  double cosine = 1.0;
+  double normalized_max_abs = 0.0;
+  double max_abs = 0.0;
+};
+
+AttentionShadowMetrics compare_attention_contexts(
+    const std::vector<float>& reference, const std::vector<float>& candidate) {
+  if (reference.size() != candidate.size() || reference.empty()) {
+    fail("attention shadow tensors have incompatible shapes");
+  }
+  long double reference_energy = 0.0L;
+  long double candidate_energy = 0.0L;
+  long double difference_energy = 0.0L;
+  long double dot = 0.0L;
+  double reference_absmax = 0.0;
+  double difference_absmax = 0.0;
+  for (size_t index = 0; index < reference.size(); ++index) {
+    const double ref = static_cast<double>(reference[index]);
+    const double value = static_cast<double>(candidate[index]);
+    if (!std::isfinite(ref) || !std::isfinite(value)) {
+      fail("attention shadow comparison contains a non-finite value");
+    }
+    const double difference = value - ref;
+    reference_energy += static_cast<long double>(ref) * ref;
+    candidate_energy += static_cast<long double>(value) * value;
+    difference_energy += static_cast<long double>(difference) * difference;
+    dot += static_cast<long double>(ref) * value;
+    reference_absmax = std::max(reference_absmax, std::abs(ref));
+    difference_absmax = std::max(difference_absmax, std::abs(difference));
+  }
+  const long double energy_floor = 1.0e-30L;
+  const long double ref_energy = std::max(reference_energy, energy_floor);
+  const long double cand_energy = std::max(candidate_energy, energy_floor);
+  AttentionShadowMetrics result;
+  result.relative_rms =
+      static_cast<double>(std::sqrt(difference_energy / ref_energy));
+  result.cosine =
+      static_cast<double>(dot / std::sqrt(ref_energy * cand_energy));
+  result.max_abs = difference_absmax;
+  result.normalized_max_abs =
+      difference_absmax / std::max(reference_absmax, 1.0e-30);
+  return result;
+}
 
 void add_attention_performance(AttentionPerformance* total,
                                const AttentionPerformance& value) {
@@ -3381,18 +3462,40 @@ struct RunnerOptions {
   size_t decode_steps = 0;
   bool chunk_size_overridden = false;
   size_t chunk_size = 0;
+  // Explicit bounded diagnostic for a chunk_ppl_128 artifact.  This is not a
+  // shortened PPL run: only --chunk-limit 1 is accepted, row 127 is left
+  // unscored, and the runner emits a separate CHUNK_CANARY protocol.
+  bool chunk_limit_overridden = false;
+  size_t chunk_limit = 0;
   std::string input_ids;
   std::string output_dir = "outputs";
   std::string cache_path;
   bool dump_intermediates = false;
   bool performance = false;
-  // Phase-3D: which backend executes TQ_KV_APPEND.  Attention is always the
-  // CPU kernel; both backends write the same application-owned allocation.
+  // Phase-3D: which backend executes TQ_KV_APPEND.
   std::string kv_append_backend = "cpu";
   std::string kv_append_adapter_dir;
+  // Phase-4: which backend executes fused direct-packed attention.  CPU is
+  // the compatibility/reference default.  HTP preserves the same invocation
+  // and application-owned KV allocation and fails closed (no CPU fallback).
+  std::string attention_backend = "cpu";
+  std::string attention_adapter_dir;
+  // Keep --attention-backend cpu backward compatible with the original
+  // two-pass implementation, while allowing a full-model CPU online-softmax
+  // control that follows the same packed/tiled recurrence as the HTP kernel.
+  std::string cpu_attention_algorithm = "two-pass";
+  // The HTP same-invocation oracle is independently selectable.  Explicit
+  // sequence boundaries make long-context coverage possible without paying
+  // for a CPU shadow on every HTP invocation.
+  std::string attention_shadow_reference = "two-pass";
+  std::vector<uint32_t> attention_shadow_sequences;
   // Negative-control override: "file" forces a file-backed store even under
-  // the HTP backend, which the adapter must reject (not rpcmem/ION).
+  // either HTP backend, which the corresponding adapter must reject.
   std::string kv_store = "auto";
+  // Phase-4 attention graphs can bind a compact plane sized to the executed
+  // schedule.  "plan" preserves historical Phase-2/3 TQ4 allocation sizes;
+  // "active" uses only tokens that this run can address.
+  std::string kv_capacity = "plan";
 };
 
 size_t parse_size_option(const std::string& text, const std::string& name) {
@@ -3403,6 +3506,43 @@ size_t parse_size_option(const std::string& text, const std::string& name) {
     fail("invalid --" + name + " value: " + text);
   }
   return static_cast<size_t>(value);
+}
+
+std::vector<uint32_t> parse_u32_csv(const std::string& text,
+                                    const std::string& name) {
+  if (text.empty()) fail("--" + name + " must not be empty");
+  std::vector<uint32_t> result;
+  size_t begin = 0;
+  while (begin < text.size()) {
+    const size_t comma = text.find(',', begin);
+    const std::string item = text.substr(
+        begin, comma == std::string::npos ? std::string::npos : comma - begin);
+    const size_t value = parse_size_option(item, name);
+    if (value == 0 || value > std::numeric_limits<uint32_t>::max()) {
+      fail("--" + name + " entries must be positive uint32 values");
+    }
+    result.push_back(static_cast<uint32_t>(value));
+    if (comma == std::string::npos) break;
+    begin = comma + 1;
+    if (begin == text.size()) fail("--" + name + " must not end with a comma");
+  }
+  if (!std::is_sorted(result.begin(), result.end())) {
+    fail("--" + name + " entries must be sorted");
+  }
+  if (std::adjacent_find(result.begin(), result.end()) != result.end()) {
+    fail("--" + name + " entries must be unique");
+  }
+  return result;
+}
+
+std::string format_u32_csv(const std::vector<uint32_t>& values) {
+  if (values.empty()) return "none";
+  std::ostringstream text;
+  for (size_t index = 0; index < values.size(); ++index) {
+    if (index != 0) text << ',';
+    text << values[index];
+  }
+  return text.str();
 }
 
 RunnerOptions read_runner_options(const CliArgs& args) {
@@ -3416,6 +3556,10 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (args.count("chunk-size") != 0) {
     result.chunk_size_overridden = true;
     result.chunk_size = parse_size_option(args.at("chunk-size"), "chunk-size");
+  }
+  if (args.count("chunk-limit") != 0) {
+    result.chunk_limit_overridden = true;
+    result.chunk_limit = parse_size_option(args.at("chunk-limit"), "chunk-limit");
   }
   if (args.count("input-ids") != 0) result.input_ids = args.at("input-ids");
   if (args.count("output-dir") != 0) result.output_dir = args.at("output-dir");
@@ -3436,16 +3580,48 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (args.count("kv-append-adapter-dir") != 0) {
     result.kv_append_adapter_dir = args.at("kv-append-adapter-dir");
   }
+  if (args.count("attention-backend") != 0) {
+    result.attention_backend = args.at("attention-backend");
+  }
+  if (args.count("attention-adapter-dir") != 0) {
+    result.attention_adapter_dir = args.at("attention-adapter-dir");
+  }
+  if (args.count("cpu-attention-algorithm") != 0) {
+    result.cpu_attention_algorithm = args.at("cpu-attention-algorithm");
+  }
+  if (args.count("attention-shadow-reference") != 0) {
+    result.attention_shadow_reference = args.at("attention-shadow-reference");
+  }
+  if (args.count("attention-shadow-sequences") != 0) {
+    result.attention_shadow_sequences = parse_u32_csv(
+        args.at("attention-shadow-sequences"), "attention-shadow-sequences");
+  }
   if (args.count("kv-store") != 0) result.kv_store = args.at("kv-store");
+  if (args.count("kv-capacity") != 0)
+    result.kv_capacity = args.at("kv-capacity");
   if (result.kv_mode != "fp16" && result.kv_mode != "tq4-lm-wht") {
     fail("--kv-mode must be fp16 or tq4-lm-wht");
   }
   if (result.kv_append_backend != "cpu" && result.kv_append_backend != "htp") {
     fail("--kv-append-backend must be cpu or htp");
   }
+  if (result.attention_backend != "cpu" && result.attention_backend != "htp") {
+    fail("--attention-backend must be cpu or htp");
+  }
+  if (result.cpu_attention_algorithm != "two-pass" &&
+      result.cpu_attention_algorithm != "packed-online") {
+    fail("--cpu-attention-algorithm must be two-pass or packed-online");
+  }
+  if (result.attention_shadow_reference != "two-pass" &&
+      result.attention_shadow_reference != "packed-online") {
+    fail("--attention-shadow-reference must be two-pass or packed-online");
+  }
   if (result.kv_store != "auto" && result.kv_store != "file" &&
       result.kv_store != "rpcmem") {
     fail("--kv-store must be auto, file or rpcmem");
+  }
+  if (result.kv_capacity != "plan" && result.kv_capacity != "active") {
+    fail("--kv-capacity must be plan or active");
   }
   if (result.kv_append_backend == "htp" && result.kv_append_adapter_dir.empty()) {
     fail("--kv-append-backend htp requires --kv-append-adapter-dir");
@@ -3453,10 +3629,29 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (result.kv_append_backend == "cpu" && !result.kv_append_adapter_dir.empty()) {
     fail("--kv-append-adapter-dir requires --kv-append-backend htp");
   }
+  if (result.attention_backend == "htp" &&
+      result.attention_adapter_dir.empty()) {
+    fail("--attention-backend htp requires --attention-adapter-dir");
+  }
+  if (result.attention_backend == "cpu" &&
+      !result.attention_adapter_dir.empty()) {
+    fail("--attention-adapter-dir requires --attention-backend htp");
+  }
+  if (result.attention_backend != "htp" &&
+      !result.attention_shadow_sequences.empty()) {
+    fail("--attention-shadow-sequences requires --attention-backend htp");
+  }
 #ifndef TQ_WITH_HTP_APPEND
   if (result.kv_append_backend == "htp") {
     fail("this build does not include the HTP KV append backend "
          "(compile with -DTQ_WITH_HTP_APPEND and device/tq_kv_append_htp.cpp)");
+  }
+#endif
+#ifndef TQ_WITH_HTP_ATTENTION
+  if (result.attention_backend == "htp") {
+    fail("this build does not include the HTP attention backend "
+         "(compile with -DTQ_WITH_HTP_ATTENTION and "
+         "device/tq_decode_attention_htp.cpp)");
   }
 #endif
   if (result.token_mode != "teacher" && result.token_mode != "greedy") {
@@ -3464,6 +3659,9 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   }
   if (result.performance && result.dump_intermediates) {
     fail("--performance 1 requires --dump-intermediates 0");
+  }
+  if (result.performance && !result.attention_shadow_sequences.empty()) {
+    fail("--performance 1 is incompatible with --attention-shadow-sequences");
   }
   return result;
 }
@@ -3655,6 +3853,10 @@ class FullModelRunner {
         options_(std::move(options)) {
     decode_steps_ = options_.decode_steps_overridden ? options_.decode_steps
                                                      : config_.decode_steps;
+    decode_attention_kernel_ =
+        options_.cpu_attention_algorithm == "packed-online"
+            ? &tq_decode_attention_packed_online_cpu
+            : &tq_decode_attention_cpu;
     if (chunk_ppl_mode()) {
       if (!options_.chunk_size_overridden ||
           options_.chunk_size != config_.chunk_size) {
@@ -3672,15 +3874,40 @@ class FullModelRunner {
       if (options_.performance) {
         fail("chunk_ppl_128 requires --performance 0 so logits are retained");
       }
+      if (options_.chunk_limit_overridden && options_.chunk_limit != 1) {
+        fail("chunk_ppl_128 bounded diagnostic accepts only --chunk-limit 1");
+      }
     } else {
       if (options_.chunk_size_overridden) {
         fail("--chunk-size requires a chunk_ppl_128 plan");
+      }
+      if (options_.chunk_limit_overridden) {
+        fail("--chunk-limit requires a chunk_ppl_128 plan");
       }
       if (decode_steps_ > config_.max_cache_tokens - config_.prefill_tokens) {
         fail("runtime decode schedule exceeds KV cache capacity");
       }
       if (options_.performance && decode_steps_ == 0) {
         fail("--performance 1 requires at least one decode step");
+      }
+    }
+    for (const uint32_t sequence : options_.attention_shadow_sequences) {
+      bool scheduled = false;
+      if (chunk_ppl_mode()) {
+        const size_t chunks =
+            options_.chunk_limit_overridden ? options_.chunk_limit
+                                             : kChunkPplSteps;
+        const size_t last = checked_mul(chunks, config_.chunk_size,
+                                        "shadow sequence schedule");
+        scheduled = sequence <= last && sequence % config_.chunk_size == 0;
+      } else {
+        scheduled = sequence >= config_.prefill_tokens &&
+                    sequence <= config_.prefill_tokens + decode_steps_;
+      }
+      if (!scheduled) {
+        fail("--attention-shadow-sequences requests a sequence length that "
+             "the fixed execution schedule never emits: " +
+             std::to_string(sequence));
       }
     }
     output_dir_relative_ = options_.output_dir;
@@ -3715,6 +3942,12 @@ class FullModelRunner {
               << " token_mode=" << options_.token_mode
               << " decode_steps=" << decode_steps_
               << " dump_intermediates=" << (options_.dump_intermediates ? 1 : 0)
+              << " cpu_attention_algorithm="
+              << options_.cpu_attention_algorithm
+              << " attention_shadow_reference="
+              << options_.attention_shadow_reference
+              << " attention_shadow_sequences="
+              << format_u32_csv(options_.attention_shadow_sequences)
               << " input_ids=" << input_ids_relative_
               << " output_dir=" << output_dir_relative_
               << " cache_path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
@@ -3805,6 +4038,11 @@ class FullModelRunner {
                 << " total_ns=" << model_load_total_ns << " pid=" << getpid() << '\n';
     }
 
+    // The cache must outlive every adapter-owned QnnMem handle that refers to
+    // it. Declare it before the RAII adapter guards so reverse destruction
+    // shuts attention/append down before releasing rpcmem.
+    std::unique_ptr<KvCacheStore> cache = make_cache();
+    kv_durable_sync_ = cache->durable_sync();
 #ifdef TQ_WITH_HTP_APPEND
     HtpAppendAdapterGuard adapter_guard;
     if (options_.kv_append_backend == "htp") {
@@ -3812,7 +4050,18 @@ class FullModelRunner {
       // every exit path.  The adapter reuses one QNN session per allocation
       // identity, verified by the sessions counter at the end of the run.
       const std::string& adapter_dir = options_.kv_append_adapter_dir;
-      const std::string arm_pkg = adapter_dir + "/libOpPkgExample_arm.so";
+      // When both custom ops run on HTP, append owns the single custom-op QNN
+      // runtime and must register the combined attention ARM package (which is
+      // a strict superset containing append + attention op definitions).  The
+      // attention adapter then borrows this runtime after append prepare.  A
+      // third backend crashes QAIRT 2.48 while registering the duplicate
+      // exampleInterfaceProvider, so joint mode is deliberately two-backend:
+      // one linear runtime plus one shared custom-op runtime.
+      const bool joint_htp_attention = options_.attention_backend == "htp";
+      const std::string arm_pkg =
+          joint_htp_attention
+              ? options_.attention_adapter_dir + "/libOpPkgExample_arm.so"
+              : adapter_dir + "/libOpPkgExample_arm.so";
       // The prefill append model is row-shape specific (its token dimension is
       // baked in), so it is selected by the row count this profile actually
       // issues: chunk_size for chunk_ppl_128, prefill_tokens otherwise.
@@ -3825,7 +4074,8 @@ class FullModelRunner {
       const std::string tq4_prefill =
           adapter_dir + "/libqnn_tq4_prefill_r" + prefill_rows + ".so";
       // The adapter owns a SECOND backend handle from the same (single)
-      // libQnnHtp.so, with its own op-package registrations and context.
+      // libQnnHtp.so, with its own op-package registrations and context.  In
+      // joint mode attention borrows this backend rather than creating a third.
       // device/tq_two_backend_probe.cpp proves on hardware that this coexists
       // with all eight resident Phase-2 contexts in both creation orders, so
       // the prebuilt contexts are NOT regenerated.  The V81 skel is resolved by
@@ -3845,8 +4095,41 @@ class FullModelRunner {
                 << " pid=" << getpid() << '\n';
     }
 #endif  // TQ_WITH_HTP_APPEND
-    std::unique_ptr<KvCacheStore> cache = make_cache();
-    kv_durable_sync_ = cache->durable_sync();
+#ifdef TQ_WITH_HTP_ATTENTION
+    HtpAttentionAdapterGuard attention_adapter_guard;
+    if (options_.attention_backend == "htp" &&
+        options_.kv_append_backend != "htp") {
+      const std::string& adapter_dir = options_.attention_adapter_dir;
+      const std::string arm_pkg = adapter_dir + "/libOpPkgExample_arm.so";
+      const std::string prefill_rows = std::to_string(
+          chunk_ppl_mode() ? config_.chunk_size : config_.prefill_tokens);
+      const std::string fp16_decode =
+          adapter_dir + "/libqnn_tqattn_fp16_decode.so";
+      const std::string fp16_prefill =
+          adapter_dir + "/libqnn_tqattn_fp16_prefill_r" + prefill_rows + ".so";
+      const std::string tq4_decode =
+          adapter_dir + "/libqnn_tqattn_tq4_decode.so";
+      const std::string tq4_prefill =
+          adapter_dir + "/libqnn_tqattn_tq4_prefill_r" + prefill_rows + ".so";
+      std::array<char, 512> configure_error{};
+      const uint32_t configure_status = tq_decode_attention_htp_configure(
+          backend_path_.c_str(), arm_pkg.c_str(),
+          "libOpPkgExample_v81skel.so", fp16_decode.c_str(),
+          fp16_prefill.c_str(), tq4_decode.c_str(), tq4_prefill.c_str(),
+          configure_error.data(), configure_error.size());
+      if (configure_status != TQ_STATUS_OK) {
+        fail("HTP attention adapter configuration failed: " +
+             std::string(configure_error.data()));
+      }
+      attention_adapter_guard.active = true;
+      tq_decode_attention_htp_reset_counters();
+      std::cout << "ATTENTION_ADAPTER_READY backend=htp adapter_dir="
+                << adapter_dir << " v81_package=libOpPkgExample_v81skel.so"
+                << " runtime=owned"
+                << " dispatch=one_layer_all_heads kv_access=direct_packed_tiles"
+                << " softmax=online pid=" << getpid() << '\n';
+    }
+#endif  // TQ_WITH_HTP_ATTENTION
 #ifdef TQ_WITH_HTP_APPEND
     if (options_.kv_append_backend == "htp") {
       // Build the adapter's backend, context, graph and persistent input
@@ -3882,8 +4165,114 @@ class FullModelRunner {
                   << prepare_buffer.allocation_identity << " pid=" << getpid()
                   << '\n';
       }
+#ifdef TQ_WITH_HTP_ATTENTION
+      if (options_.attention_backend == "htp") {
+        // Append now owns a fully prepared custom-op backend registered with
+        // the combined ARM package/unified V81 skel.  Borrow it for attention
+        // instead of registering the same provider on a third QNN backend.
+        const void* shared_provider = nullptr;
+        void* shared_backend = nullptr;
+        void* shared_device = nullptr;
+        HtpAppendRuntimeLeaseGuard runtime_lease_guard;
+        std::array<char, 512> borrow_error{};
+        const uint32_t borrow_status = tq_kv_append_htp_borrow_runtime(
+            prepare_buffer.allocation_identity, &shared_provider,
+            &shared_backend, &shared_device, borrow_error.data(),
+            borrow_error.size());
+        if (borrow_status != TQ_STATUS_OK) {
+          fail("cannot borrow prepared HTP append runtime for attention: " +
+               std::string(borrow_error.data()));
+        }
+        runtime_lease_guard.backend_handle = shared_backend;
+        runtime_lease_guard.active = true;
+        const std::string& attention_dir = options_.attention_adapter_dir;
+        const std::string prefill_rows = std::to_string(
+            chunk_ppl_mode() ? config_.chunk_size : config_.prefill_tokens);
+        const std::string fp16_decode =
+            attention_dir + "/libqnn_tqattn_fp16_decode.so";
+        const std::string fp16_prefill =
+            attention_dir + "/libqnn_tqattn_fp16_prefill_r" + prefill_rows +
+            ".so";
+        const std::string tq4_decode =
+            attention_dir + "/libqnn_tqattn_tq4_decode.so";
+        const std::string tq4_prefill =
+            attention_dir + "/libqnn_tqattn_tq4_prefill_r" + prefill_rows +
+            ".so";
+        std::array<char, 512> configure_error{};
+        const uint32_t configure_status =
+            tq_decode_attention_htp_configure_shared(
+                shared_provider, shared_backend, shared_device,
+                fp16_decode.c_str(), fp16_prefill.c_str(),
+                tq4_decode.c_str(), tq4_prefill.c_str(),
+                configure_error.data(), configure_error.size());
+        if (configure_status != TQ_STATUS_OK) {
+          fail("shared HTP attention adapter configuration failed: " +
+               std::string(configure_error.data()));
+        }
+        // configure_shared() adopted the lease and releases it only after all
+        // attention contexts/memhandles are destroyed during shutdown.
+        runtime_lease_guard.active = false;
+        attention_adapter_guard.active = true;
+        tq_decode_attention_htp_reset_counters();
+        std::cout << "ATTENTION_ADAPTER_READY backend=htp adapter_dir="
+                  << attention_dir
+                  << " v81_package=libOpPkgExample_v81skel.so"
+                  << " runtime=shared_append"
+                  << " dispatch=one_layer_all_heads"
+                  << " kv_access=direct_packed_tiles softmax=online pid="
+                  << getpid() << '\n';
+      }
+#endif  // TQ_WITH_HTP_ATTENTION
     }
 #endif  // TQ_WITH_HTP_APPEND
+#ifdef TQ_WITH_HTP_ATTENTION
+    if (options_.attention_backend == "htp") {
+      // Register complete K/V (and TQ4 norm) planes persistently and build
+      // every fixed row-shape graph before any linear graph executes.  No
+      // token/head slot is registered inside the decode loop.
+      const TqKvBufferDescriptor prepare_buffer = cache->buffer_descriptor();
+      std::vector<uint32_t> prepare_rows;
+      if (chunk_ppl_mode()) {
+        if (config_.chunk_size == 0 ||
+            config_.chunk_size > std::numeric_limits<uint32_t>::max()) {
+          fail("HTP attention preparation got an invalid chunk row shape");
+        }
+        prepare_rows.push_back(static_cast<uint32_t>(config_.chunk_size));
+      } else {
+        if (config_.prefill_tokens == 0 ||
+            config_.prefill_tokens > std::numeric_limits<uint32_t>::max()) {
+          fail("HTP attention preparation got an invalid prefill row shape");
+        }
+        prepare_rows.push_back(static_cast<uint32_t>(config_.prefill_tokens));
+        if (decode_steps_ != 0 && prepare_rows.front() != UINT32_C(1)) {
+          prepare_rows.push_back(UINT32_C(1));
+        }
+      }
+      if (config_.query_heads > std::numeric_limits<uint32_t>::max() ||
+          prepare_rows.size() > std::numeric_limits<uint32_t>::max()) {
+        fail("HTP attention preparation exceeds the native ABI");
+      }
+      std::array<char, 512> prepare_error{};
+      const uint32_t prepare_status = tq_decode_attention_htp_prepare(
+          &prepare_buffer, static_cast<uint32_t>(config_.query_heads),
+          prepare_rows.data(), static_cast<uint32_t>(prepare_rows.size()),
+          prepare_error.data(), prepare_error.size());
+      if (prepare_status != TQ_STATUS_OK) {
+        fail("HTP attention adapter preparation failed: " +
+             std::string(prepare_error.data()));
+      }
+      for (const uint32_t rows : prepare_rows) {
+        std::cout << "ATTENTION_ADAPTER_PREPARED backend=htp encoding="
+                  << prepare_buffer.encoding << " rows=" << rows
+                  << " query_heads=" << config_.query_heads
+                  << " kv_heads=" << config_.kv_heads
+                  << " head_dim=" << config_.head_dim
+                  << " allocation_identity="
+                  << prepare_buffer.allocation_identity << " pid=" << getpid()
+                  << '\n';
+      }
+    }
+#endif  // TQ_WITH_HTP_ATTENTION
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       if (cache->sequence(layer) != 0) {
         fail("full-model run requires a fresh zero-length KV cache; remove cache-path");
@@ -3910,7 +4299,8 @@ class FullModelRunner {
               << " version=" << TQ_CUSTOM_OP_API_VERSION
               << " semantics=current_packed append_backend="
               << options_.kv_append_backend
-              << " attention_backend=cpu single_allocation=1"
+              << " attention_backend=" << options_.attention_backend
+              << " single_allocation=1"
               << " kv_backing="
               << (cache->backing() == KvBacking::kRpcmem ? "rpcmem" : "file")
               << " allocation_identity="
@@ -3922,7 +4312,44 @@ class FullModelRunner {
     size_t final_tokens = 0;
     size_t expected_executes = 0;
     bool require_prior_reads = false;
-    if (chunk_ppl_mode()) {
+    if (chunk_canary_mode()) {
+      constexpr size_t kCanaryChunks = 1;
+      const size_t canary_input_tokens = config_.chunk_size;
+      const size_t diagnostic_targets = config_.chunk_size - 1;
+      std::cout << "CHUNK_CANARY_MODE profile=" << config_.execution_profile
+                << " chunk_size=" << config_.chunk_size
+                << " chunk_limit=" << kCanaryChunks
+                << " input_tokens=" << canary_input_tokens
+                << " diagnostic_targets=" << diagnostic_targets
+                << " ppl_eligible=0 pid=" << getpid() << '\n';
+      const auto end = input_ids_.begin() +
+                       static_cast<std::vector<int32_t>::difference_type>(
+                           config_.chunk_size);
+      const std::vector<int32_t> tokens(input_ids_.begin(), end);
+      const std::string step = "chunk_000";
+      (void)run_step(&runtime, cache.get(), step, tokens, 0,
+                     prefill_graphs_, prefill_lm_);
+      const std::string relative =
+          output_dir_relative_ + "/" + step + "_logits.f32";
+      std::cout << "CHUNK_CANARY_LOGITS step=" << step
+                << " chunk=0 position=0 rows=" << config_.chunk_size
+                << " diagnostic_rows=" << diagnostic_targets
+                << " target_start=1 target_stop=" << canary_input_tokens
+                << " path=" << relative << " mode=" << cache->mode()
+                << " ppl_eligible=0 pid=" << getpid() << '\n';
+      final_tokens = canary_input_tokens;
+      expected_executes = config_.layers * kLinearsPerLayer + 1;
+      // A single position-zero chunk has no previously committed chunk.  The
+      // causal relationships inside M=128 are still exercised by the fused
+      // attention op, but the prior-chunk counter is correctly zero.
+      require_prior_reads = false;
+      std::cout << "CHUNK_CANARY_SUMMARY chunks=" << kCanaryChunks
+                << " input_tokens=" << canary_input_tokens
+                << " diagnostic_targets=" << diagnostic_targets
+                << " final_cache_tokens=" << final_tokens
+                << " unscored_logits=1 ppl_eligible=0 mode=" << cache->mode()
+                << " pid=" << getpid() << '\n';
+    } else if (chunk_ppl_mode()) {
       std::cout << "CHUNK_PPL_MODE profile=" << config_.execution_profile
                 << " chunk_size=" << config_.chunk_size
                 << " chunks=" << kChunkPplSteps
@@ -4052,11 +4479,14 @@ class FullModelRunner {
     if (runtime.execute_count() != expected_executes) {
       fail("HTP graph execution count mismatch");
     }
-    // ---- Phase-3D KV append backend evidence (fail-closed) ----------------
+    // ---- Phase-3D/4 backend evidence (fail-closed) ------------------------
     const uint64_t appends_expected = kv_append_stats_.cpu_append_calls +
                                       kv_append_stats_.htp_append_calls;
-    if (kv_append_stats_.cpu_attention_calls != appends_expected) {
-      fail("CPU attention call count differs from KV append call count");
+    const uint64_t attentions_expected =
+        kv_append_stats_.cpu_attention_calls +
+        kv_append_stats_.htp_attention_calls;
+    if (attentions_expected != appends_expected) {
+      fail("attention call count differs from KV append call count");
     }
     if (options_.kv_append_backend == "htp") {
 #ifdef TQ_WITH_HTP_APPEND
@@ -4090,6 +4520,7 @@ class FullModelRunner {
                 << " htp_append_calls=" << kv_append_stats_.htp_append_calls
                 << " cpu_append_calls=" << kv_append_stats_.cpu_append_calls
                 << " cpu_attention_calls=" << kv_append_stats_.cpu_attention_calls
+                << " htp_attention_calls=" << kv_append_stats_.htp_attention_calls
                 << " adapter_graph_executes=" << adapter_executes
                 << " adapter_input_copies=" << adapter_input_copies
                 << " adapter_input_copy_bytes=" << adapter_input_copy_bytes
@@ -4115,6 +4546,7 @@ class FullModelRunner {
                 << " htp_append_calls=0"
                 << " cpu_append_calls=" << kv_append_stats_.cpu_append_calls
                 << " cpu_attention_calls=" << kv_append_stats_.cpu_attention_calls
+                << " htp_attention_calls=" << kv_append_stats_.htp_attention_calls
                 << " adapter_graph_executes=0 adapter_input_copies=0"
                 << " adapter_input_copy_bytes=0 kv_output_staging_copies=0"
                 << " adapter_sessions_created=0"
@@ -4122,6 +4554,209 @@ class FullModelRunner {
                 << " adapter_transient_mem_registrations=0"
                 << " adapter_rejected_calls=0"
                 << " host_fallback=0 pid=" << getpid() << '\n';
+    }
+    if (options_.attention_backend == "htp") {
+#ifdef TQ_WITH_HTP_ATTENTION
+      if (kv_append_stats_.cpu_attention_calls != 0) {
+        fail("HTP attention backend fell back to the CPU kernel");
+      }
+      uint64_t adapter_calls = 0, adapter_executes = 0;
+      uint64_t adapter_input_copies = 0, adapter_input_copy_bytes = 0;
+      uint64_t adapter_output_copies = 0, adapter_output_copy_bytes = 0;
+      uint64_t adapter_staging = 0, adapter_persistent_regs = 0;
+      uint64_t adapter_transient_regs = 0, adapter_rejected = 0;
+      uint64_t adapter_sessions = 0;
+      tq_decode_attention_htp_counters(
+          &adapter_calls, &adapter_executes, &adapter_input_copies,
+          &adapter_input_copy_bytes, &adapter_output_copies,
+          &adapter_output_copy_bytes, &adapter_staging,
+          &adapter_persistent_regs, &adapter_transient_regs,
+          &adapter_rejected);
+      tq_decode_attention_htp_sessions(&adapter_sessions);
+      if (adapter_calls != kv_append_stats_.htp_attention_calls ||
+          adapter_executes != kv_append_stats_.htp_attention_calls ||
+          adapter_output_copies != kv_append_stats_.htp_attention_calls ||
+          adapter_input_copies < kv_append_stats_.htp_attention_calls ||
+          adapter_input_copy_bytes == 0 || adapter_output_copy_bytes == 0 ||
+          adapter_staging != 0 || adapter_persistent_regs == 0 ||
+          adapter_transient_regs != 0 || adapter_rejected != 0 ||
+          adapter_sessions != 1) {
+        fail("HTP attention adapter counters do not match the executed schedule");
+      }
+      uint64_t adapter_execute_ns = 0, adapter_input_copy_ns = 0;
+      uint64_t adapter_transform_copy_ns = 0;
+      uint64_t adapter_output_copy_ns = 0, adapter_total_ns = 0;
+      uint64_t adapter_mem_register_ns = 0;
+      tq_decode_attention_htp_timings(
+          &adapter_execute_ns, &adapter_input_copy_ns,
+          &adapter_transform_copy_ns, &adapter_output_copy_ns,
+          &adapter_total_ns,
+          &adapter_mem_register_ns);
+      std::array<uint64_t, 9> profile{};
+      tq_decode_attention_htp_profile(profile.data());
+      if (profile[0] != 0) {
+        uint64_t component_ticks = 0;
+        for (size_t index = 2; index <= 7; ++index) {
+          component_ticks = checked_add_u64(
+              component_ticks, profile[index],
+              "HTP attention DSP profile component ticks");
+        }
+        if (profile[0] != 1 || profile[1] == 0 || profile[8] == 0 ||
+            profile[8] < component_ticks) {
+          fail("HTP attention DSP profile is incomplete or inconsistent");
+        }
+      }
+      std::cout << "ATTENTION_BACKEND_SUMMARY backend=htp"
+                << " htp_attention_calls="
+                << kv_append_stats_.htp_attention_calls
+                << " cpu_attention_calls="
+                << kv_append_stats_.cpu_attention_calls
+                << " adapter_graph_executes=" << adapter_executes
+                << " adapter_input_copies=" << adapter_input_copies
+                << " adapter_input_copy_bytes=" << adapter_input_copy_bytes
+                << " adapter_output_copies=" << adapter_output_copies
+                << " adapter_output_copy_bytes=" << adapter_output_copy_bytes
+                << " kv_output_staging_copies=" << adapter_staging
+                << " adapter_sessions_created=" << adapter_sessions
+                << " adapter_persistent_mem_registrations="
+                << adapter_persistent_regs
+                << " adapter_plane_reregistrations="
+                << adapter_transient_regs
+                << " adapter_rejected_calls=" << adapter_rejected
+                << " dispatch=one_layer_all_heads"
+                << " dense_kv_materialization_bytes=0"
+                << " host_fallback=0 pid=" << getpid() << '\n';
+      std::cout << "ATTENTION_NUMERICS backend=htp algorithm=packed-online"
+                << " cpu_control_algorithm="
+                << options_.cpu_attention_algorithm
+                << " shadow_reference="
+                << options_.attention_shadow_reference
+                << " pid=" << getpid() << '\n';
+      std::cout << "ATTENTION_BACKEND_TIMING backend=htp"
+                << " execute_ns=" << adapter_execute_ns
+                << " input_copy_ns=" << adapter_input_copy_ns
+                << " transform_copy_ns=" << adapter_transform_copy_ns
+                << " output_copy_ns=" << adapter_output_copy_ns
+                << " mem_register_ns=" << adapter_mem_register_ns
+                << " total_ns=" << adapter_total_ns
+                << " pid=" << getpid() << '\n';
+      std::cout << "PHASE4_ATTENTION_DSP_PROFILE backend=htp"
+                << " collect_performance=" << (options_.performance ? 1 : 0)
+                << " schema=" << profile[0]
+                << " qtimer_hz=" << profile[1]
+                << " packed_k_load_decode_ticks=" << profile[2]
+                << " qk_ticks=" << profile[3]
+                << " softmax_ticks=" << profile[4]
+                << " packed_v_load_decode_ticks=" << profile[5]
+                << " pv_ticks=" << profile[6]
+                << " normalize_ticks=" << profile[7]
+                << " total_ticks=" << profile[8]
+                << " pid=" << getpid() << '\n';
+      const uint32_t bucket_count =
+          tq_decode_attention_htp_sequence_bucket_count();
+      uint64_t bucket_calls_total = 0;
+      for (uint32_t bucket_index = 0; bucket_index < bucket_count;
+           ++bucket_index) {
+        uint32_t sequence_length = 0;
+        uint64_t bucket_calls = 0, bucket_execute_ns = 0;
+        uint64_t bucket_total_ns = 0;
+        std::array<uint64_t, 9> bucket_profile{};
+        if (tq_decode_attention_htp_sequence_bucket(
+                bucket_index, &sequence_length, &bucket_calls,
+                &bucket_execute_ns, &bucket_total_ns,
+                bucket_profile.data()) != TQ_STATUS_OK ||
+            sequence_length == 0 || bucket_calls == 0) {
+          fail("HTP attention sequence-length profile bucket is invalid");
+        }
+        bucket_calls_total = checked_add_u64(
+            bucket_calls_total, bucket_calls,
+            "HTP attention sequence-length profile calls");
+        std::cout << "PHASE4_ATTENTION_SEQUENCE_BUCKET backend=htp"
+                  << " sequence_length=" << sequence_length
+                  << " calls=" << bucket_calls
+                  << " execute_ns=" << bucket_execute_ns
+                  << " total_ns=" << bucket_total_ns
+                  << " schema=" << bucket_profile[0]
+                  << " qtimer_hz=" << bucket_profile[1]
+                  << " packed_k_load_decode_ticks=" << bucket_profile[2]
+                  << " qk_ticks=" << bucket_profile[3]
+                  << " softmax_ticks=" << bucket_profile[4]
+                  << " packed_v_load_decode_ticks=" << bucket_profile[5]
+                  << " pv_ticks=" << bucket_profile[6]
+                  << " normalize_ticks=" << bucket_profile[7]
+                  << " total_ticks=" << bucket_profile[8]
+                  << " pid=" << getpid() << '\n';
+      }
+      if (bucket_calls_total != adapter_calls) {
+        fail("HTP attention sequence-length buckets do not cover all calls");
+      }
+      for (const uint32_t requested : options_.attention_shadow_sequences) {
+        if (!std::binary_search(attention_shadow_matched_sequences_.begin(),
+                                attention_shadow_matched_sequences_.end(),
+                                requested)) {
+          fail("HTP attention CPU-shadow did not observe every requested "
+               "sequence boundary");
+        }
+      }
+      const bool automatic_shadow = automatic_attention_shadow_mode();
+      const bool selected_shadow =
+          !options_.attention_shadow_sequences.empty();
+      const bool shadow_enabled = automatic_shadow || selected_shadow;
+      if (attention_shadow_stats_.calls != attention_shadow_expected_calls_) {
+        fail("HTP attention CPU-shadow coverage is incomplete");
+      }
+      std::cout << "ATTENTION_SHADOW_SUMMARY enabled="
+                << (shadow_enabled ? 1 : 0)
+                << " calls=" << attention_shadow_stats_.calls
+                << " worst_relative_rms="
+                << attention_shadow_stats_.worst_relative_rms
+                << " minimum_cosine="
+                << attention_shadow_stats_.minimum_cosine
+                << " worst_normalized_max_abs="
+                << attention_shadow_stats_.worst_normalized_max_abs
+                << " worst_max_abs=" << attention_shadow_stats_.worst_max_abs
+                << " max_relative_rms_gate=0.0002"
+                << " min_cosine_gate=0.999999"
+                << " max_normalized_max_abs_gate=0.00005"
+                << " pid=" << getpid() << '\n';
+      const char* shadow_mode =
+          automatic_shadow && selected_shadow
+              ? "auto_selected"
+              : (automatic_shadow ? "auto"
+                                  : (selected_shadow ? "selected"
+                                                     : "disabled"));
+      std::cout << "ATTENTION_SHADOW_COVERAGE mode=" << shadow_mode
+                << " reference=" << options_.attention_shadow_reference
+                << " requested_sequences="
+                << format_u32_csv(options_.attention_shadow_sequences)
+                << " matched_sequences="
+                << format_u32_csv(attention_shadow_matched_sequences_)
+                << " expected_calls=" << attention_shadow_expected_calls_
+                << " actual_calls=" << attention_shadow_stats_.calls
+                << " pid=" << getpid() << '\n';
+#endif  // TQ_WITH_HTP_ATTENTION
+    } else {
+      if (kv_append_stats_.htp_attention_calls != 0) {
+        fail("CPU attention backend unexpectedly executed HTP attention");
+      }
+      std::cout << "ATTENTION_BACKEND_SUMMARY backend=cpu"
+                << " htp_attention_calls=0"
+                << " cpu_attention_calls="
+                << kv_append_stats_.cpu_attention_calls
+                << " adapter_graph_executes=0 adapter_input_copies=0"
+                << " adapter_input_copy_bytes=0 adapter_output_copies=0"
+                << " adapter_output_copy_bytes=0 kv_output_staging_copies=0"
+                << " adapter_sessions_created=0"
+                << " adapter_persistent_mem_registrations=0"
+                << " adapter_plane_reregistrations=0"
+                << " adapter_rejected_calls=0"
+                << " dispatch=cpu_reference dense_kv_materialization_bytes=0"
+                << " host_fallback=0 pid=" << getpid() << '\n';
+      std::cout << "ATTENTION_NUMERICS backend=cpu algorithm="
+                << options_.cpu_attention_algorithm
+                << " cpu_control_algorithm="
+                << options_.cpu_attention_algorithm
+                << " shadow_reference=none pid=" << getpid() << '\n';
     }
     if (require_prior_reads &&
         (read_totals_.key_vectors == 0 || read_totals_.value_vectors == 0)) {
@@ -4195,6 +4830,37 @@ class FullModelRunner {
     return config_.execution_profile == kChunkPplExecutionProfile;
   }
 
+  bool chunk_canary_mode() const {
+    return chunk_ppl_mode() && options_.chunk_limit_overridden;
+  }
+
+  bool automatic_attention_shadow_mode() const {
+    return options_.dump_intermediates || chunk_canary_mode();
+  }
+
+  bool should_run_attention_shadow(uint32_t sequence_length) const {
+    return automatic_attention_shadow_mode() ||
+           std::binary_search(options_.attention_shadow_sequences.begin(),
+                              options_.attention_shadow_sequences.end(),
+                              sequence_length);
+  }
+
+  TqDecodeAttentionKernel attention_shadow_kernel() const {
+    return options_.attention_shadow_reference == "packed-online"
+               ? &tq_decode_attention_packed_online_cpu
+               : &tq_decode_attention_cpu;
+  }
+
+  void record_attention_shadow_sequence(uint32_t sequence_length) {
+    if (!std::binary_search(attention_shadow_matched_sequences_.begin(),
+                            attention_shadow_matched_sequences_.end(),
+                            sequence_length)) {
+      attention_shadow_matched_sequences_.push_back(sequence_length);
+      std::sort(attention_shadow_matched_sequences_.begin(),
+                attention_shadow_matched_sequences_.end());
+    }
+  }
+
   std::unique_ptr<KvCacheStore> make_cache() const {
     if (config_.layers > std::numeric_limits<uint32_t>::max() ||
         config_.kv_heads > std::numeric_limits<uint32_t>::max() ||
@@ -4205,15 +4871,13 @@ class FullModelRunner {
     const auto heads = static_cast<uint32_t>(config_.kv_heads);
     const auto dimension = static_cast<uint32_t>(config_.head_dim);
     const std::array<uint8_t, 32> abi_id = parse_abi_id(config_.cache_abi_id);
-    // The HTP append backend requires an rpcmem/ION allocation the adapter can
-    // register with QnnMem.  --kv-store file overrides this as a deliberate
-    // negative control: the adapter must then reject the allocation.
-    // auto: rpcmem when the HTP backend needs it, file otherwise. Explicit
-    // file/rpcmem override it, so the CPU backend can be run on rpcmem for a
-    // backing-controlled comparison, and the HTP backend can be pointed at a
-    // file allocation as a negative control.
-    KvBacking backing = options_.kv_append_backend == "htp" ? KvBacking::kRpcmem
-                                                            : KvBacking::kFile;
+    // Either HTP adapter requires one rpcmem/ION allocation whose complete KV
+    // planes can be registered with QnnMem. --kv-store file remains a
+    // deliberate negative control that either adapter must reject. Explicit
+    // rpcmem also permits backing-controlled CPU/HTP comparisons.
+    const bool htp_uses_kv = options_.kv_append_backend == "htp" ||
+                             options_.attention_backend == "htp";
+    KvBacking backing = htp_uses_kv ? KvBacking::kRpcmem : KvBacking::kFile;
     if (options_.kv_store == "file") backing = KvBacking::kFile;
     if (options_.kv_store == "rpcmem") backing = KvBacking::kRpcmem;
     if (options_.kv_mode == "fp16") {
@@ -4227,12 +4891,26 @@ class FullModelRunner {
           cache_path_, layers, heads, dimension, static_cast<uint32_t>(capacity),
           abi_id, backing);
     }
-    if (config_.max_cache_tokens > std::numeric_limits<uint32_t>::max()) {
+    const size_t active_tokens =
+        chunk_ppl_mode() ? config_.input_tokens
+                         : config_.prefill_tokens + decode_steps_;
+    // CURRENT_PACKED stores one FP16 norm per token and aligns every head to
+    // 64 bytes.  A QNN tensor memhandle cannot describe padding between heads,
+    // so the active TQ4 capacity is rounded to 32 tokens (32 * 2 == 64).  The
+    // committed sequence length remains the real schedule length.
+    const uint64_t active_tq4_capacity =
+        align_up_u64(static_cast<uint64_t>(active_tokens), 32,
+                     "active TurboQuant KV capacity");
+    const size_t tq4_capacity =
+        options_.kv_capacity == "active"
+            ? static_cast<size_t>(active_tq4_capacity)
+            : config_.max_cache_tokens;
+    if (tq4_capacity > std::numeric_limits<uint32_t>::max()) {
       fail("TurboQuant KV capacity exceeds the native ABI");
     }
     return std::make_unique<TurboQuantKvStore>(
         cache_path_, layers, heads, dimension,
-        static_cast<uint32_t>(config_.max_cache_tokens), abi_id, backing);
+        static_cast<uint32_t>(tq4_capacity), abi_id, backing);
   }
 
   void load_resident_assets() {
@@ -4500,16 +5178,84 @@ class FullModelRunner {
       attention_invocation.metrics = &decode_metrics;
       attention_invocation.error_message = attention_error.data();
       attention_invocation.error_message_bytes = attention_error.size();
-      const uint32_t attention_status =
-          decode_attention_kernel_(&attention_invocation);
-      ++kv_append_stats_.cpu_attention_calls;
+      uint32_t attention_status = TQ_STATUS_EXECUTION_ERROR;
+      if (options_.attention_backend == "htp") {
+#ifdef TQ_WITH_HTP_ATTENTION
+        attention_status = tq_decode_attention_htp(&attention_invocation);
+        ++kv_append_stats_.htp_attention_calls;
+#else
+        fail("HTP attention requested from a build without the adapter");
+#endif
+      } else {
+        attention_status = decode_attention_kernel_(&attention_invocation);
+        ++kv_append_stats_.cpu_attention_calls;
+      }
       if (attention_status != TQ_STATUS_OK) {
-        fail("TQ_DECODE_ATTENTION_CPU failed: " +
+        // Fail closed: HTP attention never falls back to the CPU reference,
+        // and the application-owned committed sequence is not advanced.
+        fail("TQ_DECODE_ATTENTION failed (backend=" +
+             options_.attention_backend + "): " +
              std::string(attention_error.data()));
       }
       if (tq_kv_layer_metadata(kv_buffer)[layer].committed_tokens !=
           position_u32) {
         fail("attention kernel modified application-owned sequence metadata");
+      }
+
+      // In correctness/dump runs, compare the HTP result with the production
+      // CPU kernel on the exact same query, packed cache, transforms and mask.
+      // This isolates attention implementation error from downstream TQ4
+      // threshold discontinuities that can amplify a tiny earlier difference.
+      if (options_.attention_backend == "htp" &&
+          should_run_attention_shadow(sequence_length)) {
+        ++attention_shadow_expected_calls_;
+        record_attention_shadow_sequence(sequence_length);
+        std::vector<float> shadow_context(context.size(), 0.0f);
+        TqDecodeAttentionMetrics shadow_decode_metrics{};
+        std::array<char, 512> shadow_error{};
+        TqDecodeAttentionInvocation shadow_invocation = attention_invocation;
+        shadow_invocation.context =
+            TqMutableTensorF32{shadow_context.data(),
+                               static_cast<uint64_t>(shadow_context.size())};
+        shadow_invocation.collect_performance = 0;
+        shadow_invocation.metrics = &shadow_decode_metrics;
+        shadow_invocation.error_message = shadow_error.data();
+        shadow_invocation.error_message_bytes = shadow_error.size();
+        const uint32_t shadow_status =
+            attention_shadow_kernel()(&shadow_invocation);
+        if (shadow_status != TQ_STATUS_OK) {
+          fail("CPU attention shadow failed: " +
+               std::string(shadow_error.data()));
+        }
+        const AttentionShadowMetrics shadow =
+            compare_attention_contexts(shadow_context, context);
+        ++attention_shadow_stats_.calls;
+        attention_shadow_stats_.worst_relative_rms = std::max(
+            attention_shadow_stats_.worst_relative_rms,
+            shadow.relative_rms);
+        attention_shadow_stats_.minimum_cosine = std::min(
+            attention_shadow_stats_.minimum_cosine, shadow.cosine);
+        attention_shadow_stats_.worst_normalized_max_abs = std::max(
+            attention_shadow_stats_.worst_normalized_max_abs,
+            shadow.normalized_max_abs);
+        attention_shadow_stats_.worst_max_abs = std::max(
+            attention_shadow_stats_.worst_max_abs, shadow.max_abs);
+        std::cout << "ATTENTION_SHADOW step=" << step
+                  << " layer=" << layer
+                  << " sequence_length=" << sequence_length
+                  << " reference_algorithm="
+                  << options_.attention_shadow_reference
+                  << " relative_rms=" << shadow.relative_rms
+                  << " cosine=" << shadow.cosine
+                  << " normalized_max_abs=" << shadow.normalized_max_abs
+                  << " max_abs=" << shadow.max_abs
+                  << " pid=" << getpid() << '\n';
+        if (shadow.relative_rms > kAttentionShadowMaxRelativeRms ||
+            shadow.cosine < kAttentionShadowMinCosine ||
+            shadow.normalized_max_abs >
+                kAttentionShadowMaxNormalizedMaxAbs) {
+          fail("HTP attention differs from the same-invocation CPU shadow");
+        }
       }
 
       PerformanceTimePoint commit_started{};
@@ -4574,6 +5320,23 @@ class FullModelRunner {
                   << " before=" << position_start
                   << " after=" << sequence_length << " pid=" << getpid()
                   << '\n';
+      }
+      if (!all_finite(context)) {
+        fail("decode attention produced a non-finite context tensor");
+      }
+      if (options_.dump_intermediates) {
+        const std::string context_relative =
+            output_dir_relative_ + "/" + step + "_layer_" +
+            three_digits(layer) + "_attention_context.f32";
+        write_f32(plan_.root() + "/" + context_relative, context);
+        std::cout << "ATTENTION_CONTEXT step=" << step
+                  << " layer=" << layer << " rows=" << rows
+                  << " query_heads=" << config_.query_heads
+                  << " head_dim=" << config_.head_dim
+                  << " finite=1 path=" << context_relative
+                  << " mode=" << cache->mode()
+                  << " attention_backend=" << options_.attention_backend
+                  << " pid=" << getpid() << '\n';
       }
 
       AttentionPerformance attention;
@@ -4653,6 +5416,7 @@ class FullModelRunner {
           attention_total.calls != static_cast<uint64_t>(config_.layers)) {
         fail("Phase-7 step aggregate call count differs from the decoder plan");
       }
+      const bool cpu_attention = options_.attention_backend == "cpu";
       std::cout << "PHASE7_STEP step=" << step << " rows=" << rows
                 << " duration_ns=" << duration_ns
                 << " projection_calls=" << qnn.projection.calls
@@ -4675,18 +5439,40 @@ class FullModelRunner {
                 << " lm_head_recover_ns=" << qnn.lm_head.recover_ns
                 << " lm_head_native_input_bytes=" << qnn.lm_head.native_input_bytes
                 << " lm_head_native_output_bytes=" << qnn.lm_head.native_output_bytes
-                << " cpu_attention_calls=" << attention_total.calls
-                << " cpu_attention_qk_norm_rope_ns="
+                << " attention_backend=" << options_.attention_backend
+                << " attention_calls=" << attention_total.calls
+                << " attention_qk_norm_rope_ns="
                 << attention_total.qk_norm_rope_ns
-                << " cpu_attention_score_key_ns=" << attention_total.score_key_ns
-                << " cpu_attention_value_ns=" << attention_total.value_ns
-                << " cpu_attention_append_ns=" << attention_total.append_ns
-                << " cpu_attention_commit_ns=" << attention_total.commit_ns
-                << " cpu_attention_total_ns=" << attention_total.total_ns
-                << " cpu_attention_logical_read_bytes="
+                << " attention_score_key_ns=" << attention_total.score_key_ns
+                << " attention_value_ns=" << attention_total.value_ns
+                << " attention_append_ns=" << attention_total.append_ns
+                << " attention_commit_ns=" << attention_total.commit_ns
+                << " attention_total_ns=" << attention_total.total_ns
+                << " attention_logical_read_bytes="
                 << attention_total.logical_read_bytes
+                << " attention_logical_append_bytes="
+                << attention_total.logical_append_bytes
+                << " cpu_attention_calls="
+                << (cpu_attention ? attention_total.calls : UINT64_C(0))
+                << " cpu_attention_qk_norm_rope_ns="
+                << (cpu_attention ? attention_total.qk_norm_rope_ns : UINT64_C(0))
+                << " cpu_attention_score_key_ns="
+                << (cpu_attention ? attention_total.score_key_ns : UINT64_C(0))
+                << " cpu_attention_value_ns="
+                << (cpu_attention ? attention_total.value_ns : UINT64_C(0))
+                << " cpu_attention_append_ns="
+                << (cpu_attention ? attention_total.append_ns : UINT64_C(0))
+                << " cpu_attention_commit_ns="
+                << (cpu_attention ? attention_total.commit_ns : UINT64_C(0))
+                << " cpu_attention_total_ns="
+                << (cpu_attention ? attention_total.total_ns : UINT64_C(0))
+                << " cpu_attention_logical_read_bytes="
+                << (cpu_attention ? attention_total.logical_read_bytes
+                                  : UINT64_C(0))
                 << " cpu_attention_logical_append_bytes="
-                << attention_total.logical_append_bytes << " pid=" << getpid() << '\n';
+                << (cpu_attention ? attention_total.logical_append_bytes
+                                  : UINT64_C(0))
+                << " pid=" << getpid() << '\n';
     }
     if (!options_.performance) {
       const std::string relative = output_dir_relative_ + "/" + step + "_logits.f32";
@@ -4732,14 +5518,25 @@ class FullModelRunner {
   TqKvAppendKernel kv_append_kernel_ = &tq_kv_append_cpu;
   TqDecodeAttentionKernel decode_attention_kernel_ =
       &tq_decode_attention_cpu;
-  // Phase-3D backend evidence: which kernel executed every append, and that
-  // attention stayed on the CPU.  Checked fail-closed at the end of the run.
+  // Phase-3D/4 backend evidence. Checked fail-closed at the end of the run so
+  // neither HTP operation can silently fall back to its CPU implementation.
   struct KvAppendBackendStats {
     uint64_t cpu_append_calls = 0;
     uint64_t htp_append_calls = 0;
     uint64_t cpu_attention_calls = 0;
+    uint64_t htp_attention_calls = 0;
   };
   KvAppendBackendStats kv_append_stats_;
+  struct AttentionShadowStats {
+    uint64_t calls = 0;
+    double worst_relative_rms = 0.0;
+    double minimum_cosine = 1.0;
+    double worst_normalized_max_abs = 0.0;
+    double worst_max_abs = 0.0;
+  };
+  AttentionShadowStats attention_shadow_stats_;
+  uint64_t attention_shadow_expected_calls_ = 0;
+  std::vector<uint32_t> attention_shadow_matched_sequences_;
   bool kv_durable_sync_ = true;
 };
 
@@ -4747,11 +5544,18 @@ void usage() {
   std::cerr << "usage: phase2_full_model --plan full_model.plan "
                "[--backend libQnnHtp.so] [--system libQnnSystem.so] "
                "[--kv-mode fp16|tq4-lm-wht] [--token-mode teacher|greedy] "
-               "[--decode-steps N] [--chunk-size 128] [--input-ids PATH] "
+               "[--decode-steps N] [--chunk-size 128] [--chunk-limit 1] "
+               "[--input-ids PATH] "
                "[--output-dir RELATIVE] "
                "[--cache-path RELATIVE] [--dump-intermediates 0|1] "
                "[--performance 0|1] [--kv-append-backend cpu|htp] "
-               "[--kv-append-adapter-dir DIR] [--kv-store auto|file|rpcmem]\n";
+               "[--kv-append-adapter-dir DIR] "
+               "[--attention-backend cpu|htp] "
+               "[--attention-adapter-dir DIR] "
+               "[--cpu-attention-algorithm two-pass|packed-online] "
+               "[--attention-shadow-reference two-pass|packed-online] "
+               "[--attention-shadow-sequences 128,256,...] "
+               "[--kv-store auto|file|rpcmem] [--kv-capacity plan|active]\n";
 }
 
 }  // namespace
@@ -4897,6 +5701,30 @@ extern "C" uint32_t tq_decode_attention_cpu(
   }
 }
 
+// Validation-only entry point shared with the HTP fused-attention adapter.
+// It is the same single source used by both CPU attention implementations and
+// performs no cache/context write, allowing the adapter to reject malformed
+// calls before it dereferences transforms or registers any memory.
+extern "C" uint32_t tq_decode_attention_validate(
+    const TqDecodeAttentionInvocation* invocation) {
+  if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
+  tq_write_abi_error(invocation->error_message, invocation->error_message_bytes,
+                     "");
+  try {
+    (void)tq_validate_decode_attention_invocation(*invocation);
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes, error.what());
+    return TQ_STATUS_INVALID_ARGUMENT;
+  } catch (...) {
+    tq_write_abi_error(invocation->error_message,
+                       invocation->error_message_bytes,
+                       "unknown decode-attention validation failure");
+    return TQ_STATUS_INVALID_ARGUMENT;
+  }
+}
+
 extern "C" uint32_t tq_decode_attention_packed_online_cpu(
     const TqDecodeAttentionInvocation* invocation) {
   if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
@@ -5019,9 +5847,13 @@ int main(int argc, char** argv) {
                                    : root + "/libQnnSystem.so";
     const std::unordered_set<std::string> allowed = {
         "plan",          "backend",      "system",       "kv-mode",
-        "token-mode",    "decode-steps", "chunk-size",   "input-ids",    "output-dir",
+        "token-mode",    "decode-steps", "chunk-size",   "chunk-limit",
+        "input-ids",     "output-dir",
         "cache-path",    "dump-intermediates", "performance",
-        "kv-append-backend", "kv-append-adapter-dir", "kv-store"};
+        "kv-append-backend", "kv-append-adapter-dir", "attention-backend",
+        "attention-adapter-dir", "cpu-attention-algorithm",
+        "attention-shadow-reference", "attention-shadow-sequences",
+        "kv-store", "kv-capacity"};
     for (const auto& argument : args) {
       if (allowed.find(argument.first) == allowed.end()) {
         fail("unknown CLI argument --" + argument.first);

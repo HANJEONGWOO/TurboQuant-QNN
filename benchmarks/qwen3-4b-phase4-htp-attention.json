@@ -1,0 +1,245 @@
+{
+  "schema_version": 2,
+  "scope": "qwen3_4b_phase4_htp_fused_attention_acceptance",
+  "measured_at": "2026-08-16",
+  "status": "SUBSTANTIALLY_DONE",
+  "model": {
+    "id": "Qwen/Qwen3-4B",
+    "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+    "layers": 36,
+    "query_heads": 32,
+    "kv_heads": 8,
+    "head_dim": 128
+  },
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850",
+    "htp_arch": "V81",
+    "qairt": "2.48.0.260626"
+  },
+  "workload": {
+    "profile": "chunk_ppl_128",
+    "schedule": "8 x M=128 teacher-forced chunks",
+    "input_tokens": 1024,
+    "target_count": 1023,
+    "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
+  },
+  "implementation_contract": {
+    "linear_path": "HTP all_fp16_v1",
+    "kv_append_backend": "htp",
+    "attention_dispatch": "one_layer_all_heads_one_graph_execute",
+    "kv_access": "CURRENT_PACKED direct tile load",
+    "softmax": "online",
+    "registration": "all logical cache planes covered by per-layer persistent slice handles",
+    "invocation_plane_reregistrations": 0,
+    "dense_kv_materialization_bytes": 0,
+    "kv_output_or_full_cache_staging_copies": 0,
+    "host_fallback": false,
+    "correctness_gate": "B_cpu_packed_online_vs_C_htp_packed_online",
+    "recurrence_diagnostic": "A_cpu_two_pass_vs_B_cpu_packed_online",
+    "combined_diagnostic": "A_cpu_two_pass_vs_C_htp_packed_online"
+  },
+  "acceptance_thresholds": {
+    "max_relative_rms": 0.03,
+    "min_cosine": 0.9995,
+    "max_normalized_absolute_error": 0.04,
+    "min_argmax_rate": 0.99
+  },
+  "results": {
+    "fp16": {
+      "cpu_attention": {
+        "perplexity": 9.962310750844026,
+        "summed_nll_fp32": 2351.681655883789
+      },
+      "cpu_packed_online_attention": {
+        "perplexity": 9.962032287498266,
+        "summed_nll_fp32": 2351.653060913086,
+        "relative_ppl_change_vs_cpu_two_pass_percent": -0.0027951682368132502
+      },
+      "htp_attention": {
+        "perplexity": 9.96340900354186,
+        "summed_nll_fp32": 2351.7944259643555,
+        "relative_ppl_change_vs_cpu_packed_online_percent": 0.013819630411382455,
+        "relative_ppl_change_vs_cpu_two_pass_percent": 0.011024075892662744,
+        "htp_linear_calls": 2024,
+        "htp_append_calls": 288,
+        "append_graph_executes": 4608,
+        "htp_attention_calls": 288,
+        "attention_graph_executes": 288,
+        "persistent_attention_registrations": 77
+      },
+      "correctness": {
+        "worst_relative_rms": 0.010912812263556296,
+        "minimum_cosine": 0.9999515981791741,
+        "worst_normalized_max_abs": 0.003998316498316498,
+        "argmax_rate": 1.0,
+        "passed": true
+      },
+      "same_invocation_shadow": {
+        "calls": 288,
+        "worst_relative_rms": 1.54062e-06,
+        "minimum_cosine": 1.0,
+        "worst_normalized_max_abs": 3.37381e-06,
+        "passed": true
+      },
+      "recurrence_plus_backend_diagnostic": {
+        "worst_relative_rms": 0.020401706371990232,
+        "minimum_cosine": 0.999800744755248,
+        "worst_normalized_max_abs": 0.008064516129032258,
+        "argmax_rate": 0.9990234375,
+        "passed": true
+      },
+      "verdict": "PASS_HARDWARE"
+    },
+    "tq4_lm_wht": {
+      "cpu_attention": {
+        "perplexity": 10.929988319258289,
+        "summed_nll_fp32": 2446.5149688720703
+      },
+      "cpu_packed_online_attention": {
+        "perplexity": 11.03639613253984,
+        "summed_nll_fp32": 2456.4261169433594,
+        "relative_ppl_change_vs_cpu_two_pass_percent": 0.9735400457296484
+      },
+      "htp_attention": {
+        "perplexity": 11.906368834833234,
+        "summed_nll_fp32": 2534.046142578125,
+        "relative_ppl_change_vs_cpu_packed_online_percent": 7.88276074767158,
+        "relative_ppl_change_vs_cpu_two_pass_percent": 8.93304262598884,
+        "htp_linear_calls": 2024,
+        "htp_append_calls": 288,
+        "append_graph_executes": 4608,
+        "htp_attention_calls": 288,
+        "attention_graph_executes": 288,
+        "persistent_attention_registrations": 155
+      },
+      "correctness": {
+        "worst_relative_rms": 1.077294961559642,
+        "minimum_cosine": 0.6922466212502278,
+        "worst_normalized_max_abs": 0.3972333176691729,
+        "argmax_rate": 0.9521484375,
+        "passed": false
+      },
+      "same_invocation_shadow": {
+        "calls": 288,
+        "worst_relative_rms": 1.34905e-06,
+        "minimum_cosine": 1.0,
+        "worst_normalized_max_abs": 3.50686e-06,
+        "passed": true
+      },
+      "recurrence_plus_backend_diagnostic": {
+        "worst_relative_rms": 1.6127052872164997,
+        "minimum_cosine": 0.334582386507944,
+        "worst_normalized_max_abs": 0.43623581647755305,
+        "argmax_rate": 0.9521484375,
+        "passed": false
+      },
+      "verdict": "OP_LOCAL_PASS_END_TO_END_GATE_FAIL"
+    },
+    "quantization_quality": {
+      "cpu_two_pass_tq4_ppl_increase_vs_fp16_percent": 9.713384701759885,
+      "cpu_packed_online_tq4_ppl_increase_vs_fp16_percent": 10.784585052889595,
+      "htp_packed_online_tq4_ppl_increase_vs_fp16_percent": 19.500954247694512
+    }
+  },
+  "negative_control": {
+    "repo_path": "benchmarks/qwen3-4b-phase4-negative-control.json",
+    "sha256": "c45dcd15b750f6e5d830ba907ddfb7dd7d0e569f1e741bb0bdf8f2797a005221",
+    "status": "PASS_HARDWARE",
+    "case": "non-rpcmem KV backing rejected before commit/attention/logits"
+  },
+  "fault_retry": {
+    "repo_path": "benchmarks/phase4_attention_fault_retry_receipt.json",
+    "sha256": "085b3ec3d9de1d7c12017db7f7074b3f16d45a070b8a78bc5dd58c7a5fbcafc0",
+    "status": "PASS_HARDWARE",
+    "case": "post-execute fault preserves app-visible state and same-session retry succeeds"
+  },
+  "positive_evidence": {
+    "repo_path": "benchmarks/qwen3-4b-phase4-positive-evidence.json",
+    "sha256": "c38c7f2f07d08ce408eeb5bcd90afc4e2075a1ca06f0b1b0140a436825c6bc40",
+    "schema_version": 2,
+    "archives": 22
+  },
+  "phase_verdict": {
+    "phase4a_fp16": "PASS_HARDWARE",
+    "phase4b_tq4": "OP_LOCAL_PASS_END_TO_END_GATE_FAIL",
+    "phase4c_profiling": "IMPLEMENTED_AND_MEASURED_ON_CURRENT_SOURCE_1_7B_DIAGNOSTIC",
+    "overall": "SUBSTANTIALLY_DONE",
+    "blocker": "TQ4-LM-WHT passes the 288-call same-invocation HTP kernel gate but fails the independent B CPU packed-online versus C HTP packed-online end-to-end gate; C raises PPL by 7.88% versus B."
+  },
+  "evidence": {
+    "qwen3_4b": {
+      "fp16_cpu_attention_ppl": {
+        "path": "benchmarks/qwen3-4b-phase4-fp16-cpu-attention-ppl.json",
+        "sha256": "bda0e0b2d1521e5d8e71aa163afc256cbbf1bc54017cdc36fccf22e41e2f6f5d"
+      },
+      "fp16_cpu_packed_online_attention_ppl": {
+        "path": "benchmarks/qwen3-4b-phase4-fp16-cpu-packed-online-attention-ppl.json",
+        "sha256": "36be8da241fe91623ef1305edccdc1a330129ce70d87bad0a7d01f1b0519bd3a"
+      },
+      "fp16_htp_attention_ppl": {
+        "path": "benchmarks/qwen3-4b-phase4-fp16-htp-attention-ppl.json",
+        "sha256": "597b5db489242649adf67e2bff338b00b441c7d12d3ea484e3f2a6814c2c0b22"
+      },
+      "fp16_recurrence_plus_backend_comparison": {
+        "path": "benchmarks/qwen3-4b-phase4-fp16-full-comparison.json",
+        "sha256": "ed32e7ab104ba15c71b8fd47ee63cb24b61b192147a17656b16d8309dc79f098"
+      },
+      "fp16_backend_only_comparison": {
+        "path": "benchmarks/qwen3-4b-phase4-fp16-packed-online-comparison.json",
+        "sha256": "64631687b1955cc37a29cf04a56648f3e95554072fc49bf4dd1b2c46fea2f183"
+      },
+      "tq4_cpu_attention_ppl": {
+        "path": "benchmarks/qwen3-4b-phase4-tq4-cpu-attention-ppl.json",
+        "sha256": "96f3b9f46e41be610d3feb6095410e2452fed5ccee8f83f62295b95c5a64acdf"
+      },
+      "tq4_cpu_packed_online_attention_ppl": {
+        "path": "benchmarks/qwen3-4b-phase4-tq4-cpu-packed-online-attention-ppl.json",
+        "sha256": "c73187a8654db7f9a5a76e438df3337f0d9e2034573b96697cef32c1b3088509"
+      },
+      "tq4_htp_attention_ppl": {
+        "path": "benchmarks/qwen3-4b-phase4-tq4-htp-attention-ppl.json",
+        "sha256": "69bc83ec54f06e6dc8e15b16d6cadaf8569f1497b2c91290791266b7ec61e08a"
+      },
+      "tq4_recurrence_plus_backend_comparison": {
+        "path": "benchmarks/qwen3-4b-phase4-tq4-full-comparison.json",
+        "sha256": "03a6b32562fcf4c3ecc2cbebe995a19725ae6a524a724ed3311df1a9219fcbe1"
+      },
+      "tq4_backend_only_comparison": {
+        "path": "benchmarks/qwen3-4b-phase4-tq4-packed-online-comparison.json",
+        "sha256": "8c0a9ae990be1c2c5704469cbb682b4c69f7f4309d8fc012d50d6ef3ef721ba1"
+      },
+      "attention_build_receipt_sha256": "f27525360a168d7d3ccc32905109d19c37db5d986702a65adedfc8e124e6d0ec",
+      "stage_provenance_sha256": "abb8085384b2111ee10cdef61de2bae1ef30104e260e357214122581072e7a2c",
+      "full_model_plan_sha256": "7a65777ffca73e503ee98267bfdba7b1b959b1fb82251dce81186c15dcaa10a1"
+    },
+    "qwen3_1_7b_diagnostics": {
+      "fp16_smoke": {
+        "path": "benchmarks/qwen3-1.7b-phase4-fp16-smoke-comparison.json",
+        "sha256": "fe82e38c25f41a0fe215dae28db61555d79d4c67cc60a9eab899228c3eec3aae"
+      },
+      "tq4_smoke": {
+        "path": "benchmarks/qwen3-1.7b-phase4-tq4-smoke-comparison.json",
+        "sha256": "58e9111be0b908e594aa72254483897acf1f6ce46e57de781149f81ad812bd44"
+      },
+      "tq4_first_divergence": {
+        "path": "benchmarks/qwen3-1.7b-phase4-tq4-first-divergence.json",
+        "sha256": "896be7c0820fca23432641e4e97e2354b184dcc305132e364b1564f94bbe5bf0"
+      },
+      "fp16_profile": {
+        "path": "benchmarks/qwen3-1.7b-phase4-fp16-profile.json",
+        "sha256": "e1b010d0987f1e543531fbc26ce5bba96bc0031d4e120e79861979ce1c86c3f0"
+      },
+      "tq4_profile": {
+        "path": "benchmarks/qwen3-1.7b-phase4-tq4-profile.json",
+        "sha256": "4fe4bd095f6cf0e2946877903a99cd6b83060010484ffbad304b495eb693dd78"
+      }
+    }
+  },
+  "limitations": [
+    "The strict B CPU packed-online versus C HTP packed-online TQ4 end-to-end gate fails; the phase is not marked complete.",
+    "The 288 same-invocation shadows cover all 36 layers at sequence lengths 128 through 1024 and pass, but they do not make the independently propagated TQ4 outputs pass.",
+    "Phase-4C uses an instrumented 1.7B M=16 plus two M=1 smoke and is not a canonical 4B TPOT baseline.",
+    "Multi-allocation concurrency, greedy generation, and production performance tuning remain outside the stated single-session teacher-forced acceptance scope."
+  ]
+}

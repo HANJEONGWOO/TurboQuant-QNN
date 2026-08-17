@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and verify the Phase-4 attention foundation on a real S26:
 #   one layer/all heads -> one HTP graphExecute
-#   complete KV planes registered once and reused
+#   every KV layer slice registered once and selected/reused
 #   direct packed tiles -> online softmax -> context (no dense full-cache copy)
 set -euo pipefail
 
@@ -31,6 +31,27 @@ build_op_package() {
   cp "$QNN_ROOT/examples/QNN/OpPackage/HTP/QHPI"/*.h "$build/"
   cp "$QNN_ROOT/examples/QNN/OpPackage/HTP/Makefile" "$build/"
   cp "$REPO/device/tq_decode_attention_fused_op.cpp" "$build/"
+
+  python3 - "$build/Makefile" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "$(WORK)/hexagon-v81/%.o: %.cpp | $(WORK)/hexagon-v81"
+flags = (
+    "-mhvx-qfloat -mhvx-ieee-fp -mllvm -enable-xqf-gen=true "
+    "-mllvm -hexagon-qfloat-mode=strict-ieee"
+)
+if text.count(needle) != 1:
+    raise SystemExit("QAIRT V81 qfloat build-flags anchor changed")
+path.write_text(
+    text
+    + "\n# TurboQuant fused attention only: preserve stock-op numerical flags.\n"
+    + "$(WORK)/hexagon-v81/tq_decode_attention_fused_op.o: "
+    + f"HEXAGON_CXX_FLAGS_V81 += {flags}\n"
+)
+PY
 
   python3 - "$build/ExampleOpPackageInterface.cpp" <<'PY'
 from pathlib import Path
@@ -180,9 +201,9 @@ export ADSP_LIBRARY_PATH=$REMOTE:/vendor/dsp/cdsp:/vendor/lib/rfsa/adsp:/system/
     "$ADB" -s "$ANDROID_SERIAL" logcat -d 2>/dev/null \
       | grep -iE "Matched kernel.*tqDecodeAttention${encoding^}Impl" \
       > "$EVIDENCE/${encoding}_kernel.logcat.txt" || true
-    local expected_planes=2
+    local expected_planes=4  # 2 planes * 2 layers
     local expected_transform_updates=0
-    [[ "$encoding" == tq4 ]] && expected_planes=4
+    [[ "$encoding" == tq4 ]] && expected_planes=8  # 4 planes * 2 layers
     [[ "$encoding" == tq4 ]] && expected_transform_updates=2
     if grep -q "EXIT=0" "$log" && \
        grep -q "ATTENTION_FOUNDATION_SUMMARY encoding=$encoding all_heads_one_execute=1 graph_executes=2 persistent_plane_registrations=$expected_planes plane_reregistrations=0 current_packed_descriptor=1 production_cache_factory=1 layer_transform_updates=$expected_transform_updates transform_reregistrations=0 dense_kv_materialization_bytes=0 token_tile=16 scalar_position_inputs=1 pass=1" "$log"; then

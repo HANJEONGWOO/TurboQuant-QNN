@@ -17,6 +17,7 @@ import copy
 import contextlib
 import gc
 import json
+import math
 import os
 import re
 import shlex
@@ -70,8 +71,11 @@ from turboquant_qnn.phase2.full_model import (
     WEIGHT_PROFILE_QKV_W16A16,
     WEIGHT_PROFILE_W8A16,
     StageProvenance,
+    active_tq4_capacity,
     activation_transport_contract,
     assert_minimal_stage,
+    optional_attention_stage_files,
+    optional_shared_htp_stage_files,
     optional_stage_files,
     build_device_plan,
     build_receipt_id,
@@ -83,6 +87,7 @@ from turboquant_qnn.phase2.full_model import (
     expected_graphs,
     expected_calibration_samples,
     execution_graph_shapes,
+    execution_input_tokens,
     execution_steps as full_model_execution_steps,
     full_model_native_source_sha256,
     full_model_scope,
@@ -128,6 +133,7 @@ W16_BUILDER = (
 )
 RUNNER_SOURCE = ROOT / "device" / "phase2_full_model.cpp"
 HTP_APPEND_SOURCE = ROOT / "device" / "tq_kv_append_htp.cpp"
+HTP_ATTENTION_SOURCE = ROOT / "device" / "tq_decode_attention_htp.cpp"
 QNN_OPTIONS = {
     "weight_bits": 8,
     "activation_bits": 16,
@@ -1818,6 +1824,10 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
         raise FileNotFoundError(f"full-model native runner missing: {RUNNER_SOURCE}")
     if not HTP_APPEND_SOURCE.exists():
         raise FileNotFoundError(f"HTP KV append adapter missing: {HTP_APPEND_SOURCE}")
+    if not HTP_ATTENTION_SOURCE.exists():
+        raise FileNotFoundError(
+            f"HTP decode-attention adapter missing: {HTP_ATTENTION_SOURCE}"
+        )
     subprocess.run(
         [
             str(compiler),
@@ -1829,10 +1839,12 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
             "-Wconversion",
             "-static-libstdc++",
             "-DTQ_WITH_HTP_APPEND",
+            "-DTQ_WITH_HTP_ATTENTION",
             "-I",
             str(sdk_root / "include" / "QNN"),
             str(RUNNER_SOURCE),
             str(HTP_APPEND_SOURCE),
+            str(HTP_ATTENTION_SOURCE),
             "-ldl",
             "-o",
             str(output),
@@ -1852,10 +1864,143 @@ def _runtime_files(env: QnnEnv) -> list[Path]:
     ]
 
 
-def _chunk_runtime_names(kv_mode: str) -> tuple[str, str, str]:
+def _attention_output_tag(
+    kv_mode: str,
+    attention_backend: str = "cpu",
+    kv_store: str = "auto",
+    cpu_attention_algorithm: str = "two-pass",
+    attention_shadow_reference: str = "two-pass",
+    attention_shadow_sequences: tuple[int, ...] = (),
+    kv_append_backend: str = "cpu",
+) -> str:
     if kv_mode not in ("fp16", "tq4-lm-wht"):
         raise ValueError(f"unsupported chunk PPL KV mode: {kv_mode}")
-    tag = kv_mode
+    if attention_backend not in ("cpu", "htp"):
+        raise ValueError(f"unsupported attention backend: {attention_backend}")
+    if kv_store not in ("auto", "file", "rpcmem"):
+        raise ValueError(f"unsupported KV store: {kv_store}")
+    if cpu_attention_algorithm not in ("two-pass", "packed-online"):
+        raise ValueError(f"unsupported CPU attention algorithm: {cpu_attention_algorithm}")
+    if attention_shadow_reference not in ("two-pass", "packed-online"):
+        raise ValueError(
+            f"unsupported attention shadow reference: {attention_shadow_reference}"
+        )
+    if any(type(value) is not int or value <= 0 for value in attention_shadow_sequences):
+        raise ValueError("attention shadow sequences must be positive integers")
+    if tuple(sorted(set(attention_shadow_sequences))) != attention_shadow_sequences:
+        raise ValueError("attention shadow sequences must be sorted and unique")
+    if attention_shadow_sequences and attention_backend != "htp":
+        raise ValueError("attention shadow sequences require the HTP backend")
+    if kv_append_backend not in ("cpu", "htp"):
+        raise ValueError(f"unsupported KV append backend: {kv_append_backend}")
+    if attention_backend == "htp":
+        tag = f"{kv_mode}.htp_attention"
+    elif cpu_attention_algorithm == "packed-online":
+        tag = f"{kv_mode}.cpu_packed_online"
+    elif kv_store == "rpcmem":
+        tag = f"{kv_mode}.cpu_attention_rpcmem"
+    else:
+        tag = kv_mode
+    if attention_backend == "cpu" and cpu_attention_algorithm == "packed-online" and kv_store == "rpcmem":
+        tag += ".rpcmem"
+    # Keep the canonical HTP-append A/B/C names stable.  CPU append is an
+    # explicitly namespaced diagnostic so it cannot overwrite those files.
+    phase4_like = (
+        kv_store == "rpcmem"
+        or attention_backend == "htp"
+        or cpu_attention_algorithm == "packed-online"
+        or bool(attention_shadow_sequences)
+    )
+    if kv_append_backend == "cpu" and phase4_like:
+        tag += ".cpu_append"
+    if attention_shadow_sequences:
+        sequence_tag = "-".join(str(value) for value in attention_shadow_sequences)
+        reference_tag = attention_shadow_reference.replace("-", "_")
+        tag += f".shadow_{reference_tag}.s{sequence_tag}"
+    return tag
+
+
+def _attention_shadow_sequences_arg(text: str) -> tuple[int, ...]:
+    try:
+        values = tuple(int(item) for item in text.split(","))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "attention shadow sequences must be comma-separated integers"
+        ) from error
+    if (
+        not values
+        or any(value <= 0 for value in values)
+        or tuple(sorted(set(values))) != values
+    ):
+        raise argparse.ArgumentTypeError(
+            "attention shadow sequences must be positive, sorted and unique"
+        )
+    return values
+
+
+def _chunk_runtime_names(
+    kv_mode: str,
+    attention_backend: str = "cpu",
+    kv_store: str = "auto",
+    cpu_attention_algorithm: str = "two-pass",
+    attention_shadow_reference: str = "two-pass",
+    attention_shadow_sequences: tuple[int, ...] = (),
+    kv_append_backend: str = "cpu",
+) -> tuple[str, str, str]:
+    tag = _attention_output_tag(
+        kv_mode,
+        attention_backend,
+        kv_store,
+        cpu_attention_algorithm,
+        attention_shadow_reference,
+        attention_shadow_sequences,
+        kv_append_backend,
+    )
+    return tag, f"outputs_{tag}", f"tq_cache_{tag}.bin"
+
+
+def _non_chunk_runtime_names(
+    kv_mode: str,
+    attention_backend: str = "cpu",
+    kv_store: str = "auto",
+    cpu_attention_algorithm: str = "two-pass",
+    attention_shadow_reference: str = "two-pass",
+    attention_shadow_sequences: tuple[int, ...] = (),
+    kv_append_backend: str = "cpu",
+) -> tuple[str, str, str]:
+    """Mirror the non-chunk shell paths without changing legacy CPU names."""
+
+    tag = _attention_output_tag(
+        kv_mode,
+        attention_backend,
+        kv_store,
+        cpu_attention_algorithm,
+        attention_shadow_reference,
+        attention_shadow_sequences,
+        kv_append_backend,
+    )
+    phase4_like = (
+        kv_store == "rpcmem"
+        or attention_backend == "htp"
+        or cpu_attention_algorithm == "packed-online"
+        or bool(attention_shadow_sequences)
+    )
+    if kv_append_backend == "cpu" and phase4_like:
+        return tag, f"outputs_{tag}", f"tq_cache_{tag}.bin"
+    if attention_backend == "htp" and not attention_shadow_sequences:
+        return tag, "outputs_htp_attention", "tq_cache_htp_attention.bin"
+    if (
+        attention_backend == "cpu"
+        and cpu_attention_algorithm == "two-pass"
+        and kv_store == "rpcmem"
+    ):
+        return tag, "outputs_cpu_attention_rpcmem", "tq_cache_cpu_attention_rpcmem.bin"
+    if (
+        attention_backend == "cpu"
+        and cpu_attention_algorithm == "two-pass"
+        and kv_store != "rpcmem"
+    ):
+        return tag, "outputs", "tq_cache.bin"
     return tag, f"outputs_{tag}", f"tq_cache_{tag}.bin"
 
 
@@ -1874,17 +2019,66 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'case "$KV_MODE" in fp16|tq4-lm-wht) ;; *) echo "invalid KV mode" >&2; exit 64 ;; esac',
                 'KV_APPEND_BACKEND="${2:-cpu}"',
                 'case "$KV_APPEND_BACKEND" in cpu|htp) ;; *) echo "invalid KV append backend" >&2; exit 64 ;; esac',
+                'ATTENTION_BACKEND="${3:-cpu}"',
+                'case "$ATTENTION_BACKEND" in cpu|htp) ;; *) echo "invalid attention backend" >&2; exit 64 ;; esac',
+                'KV_STORE="${4:-auto}"',
+                'case "$KV_STORE" in auto|file|rpcmem) ;; *) echo "invalid KV store" >&2; exit 64 ;; esac',
+                'DUMP_INTERMEDIATES="${5:-0}"',
+                'case "$DUMP_INTERMEDIATES" in 0|1) ;; *) echo "invalid dump-intermediates" >&2; exit 64 ;; esac',
+                'PERFORMANCE="${6:-0}"',
+                'case "$PERFORMANCE" in 0|1) ;; *) echo "invalid performance mode" >&2; exit 64 ;; esac',
+                'KV_CAPACITY="${7:-plan}"',
+                'case "$KV_CAPACITY" in plan|active) ;; *) echo "invalid KV capacity mode" >&2; exit 64 ;; esac',
+                'CHUNK_LIMIT="${8:-all}"',
+                'case "$CHUNK_LIMIT" in all|1) ;; *) echo "invalid chunk limit" >&2; exit 64 ;; esac',
+                'CPU_ATTENTION_ALGORITHM="${9:-two-pass}"',
+                'case "$CPU_ATTENTION_ALGORITHM" in two-pass|packed-online) ;; *) echo "invalid CPU attention algorithm" >&2; exit 64 ;; esac',
+                'ATTENTION_SHADOW_REFERENCE="${10:-two-pass}"',
+                'case "$ATTENTION_SHADOW_REFERENCE" in two-pass|packed-online) ;; *) echo "invalid attention shadow reference" >&2; exit 64 ;; esac',
+                'ATTENTION_SHADOW_SEQUENCES="${11:-none}"',
+                'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
                 'BACKEND_ARGS=""',
                 'if [ "$KV_APPEND_BACKEND" = htp ]; then '
                 'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
                 'BACKEND_ARGS="--kv-append-backend htp --kv-append-adapter-dir $ROOT/kv_append"; fi',
-                'OUTPUT_DIR="outputs_${KV_MODE}"',
-                'CACHE_PATH="tq_cache_${KV_MODE}.bin"',
+                'ATTENTION_ARGS=""',
+                'OUTPUT_TAG="$KV_MODE"',
+                'if [ "$ATTENTION_BACKEND" = cpu ] && [ "$CPU_ATTENTION_ALGORITHM" = packed-online ]; then '
+                'OUTPUT_TAG="${KV_MODE}.cpu_packed_online"; fi',
+                'if [ "$ATTENTION_BACKEND" = htp ]; then '
+                'export ADSP_LIBRARY_PATH="$ROOT/kv_attention:$ADSP_LIBRARY_PATH"; '
+                'ATTENTION_ARGS="--attention-backend htp --attention-adapter-dir $ROOT/kv_attention"; '
+                'OUTPUT_TAG="${KV_MODE}.htp_attention"; fi',
+                'if [ "$ATTENTION_BACKEND" = cpu ] && [ "$KV_STORE" = rpcmem ]; then '
+                'if [ "$CPU_ATTENTION_ALGORITHM" = packed-online ]; then '
+                'OUTPUT_TAG="${KV_MODE}.cpu_packed_online.rpcmem"; else '
+                'OUTPUT_TAG="${KV_MODE}.cpu_attention_rpcmem"; fi; fi',
+                'if [ "$KV_APPEND_BACKEND" = cpu ]; then case '
+                '"$KV_STORE:$ATTENTION_BACKEND:$CPU_ATTENTION_ALGORITHM:$ATTENTION_SHADOW_SEQUENCES" in '
+                'auto:cpu:two-pass:none|file:cpu:two-pass:none) ;; '
+                '*) OUTPUT_TAG="${OUTPUT_TAG}.cpu_append" ;; esac; fi',
+                'SHADOW_ARGS=""',
+                'if [ "$ATTENTION_SHADOW_SEQUENCES" != none ]; then '
+                'REFERENCE_TAG="$(echo "$ATTENTION_SHADOW_REFERENCE" | tr - _)"; '
+                'SEQUENCE_TAG="$(echo "$ATTENTION_SHADOW_SEQUENCES" | tr , -)"; '
+                'OUTPUT_TAG="${OUTPUT_TAG}.shadow_${REFERENCE_TAG}.s${SEQUENCE_TAG}"; '
+                'SHADOW_ARGS="--attention-shadow-sequences $ATTENTION_SHADOW_SEQUENCES"; fi',
+                'CANARY_ARGS=""',
+                'if [ "$CHUNK_LIMIT" = 1 ]; then '
+                'OUTPUT_TAG="${OUTPUT_TAG}.canary_chunk1"; '
+                'CANARY_ARGS="--chunk-limit 1"; fi',
+                'OUTPUT_DIR="outputs_${OUTPUT_TAG}"',
+                'CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"',
                 'rm -rf "$ROOT/$OUTPUT_DIR"',
                 'rm -f "$ROOT/$CACHE_PATH"',
                 'exec "$ROOT/phase2_full_model" --plan "$ROOT/full_model.plan" '
                 '--kv-mode "$KV_MODE" --token-mode teacher --chunk-size 128 '
-                '--output-dir "$OUTPUT_DIR" --cache-path "$CACHE_PATH" $BACKEND_ARGS',
+                '--output-dir "$OUTPUT_DIR" --cache-path "$CACHE_PATH" '
+                '--kv-store "$KV_STORE" --dump-intermediates "$DUMP_INTERMEDIATES" '
+                '--performance "$PERFORMANCE" --kv-capacity "$KV_CAPACITY" '
+                '--cpu-attention-algorithm "$CPU_ATTENTION_ALGORITHM" '
+                '--attention-shadow-reference "$ATTENTION_SHADOW_REFERENCE" '
+                '$SHADOW_ARGS $CANARY_ARGS $BACKEND_ARGS $ATTENTION_ARGS',
                 "",
             )
         )
@@ -1900,14 +2094,70 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'case "$KV_MODE" in fp16|tq4-lm-wht) ;; *) echo "invalid KV mode" >&2; exit 64 ;; esac',
             'KV_APPEND_BACKEND="${2:-cpu}"',
             'case "$KV_APPEND_BACKEND" in cpu|htp) ;; *) echo "invalid KV append backend" >&2; exit 64 ;; esac',
+            'ATTENTION_BACKEND="${3:-cpu}"',
+            'case "$ATTENTION_BACKEND" in cpu|htp) ;; *) echo "invalid attention backend" >&2; exit 64 ;; esac',
+            'KV_STORE="${4:-auto}"',
+            'case "$KV_STORE" in auto|file|rpcmem) ;; *) echo "invalid KV store" >&2; exit 64 ;; esac',
+            'DUMP_INTERMEDIATES="${5:-0}"',
+            'case "$DUMP_INTERMEDIATES" in 0|1) ;; *) echo "invalid dump-intermediates" >&2; exit 64 ;; esac',
+            'PERFORMANCE="${6:-0}"',
+            'case "$PERFORMANCE" in 0|1) ;; *) echo "invalid performance mode" >&2; exit 64 ;; esac',
+            'DECODE_STEPS="${7:-default}"',
+            'case "$DECODE_STEPS" in default) ;; *[!0-9]*) echo "invalid decode steps" >&2; exit 64 ;; *) ;; esac',
+            'KV_CAPACITY="${8:-plan}"',
+            'case "$KV_CAPACITY" in plan|active) ;; *) echo "invalid KV capacity mode" >&2; exit 64 ;; esac',
+            'CPU_ATTENTION_ALGORITHM="${9:-two-pass}"',
+            'case "$CPU_ATTENTION_ALGORITHM" in two-pass|packed-online) ;; *) echo "invalid CPU attention algorithm" >&2; exit 64 ;; esac',
+            'ATTENTION_SHADOW_REFERENCE="${10:-two-pass}"',
+            'case "$ATTENTION_SHADOW_REFERENCE" in two-pass|packed-online) ;; *) echo "invalid attention shadow reference" >&2; exit 64 ;; esac',
+            'ATTENTION_SHADOW_SEQUENCES="${11:-none}"',
+            'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
             'BACKEND_ARGS=""',
             'if [ "$KV_APPEND_BACKEND" = htp ]; then '
             'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
             'BACKEND_ARGS="--kv-append-backend htp --kv-append-adapter-dir $ROOT/kv_append"; fi',
-            'rm -rf "$ROOT/outputs"',
-            'rm -f "$ROOT/tq_cache.bin"',
+            'ATTENTION_ARGS=""',
+            'OUTPUT_DIR="outputs"',
+            'CACHE_PATH="tq_cache.bin"',
+            'OUTPUT_TAG="$KV_MODE"',
+            'if [ "$ATTENTION_BACKEND" = cpu ] && [ "$CPU_ATTENTION_ALGORITHM" = packed-online ]; then '
+            'OUTPUT_TAG="${KV_MODE}.cpu_packed_online"; '
+            'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"; fi',
+            'if [ "$ATTENTION_BACKEND" = cpu ] && [ "$KV_STORE" = rpcmem ]; then '
+            'if [ "$CPU_ATTENTION_ALGORITHM" = packed-online ]; then '
+            'OUTPUT_TAG="${KV_MODE}.cpu_packed_online.rpcmem"; '
+            'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"; else '
+            'OUTPUT_DIR="outputs_cpu_attention_rpcmem"; '
+            'CACHE_PATH="tq_cache_cpu_attention_rpcmem.bin"; fi; fi',
+            'if [ "$ATTENTION_BACKEND" = htp ]; then '
+            'export ADSP_LIBRARY_PATH="$ROOT/kv_attention:$ADSP_LIBRARY_PATH"; '
+            'ATTENTION_ARGS="--attention-backend htp --attention-adapter-dir $ROOT/kv_attention"; '
+            'OUTPUT_TAG="${KV_MODE}.htp_attention"; '
+            'OUTPUT_DIR="outputs_htp_attention"; CACHE_PATH="tq_cache_htp_attention.bin"; fi',
+            'if [ "$KV_APPEND_BACKEND" = cpu ]; then case '
+            '"$KV_STORE:$ATTENTION_BACKEND:$CPU_ATTENTION_ALGORITHM:$ATTENTION_SHADOW_SEQUENCES" in '
+            'auto:cpu:two-pass:none|file:cpu:two-pass:none) ;; '
+            '*) OUTPUT_TAG="${OUTPUT_TAG}.cpu_append"; '
+            'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin" ;; esac; fi',
+            'SHADOW_ARGS=""',
+            'if [ "$ATTENTION_SHADOW_SEQUENCES" != none ]; then '
+            'REFERENCE_TAG="$(echo "$ATTENTION_SHADOW_REFERENCE" | tr - _)"; '
+            'SEQUENCE_TAG="$(echo "$ATTENTION_SHADOW_SEQUENCES" | tr , -)"; '
+            'OUTPUT_TAG="${OUTPUT_TAG}.shadow_${REFERENCE_TAG}.s${SEQUENCE_TAG}"; '
+            'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"; '
+            'SHADOW_ARGS="--attention-shadow-sequences $ATTENTION_SHADOW_SEQUENCES"; fi',
+            'rm -rf "$ROOT/$OUTPUT_DIR"',
+            'rm -f "$ROOT/$CACHE_PATH"',
+            'DECODE_ARGS=""',
+            'if [ "$DECODE_STEPS" != default ]; then DECODE_ARGS="--decode-steps $DECODE_STEPS"; fi',
             'exec "$ROOT/phase2_full_model" --plan "$ROOT/full_model.plan" '
-            '--kv-mode "$KV_MODE" $BACKEND_ARGS',
+            '--kv-mode "$KV_MODE" --output-dir "$OUTPUT_DIR" '
+            '--cache-path "$CACHE_PATH" --kv-store "$KV_STORE" '
+            '--dump-intermediates "$DUMP_INTERMEDIATES" --performance "$PERFORMANCE" '
+            '--kv-capacity "$KV_CAPACITY" '
+            '--cpu-attention-algorithm "$CPU_ATTENTION_ALGORITHM" '
+            '--attention-shadow-reference "$ATTENTION_SHADOW_REFERENCE" '
+            '$SHADOW_ARGS $DECODE_ARGS $BACKEND_ARGS $ATTENTION_ARGS',
             "",
         )
     )
@@ -1958,6 +2208,34 @@ def stage_artifacts(args: argparse.Namespace) -> None:
             destination = stage_dir / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
+        shared_skel = adapter_source / "libOpPkgExample_v81skel.so"
+        if not shared_skel.is_file():
+            raise FileNotFoundError(f"KV append V81 package missing: {shared_skel}")
+        shutil.copy2(shared_skel, stage_dir / "libOpPkgExample_v81skel.so")
+    attention_dir = getattr(args, "attention_adapter_dir", None)
+    if attention_dir is not None:
+        attention_source = Path(attention_dir).expanduser().resolve()
+        for relative in sorted(optional_attention_stage_files()):
+            name = relative.rsplit("/", 1)[-1]
+            source = attention_source / name
+            if not source.is_file():
+                raise FileNotFoundError(
+                    f"HTP decode-attention adapter artifact missing: {source}"
+                )
+            destination = stage_dir / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        # CDSP resolves the V81 package by basename from the process cwd.  The
+        # Phase-4 package is the authoritative unified four-op skel (append +
+        # attention).  When a historical Phase-3 append-only directory is
+        # supplied alongside it, replace only its V81 skel copy; its ARM
+        # provider/model libraries remain valid for the append adapter.
+        root_skel = stage_dir / "libOpPkgExample_v81skel.so"
+        attention_skel = stage_dir / "kv_attention/libOpPkgExample_v81skel.so"
+        shutil.copy2(attention_skel, root_skel)
+        append_skel = stage_dir / "kv_append/libOpPkgExample_v81skel.so"
+        if append_skel.exists():
+            shutil.copy2(attention_skel, append_skel)
     (stage_dir / "full_model.plan").write_text(plan)
     _compile_runner(env.sdk_root, ndk_root, stage_dir / "phase2_full_model")
     for source in _runtime_files(env):
@@ -2030,6 +2308,146 @@ def _verify_stage(stage_dir: Path, artifact_dir: Path, remote_dir: str) -> dict[
         num_layers=num_layers,
     )
     return provenance
+
+
+def _validate_attention_build_receipt(
+    stage_dir: Path,
+    manifest: Mapping[str, object],
+    *,
+    performance: bool,
+    kv_capacity: str,
+) -> dict[str, object]:
+    """Bind an HTP-attention run to one audited adapter build.
+
+    Profile-instrumented graphs have a different output contract and must not
+    be used for canonical correctness/PPL runs.  Conversely, a profiling run
+    must not silently consume an uninstrumented graph.  The receipt also binds
+    every adapter/model byte and its compile-time geometry to this stage.
+    """
+
+    if kv_capacity not in ("plan", "active"):
+        raise ValueError("--kv-capacity must be plan or active")
+    relative_receipt = "kv_attention/phase4_attention_build_receipt.json"
+    receipt_path = stage_dir / relative_receipt
+    if not receipt_path.is_file():
+        raise FileNotFoundError(
+            "HTP attention stage has no Phase-4 build receipt; restage from "
+            "an audited --attention-adapter-dir"
+        )
+    try:
+        receipt = json.loads(receipt_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError("Phase-4 attention build receipt is unreadable") from error
+    if not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int:
+        raise RuntimeError("Phase-4 attention build receipt schema is invalid")
+    if receipt["schema_version"] != 1:
+        raise RuntimeError("unsupported Phase-4 attention build receipt schema")
+    instrumented = receipt.get("profile_instrumented")
+    if type(instrumented) is not bool:
+        raise RuntimeError(
+            "Phase-4 attention build receipt has no boolean profile mode"
+        )
+    if instrumented != performance:
+        raise RuntimeError(
+            "Phase-4 attention adapter profile mode does not match --performance: "
+            f"receipt={instrumented} requested={performance}; use separate canonical "
+            "and instrumented adapter stages"
+        )
+
+    model = manifest["model"]
+    kv_interface = manifest["device_kv_interface"]
+    active_capacity = execution_input_tokens(manifest)
+    expected_geometry = {
+        "layers": int(model["num_hidden_layers"]),
+        "query_heads": int(model["num_attention_heads"]),
+        "kv_heads": int(model["num_key_value_heads"]),
+        "head_dim": int(model["head_dim"]),
+        "capacity_mode": kv_capacity,
+        "fp16_capacity": active_capacity,
+        "tq4_capacity": (
+            int(kv_interface["max_tokens"])
+            if kv_capacity == "plan"
+            else active_tq4_capacity(manifest)
+        ),
+        "row_shapes": [1, 16, 128],
+    }
+    geometry = receipt.get("geometry")
+    if not isinstance(geometry, dict) or geometry != expected_geometry:
+        raise RuntimeError(
+            "Phase-4 attention adapter geometry/capacity does not match the "
+            f"manifest and --kv-capacity: receipt={geometry!r} "
+            f"expected={expected_geometry!r}"
+        )
+    for key, expected_value in expected_geometry.items():
+        actual_value = geometry[key]
+        if key == "row_shapes":
+            if not isinstance(actual_value, list) or any(
+                type(value) is not int for value in actual_value
+            ):
+                raise RuntimeError("Phase-4 attention row-shape types are invalid")
+        elif type(actual_value) is not type(expected_value):
+            raise RuntimeError(
+                f"Phase-4 attention geometry field {key!r} has an invalid type"
+            )
+
+    plan = receipt.get("plan")
+    if not isinstance(plan, dict):
+        raise RuntimeError("Phase-4 attention build receipt has no plan binding")
+    # Keep the source-plan digest well formed as provenance, but do not demand
+    # byte identity with the staged plan: unrelated linear-graph fields (for
+    # example numeric_format) may evolve without changing any attention
+    # compile-time input.  The complete attention-relevant geometry is checked
+    # field-by-field above.
+    checked_sha256(
+        plan.get("sha256"), field="phase4_attention_build_receipt.plan.sha256"
+    )
+
+    attention_files = optional_attention_stage_files()
+    artifact_paths = {
+        Path(relative).name: relative
+        for relative in attention_files
+        if relative.endswith(".so")
+    }
+    if len(artifact_paths) != sum(
+        1 for relative in attention_files if relative.endswith(".so")
+    ):
+        raise RuntimeError("Phase-4 attention stage has duplicate artifact basenames")
+    artifact_sha = receipt.get("artifact_sha256")
+    if not isinstance(artifact_sha, dict) or set(artifact_sha) != set(artifact_paths):
+        raise RuntimeError(
+            "Phase-4 attention receipt artifact inventory does not match the "
+            f"runtime adapter inventory: receipt={sorted(artifact_sha) if isinstance(artifact_sha, dict) else artifact_sha!r} "
+            f"expected={sorted(artifact_paths)}"
+        )
+    changed: list[str] = []
+    for name, relative in sorted(artifact_paths.items()):
+        expected_sha = checked_sha256(
+            artifact_sha[name],
+            field=f"phase4_attention_build_receipt.artifact_sha256[{name}]",
+        )
+        path = stage_dir / relative
+        if not path.is_file() or sha256_file(path) != expected_sha:
+            changed.append(relative)
+    skel_sha = checked_sha256(
+        artifact_sha["libOpPkgExample_v81skel.so"],
+        field=(
+            "phase4_attention_build_receipt.artifact_sha256"
+            "[libOpPkgExample_v81skel.so]"
+        ),
+    )
+    for relative in (
+        "libOpPkgExample_v81skel.so",
+        "kv_append/libOpPkgExample_v81skel.so",
+    ):
+        path = stage_dir / relative
+        if path.exists() and (not path.is_file() or sha256_file(path) != skel_sha):
+            changed.append(relative)
+    if changed:
+        raise RuntimeError(
+            "staged Phase-4 attention bytes differ from their build receipt: "
+            f"changed={sorted(changed)}"
+        )
+    return receipt
 
 
 def _windows_path(path: Path) -> str:
@@ -2184,6 +2602,7 @@ def _push_stage_files(
 _KV_APPEND_SUMMARY_RE = re.compile(
     r"^KV_APPEND_BACKEND_SUMMARY backend=(cpu|htp) htp_append_calls=(\d+) "
     r"cpu_append_calls=(\d+) cpu_attention_calls=(\d+) "
+    r"htp_attention_calls=(\d+) "
     r"adapter_graph_executes=(\d+) adapter_input_copies=(\d+) "
     r"adapter_input_copy_bytes=(\d+) kv_output_staging_copies=(\d+) "
     r"adapter_sessions_created=(\d+) adapter_persistent_mem_registrations=(\d+) "
@@ -2211,14 +2630,16 @@ def _parse_kv_append_backend_summary(
     matches = _KV_APPEND_SUMMARY_RE.findall(log)
     if len(matches) != 1:
         raise RuntimeError("device log must carry exactly one KV append backend summary")
-    (backend, htp_calls, cpu_calls, attention_calls, executes, input_copies,
+    (backend, htp_calls, cpu_calls, cpu_attention_calls, htp_attention_calls,
+     executes, input_copies,
      input_copy_bytes, staging, sessions, persistent_regs, transient_regs,
      rejected, _pid) = matches[0]
     summary = {
         "backend": backend,
         "htp_append_calls": int(htp_calls),
         "cpu_append_calls": int(cpu_calls),
-        "cpu_attention_calls": int(attention_calls),
+        "cpu_attention_calls": int(cpu_attention_calls),
+        "htp_attention_calls": int(htp_attention_calls),
         "adapter_graph_executes": int(executes),
         "adapter_input_copies": int(input_copies),
         "adapter_input_copy_bytes": int(input_copy_bytes),
@@ -2239,7 +2660,6 @@ def _parse_kv_append_backend_summary(
         expected = {
             "htp_append_calls": appends,
             "cpu_append_calls": 0,
-            "cpu_attention_calls": appends,
             "adapter_graph_executes": appends * kv_heads * 2,
             "kv_output_staging_copies": 0,
             "adapter_sessions_created": 1,
@@ -2249,7 +2669,6 @@ def _parse_kv_append_backend_summary(
         expected = {
             "htp_append_calls": 0,
             "cpu_append_calls": appends,
-            "cpu_attention_calls": appends,
             "adapter_graph_executes": 0,
             "kv_output_staging_copies": 0,
             "adapter_sessions_created": 0,
@@ -2260,11 +2679,280 @@ def _parse_kv_append_backend_summary(
         for key, value in expected.items()
         if summary[key] != value
     }
+    if summary["cpu_attention_calls"] + summary["htp_attention_calls"] != appends:
+        mismatched["total_attention_calls"] = (
+            summary["cpu_attention_calls"] + summary["htp_attention_calls"],
+            appends,
+        )
     if mismatched:
         raise RuntimeError(
             f"KV append backend counters differ from the executed schedule: {mismatched}"
         )
     return summary
+
+
+_ATTENTION_SUMMARY_RE = re.compile(
+    r"^ATTENTION_BACKEND_SUMMARY backend=(cpu|htp) "
+    r"htp_attention_calls=(\d+) cpu_attention_calls=(\d+) "
+    r"adapter_graph_executes=(\d+) adapter_input_copies=(\d+) "
+    r"adapter_input_copy_bytes=(\d+) adapter_output_copies=(\d+) "
+    r"adapter_output_copy_bytes=(\d+) kv_output_staging_copies=(\d+) "
+    r"adapter_sessions_created=(\d+) adapter_persistent_mem_registrations=(\d+) "
+    r"adapter_plane_reregistrations=(\d+) adapter_rejected_calls=(\d+) "
+    r"dispatch=(\S+) dense_kv_materialization_bytes=(\d+) "
+    r"host_fallback=0 pid=(\d+)$",
+    re.MULTILINE,
+)
+
+
+def _parse_attention_backend_summary(
+    log: str, *, expected_backend: str, execution: Mapping[str, object]
+) -> dict[str, object]:
+    """Independently prove CPU or one-layer/all-head HTP attention dispatch."""
+
+    matches = _ATTENTION_SUMMARY_RE.findall(log)
+    if len(matches) != 1:
+        raise RuntimeError("device log must carry exactly one attention backend summary")
+    (backend, htp_calls, cpu_calls, executes, input_copies, input_bytes,
+     output_copies, output_bytes, staging, sessions, persistent_regs,
+     transient_regs, rejected, dispatch, dense_bytes, _pid) = matches[0]
+    result = {
+        "backend": backend,
+        "htp_attention_calls": int(htp_calls),
+        "cpu_attention_calls": int(cpu_calls),
+        "adapter_graph_executes": int(executes),
+        "adapter_input_copies": int(input_copies),
+        "adapter_input_copy_bytes": int(input_bytes),
+        "adapter_output_copies": int(output_copies),
+        "adapter_output_copy_bytes": int(output_bytes),
+        "kv_output_staging_copies": int(staging),
+        "adapter_sessions_created": int(sessions),
+        "adapter_persistent_mem_registrations": int(persistent_regs),
+        "adapter_plane_reregistrations": int(transient_regs),
+        "adapter_rejected_calls": int(rejected),
+        "dispatch": dispatch,
+        "dense_kv_materialization_bytes": int(dense_bytes),
+        "host_fallback": False,
+    }
+    if backend != expected_backend:
+        raise RuntimeError(
+            f"device ran attention backend {backend!r}, expected {expected_backend!r}"
+        )
+    calls = int(execution["kv_commits"])
+    expected = {
+        "htp_attention_calls": calls if backend == "htp" else 0,
+        "cpu_attention_calls": calls if backend == "cpu" else 0,
+        "adapter_graph_executes": calls if backend == "htp" else 0,
+        "kv_output_staging_copies": 0,
+        "adapter_sessions_created": 1 if backend == "htp" else 0,
+        "adapter_plane_reregistrations": 0,
+        "adapter_rejected_calls": 0,
+        "dense_kv_materialization_bytes": 0,
+    }
+    mismatched = {
+        key: (result[key], value)
+        for key, value in expected.items()
+        if result[key] != value
+    }
+    if backend == "htp":
+        if (
+            result["adapter_input_copies"] < calls
+            or result["adapter_input_copy_bytes"] <= 0
+            or result["adapter_output_copies"] != calls
+            or result["adapter_output_copy_bytes"] <= 0
+            or result["adapter_persistent_mem_registrations"] == 0
+            or result["dispatch"] != "one_layer_all_heads"
+        ):
+            mismatched["htp_contract"] = (
+                "invalid",
+                "one-execute persistent-plane with explicit query/context copies",
+            )
+    else:
+        cpu_zero_fields = (
+            "adapter_input_copies",
+            "adapter_input_copy_bytes",
+            "adapter_output_copies",
+            "adapter_output_copy_bytes",
+            "adapter_persistent_mem_registrations",
+        )
+        for field in cpu_zero_fields:
+            if result[field] != 0:
+                mismatched[field] = (result[field], 0)
+        if result["dispatch"] != "cpu_reference":
+            mismatched["dispatch"] = (result["dispatch"], "cpu_reference")
+    if mismatched:
+        raise RuntimeError(
+            f"attention backend counters differ from the executed schedule: {mismatched}"
+        )
+    return result
+
+
+_ATTENTION_NUMERICS_RE = re.compile(
+    r"^ATTENTION_NUMERICS backend=(cpu|htp) "
+    r"algorithm=(two-pass|packed-online) "
+    r"cpu_control_algorithm=(two-pass|packed-online) "
+    r"shadow_reference=(none|two-pass|packed-online) pid=(\d+)$",
+    re.MULTILINE,
+)
+
+
+def _parse_attention_numerics(
+    log: str,
+    *,
+    expected_backend: str,
+    cpu_attention_algorithm: str,
+    attention_shadow_reference: str,
+) -> dict[str, str]:
+    matches = _ATTENTION_NUMERICS_RE.findall(log)
+    if len(matches) != 1:
+        raise RuntimeError("device log must carry exactly one attention numerics marker")
+    backend, algorithm, cpu_control, shadow_reference, _pid = matches[0]
+    expected_algorithm = (
+        cpu_attention_algorithm if expected_backend == "cpu" else "packed-online"
+    )
+    expected_shadow = (
+        attention_shadow_reference if expected_backend == "htp" else "none"
+    )
+    if (
+        backend != expected_backend
+        or algorithm != expected_algorithm
+        or cpu_control != cpu_attention_algorithm
+        or shadow_reference != expected_shadow
+    ):
+        raise RuntimeError("attention numerical algorithm marker differs from CLI")
+    return {
+        "backend": backend,
+        "algorithm": algorithm,
+        "cpu_control_algorithm": cpu_control,
+        "shadow_reference": shadow_reference,
+    }
+
+
+_ATTENTION_SHADOW_SUMMARY_RE = re.compile(
+    r"^ATTENTION_SHADOW_SUMMARY enabled=(0|1) calls=(\d+) "
+    r"worst_relative_rms=([0-9eE+.-]+) minimum_cosine=([0-9eE+.-]+) "
+    r"worst_normalized_max_abs=([0-9eE+.-]+) worst_max_abs=([0-9eE+.-]+) "
+    r"max_relative_rms_gate=0\.0002 min_cosine_gate=0\.999999 "
+    r"max_normalized_max_abs_gate=0\.00005 pid=(\d+)$",
+    re.MULTILINE,
+)
+
+_ATTENTION_SHADOW_COVERAGE_RE = re.compile(
+    r"^ATTENTION_SHADOW_COVERAGE "
+    r"mode=(disabled|auto|selected|auto_selected) "
+    r"reference=(two-pass|packed-online) "
+    r"requested_sequences=(\S+) matched_sequences=(\S+) "
+    r"expected_calls=(\d+) actual_calls=(\d+) pid=(\d+)$",
+    re.MULTILINE,
+)
+
+
+def _parse_marker_sequences(text: str) -> tuple[int, ...]:
+    if text == "none":
+        return ()
+    try:
+        values = tuple(int(value) for value in text.split(","))
+    except ValueError as error:
+        raise RuntimeError("attention shadow coverage carries malformed sequences") from error
+    if (
+        any(value <= 0 for value in values)
+        or tuple(sorted(set(values))) != values
+    ):
+        raise RuntimeError("attention shadow coverage sequences are not canonical")
+    return values
+
+
+def _parse_attention_shadow_coverage(
+    log: str,
+    *,
+    automatic: bool,
+    requested_sequences: tuple[int, ...],
+    reference: str,
+    layers: int,
+    total_attention_calls: int,
+) -> dict[str, object]:
+    matches = _ATTENTION_SHADOW_COVERAGE_RE.findall(log)
+    if len(matches) != 1:
+        raise RuntimeError(
+            "HTP attention log must carry exactly one CPU-shadow coverage marker"
+        )
+    (mode, marker_reference, requested_text, matched_text,
+     expected_text, actual_text, _pid) = matches[0]
+    requested = _parse_marker_sequences(requested_text)
+    matched = _parse_marker_sequences(matched_text)
+    selected = bool(requested_sequences)
+    expected_mode = (
+        "auto_selected"
+        if automatic and selected
+        else "auto" if automatic else "selected" if selected else "disabled"
+    )
+    expected_calls = (
+        total_attention_calls if automatic else layers * len(requested_sequences)
+    )
+    if not automatic and not selected:
+        expected_calls = 0
+    actual_calls = int(actual_text)
+    if (
+        mode != expected_mode
+        or marker_reference != reference
+        or requested != requested_sequences
+        or int(expected_text) != expected_calls
+        or actual_calls != expected_calls
+        or (selected and not set(requested_sequences).issubset(matched))
+        or (not automatic and matched != requested_sequences)
+        or (not automatic and not selected and matched)
+    ):
+        raise RuntimeError("HTP attention CPU-shadow coverage is incomplete")
+    return {
+        "mode": mode,
+        "reference_algorithm": marker_reference,
+        "requested_sequences": list(requested),
+        "matched_sequences": list(matched),
+        "expected_calls": expected_calls,
+        "actual_calls": actual_calls,
+    }
+
+
+def _parse_attention_shadow_summary(
+    log: str, *, enabled: bool, expected_calls: int
+) -> dict[str, object]:
+    matches = _ATTENTION_SHADOW_SUMMARY_RE.findall(log)
+    if len(matches) != 1:
+        raise RuntimeError(
+            "HTP attention log must carry exactly one CPU-shadow summary"
+        )
+    (enabled_text, calls_text, rel_text, cosine_text, normalized_text,
+     max_abs_text, _pid) = matches[0]
+    result = {
+        "enabled": enabled_text == "1",
+        "calls": int(calls_text),
+        "worst_relative_rms": float(rel_text),
+        "minimum_cosine": float(cosine_text),
+        "worst_normalized_max_abs": float(normalized_text),
+        "worst_max_abs": float(max_abs_text),
+        "max_relative_rms_gate": 2.0e-4,
+        "min_cosine_gate": 0.999999,
+        "max_normalized_max_abs_gate": 5.0e-5,
+    }
+    required_calls = expected_calls if enabled else 0
+    if (
+        result["enabled"] is not enabled
+        or result["calls"] != required_calls
+        or not all(
+            math.isfinite(float(result[key]))
+            for key in (
+                "worst_relative_rms",
+                "minimum_cosine",
+                "worst_normalized_max_abs",
+                "worst_max_abs",
+            )
+        )
+        or float(result["worst_relative_rms"]) > 2.0e-4
+        or float(result["minimum_cosine"]) < 0.999999
+        or float(result["worst_normalized_max_abs"]) > 5.0e-5
+    ):
+        raise RuntimeError("HTP attention CPU-shadow gate failed")
+    return result
 
 
 def run_device(args: argparse.Namespace) -> None:
@@ -2303,7 +2991,7 @@ def run_device(args: argparse.Namespace) -> None:
     if kv_append_backend == "htp":
         missing_adapter = sorted(
             name
-            for name in optional_stage_files()
+            for name in optional_stage_files() | optional_shared_htp_stage_files()
             if not (stage_dir / name).is_file()
         )
         if missing_adapter:
@@ -2311,22 +2999,168 @@ def run_device(args: argparse.Namespace) -> None:
                 "HTP KV append backend requires the adapter artifacts in the "
                 f"stage; missing={missing_adapter} (stage with --kv-append-adapter-dir)"
             )
+    attention_backend = str(getattr(args, "attention_backend", "cpu"))
+    if attention_backend not in ("cpu", "htp"):
+        raise ValueError("--attention-backend must be cpu or htp")
+    if attention_backend == "htp":
+        missing_attention = sorted(
+            name
+            for name in (
+                optional_attention_stage_files() | optional_shared_htp_stage_files()
+            )
+            if not (stage_dir / name).is_file()
+        )
+        if missing_attention:
+            raise FileNotFoundError(
+                "HTP attention backend requires model-specific adapter artifacts "
+                f"in the stage; missing={missing_attention} "
+                "(stage with --attention-adapter-dir)"
+            )
+    cpu_attention_algorithm = str(
+        getattr(args, "cpu_attention_algorithm", "two-pass")
+    )
+    if cpu_attention_algorithm not in ("two-pass", "packed-online"):
+        raise ValueError(
+            "--cpu-attention-algorithm must be two-pass or packed-online"
+        )
+    attention_shadow_reference = str(
+        getattr(args, "attention_shadow_reference", "two-pass")
+    )
+    if attention_shadow_reference not in ("two-pass", "packed-online"):
+        raise ValueError(
+            "--attention-shadow-reference must be two-pass or packed-online"
+        )
+    attention_shadow_sequences = tuple(
+        getattr(args, "attention_shadow_sequences", ())
+    )
+    if attention_shadow_sequences and attention_backend != "htp":
+        raise ValueError(
+            "--attention-shadow-sequences requires --attention-backend htp"
+        )
+    kv_store = str(getattr(args, "kv_store", "auto"))
+    if kv_store not in ("auto", "file", "rpcmem"):
+        raise ValueError("--kv-store must be auto, file or rpcmem")
+    dump_intermediates = bool(getattr(args, "dump_intermediates", False))
+    performance = bool(getattr(args, "performance", False))
+    if performance and attention_shadow_sequences:
+        raise ValueError(
+            "--performance is incompatible with --attention-shadow-sequences"
+        )
+    decode_steps = getattr(args, "decode_steps", None)
+    chunk_limit = getattr(args, "chunk_limit", None)
+    if chunk_limit is not None:
+        if type(chunk_limit) is not int or chunk_limit != 1:
+            raise ValueError("bounded chunk diagnostic accepts only --chunk-limit 1")
+        if profile != EXECUTION_PROFILE_CHUNK_PPL_128:
+            raise ValueError("--chunk-limit requires a chunk_ppl_128 artifact")
+        if dump_intermediates:
+            raise ValueError(
+                "bounded chunk diagnostic uses its mandatory CPU shadow and "
+                "does not permit intermediate dumps"
+            )
+    if decode_steps is not None and int(decode_steps) < 0:
+        raise ValueError("--decode-steps must be non-negative")
+    if decode_steps is not None and int(decode_steps) != int(
+        manifest["schedule"]["decode_steps"]
+    ):
+        raise ValueError(
+            "--decode-steps must match the immutable manifest schedule; build a "
+            "separate artifact for a different fixed-shape profile"
+        )
+    kv_capacity = str(getattr(args, "kv_capacity", "plan"))
+    if kv_capacity not in ("plan", "active"):
+        raise ValueError("--kv-capacity must be plan or active")
+    attention_build_receipt = None
+    if attention_backend == "htp":
+        attention_build_receipt = _validate_attention_build_receipt(
+            stage_dir,
+            manifest,
+            performance=performance,
+            kv_capacity=kv_capacity,
+        )
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
-        output_tag, remote_output_dir, remote_cache_name = _chunk_runtime_names(kv_mode)
-        script_argument = " " + shlex.quote(kv_mode)
-        if kv_append_backend != "cpu":
-            script_argument += " " + shlex.quote(kv_append_backend)
-        log_name = f"device_run.chunk_ppl_128.{output_tag}.log"
-        metrics_name = f"device_phase5_metrics.chunk_ppl_128.{output_tag}.json"
+        if performance:
+            raise ValueError(
+                "chunk_ppl_128 does not emit the artifacts required by the "
+                "PPL scorer in --performance mode"
+            )
+        output_tag, remote_output_dir, remote_cache_name = _chunk_runtime_names(
+            kv_mode,
+            attention_backend,
+            kv_store,
+            cpu_attention_algorithm,
+            attention_shadow_reference,
+            attention_shadow_sequences,
+            kv_append_backend,
+        )
+        if chunk_limit is not None:
+            output_tag = f"{output_tag}.canary_chunk1"
+            remote_output_dir = f"outputs_{output_tag}"
+            remote_cache_name = f"tq_cache_{output_tag}.bin"
+        script_argument = " " + " ".join(
+            shlex.quote(value)
+            for value in (
+                kv_mode,
+                kv_append_backend,
+                attention_backend,
+                kv_store,
+                "1" if dump_intermediates else "0",
+                "1" if performance else "0",
+                kv_capacity,
+                "all" if chunk_limit is None else str(chunk_limit),
+                cpu_attention_algorithm,
+                attention_shadow_reference,
+                (
+                    ",".join(str(value) for value in attention_shadow_sequences)
+                    if attention_shadow_sequences
+                    else "none"
+                ),
+            )
+        )
+        if chunk_limit is None:
+            log_name = f"device_run.chunk_ppl_128.{output_tag}.log"
+            metrics_name = f"device_phase5_metrics.chunk_ppl_128.{output_tag}.json"
+        else:
+            log_name = f"device_run.chunk_canary_1.{output_tag}.log"
+            metrics_name = f"device_phase5_metrics.chunk_canary_1.{output_tag}.json"
     else:
-        output_tag = ""
-        remote_output_dir = "outputs"
-        remote_cache_name = "tq_cache.bin"
-        script_argument = " " + shlex.quote(kv_mode)
-        if kv_append_backend != "cpu":
-            script_argument += " " + shlex.quote(kv_append_backend)
-        log_name = "device_run.log"
-        metrics_name = "device_phase5_metrics.json"
+        output_tag, remote_output_dir, remote_cache_name = _non_chunk_runtime_names(
+            kv_mode,
+            attention_backend,
+            kv_store,
+            cpu_attention_algorithm,
+            attention_shadow_reference,
+            attention_shadow_sequences,
+            kv_append_backend,
+        )
+        # Instrumented profiling deliberately suppresses logits and the final
+        # KV snapshot.  Keep its raw log/metrics identity separate from the
+        # canonical correctness run so a profile pass can never overwrite the
+        # evidence bound by a CPU-vs-HTP comparison receipt.
+        if performance:
+            output_tag = f"{output_tag}.profile"
+        script_argument = " " + " ".join(
+            shlex.quote(value)
+            for value in (
+                kv_mode,
+                kv_append_backend,
+                attention_backend,
+                kv_store,
+                "1" if dump_intermediates else "0",
+                "1" if performance else "0",
+                "default" if decode_steps is None else str(int(decode_steps)),
+                kv_capacity,
+                cpu_attention_algorithm,
+                attention_shadow_reference,
+                (
+                    ",".join(str(value) for value in attention_shadow_sequences)
+                    if attention_shadow_sequences
+                    else "none"
+                ),
+            )
+        )
+        log_name = f"device_run.{output_tag}.log"
+        metrics_name = f"device_phase5_metrics.{output_tag}.json"
     shell = (
         f"chmod +x {remote_dir}/phase2_full_model {remote_dir}/run_device.sh && "
         f"{remote_dir}/run_device.sh{script_argument}"
@@ -2349,36 +3183,91 @@ def run_device(args: argparse.Namespace) -> None:
             if profile == EXECUTION_PROFILE_CHUNK_PPL_128
             else None
         ),
+        chunk_limit=chunk_limit,
     )
-    # Windows adb.exe cannot address the WSL ext4 artifact directory. Keep
-    # pulled outputs beside (not inside) the /mnt/<drive> immutable stage.
-    pulled_suffix = f"-outputs-{output_tag}" if output_tag else "-outputs"
-    pulled = stage_dir.with_name(stage_dir.name + pulled_suffix)
-    pulled.mkdir(exist_ok=True)
-    for step, _rows in full_model_execution_steps(manifest):
-        (pulled / f"{step}_logits.f32").unlink(missing_ok=True)
-    (pulled / remote_cache_name).unlink(missing_ok=True)
-    output_target = _windows_path(pulled) if adb.suffix.lower() == ".exe" else str(pulled)
-    _adb(adb, "pull", f"{remote_dir}/{remote_output_dir}/.", output_target)
-    cache_path = pulled / remote_cache_name
-    cache_target = _windows_path(cache_path) if adb.suffix.lower() == ".exe" else str(cache_path)
-    _adb(adb, "pull", f"{remote_dir}/{remote_cache_name}", cache_target)
-    outputs = verify_pulled_outputs(
-        manifest,
-        pulled,
-        cache_path,
-        kv_mode=kv_mode,
-    )
+    pulled = None
+    if performance:
+        # The native performance path intentionally avoids logits writes.  It
+        # flushes one post-run cache snapshot only after every timed step, but
+        # that snapshot is not part of the Phase-4C profiling contract and is
+        # therefore not pulled.  The raw PHASE7/Phase4 markers are the complete
+        # profiling evidence.
+        outputs = {"performance_artifacts_suppressed": True}
+    else:
+        # Windows adb.exe cannot address the WSL ext4 artifact directory. Keep
+        # pulled outputs beside (not inside) the /mnt/<drive> immutable stage.
+        pulled_suffix = f"-outputs-{output_tag}" if output_tag else "-outputs"
+        pulled = stage_dir.with_name(stage_dir.name + pulled_suffix)
+        # A correctness comparison must never consume stale layer dumps left by a
+        # previous schedule/backend run.  The remote output directory is cleared
+        # by run_device.sh; mirror that replacement semantics locally.
+        if pulled.exists():
+            shutil.rmtree(pulled)
+        pulled.mkdir()
+        output_target = (
+            _windows_path(pulled) if adb.suffix.lower() == ".exe" else str(pulled)
+        )
+        _adb(adb, "pull", f"{remote_dir}/{remote_output_dir}/.", output_target)
+        cache_path = pulled / remote_cache_name
+        cache_target = (
+            _windows_path(cache_path)
+            if adb.suffix.lower() == ".exe"
+            else str(cache_path)
+        )
+        _adb(adb, "pull", f"{remote_dir}/{remote_cache_name}", cache_target)
+        outputs = verify_pulled_outputs(
+            manifest,
+            pulled,
+            cache_path,
+            kv_mode=kv_mode,
+            kv_capacity=kv_capacity,
+            chunk_limit=chunk_limit,
+        )
     kv_append_summary = _parse_kv_append_backend_summary(
         log, expected_backend=kv_append_backend, execution=execution, manifest=manifest
     )
+    attention_summary = _parse_attention_backend_summary(
+        log, expected_backend=attention_backend, execution=execution
+    )
+    attention_numerics = _parse_attention_numerics(
+        log,
+        expected_backend=attention_backend,
+        cpu_attention_algorithm=cpu_attention_algorithm,
+        attention_shadow_reference=attention_shadow_reference,
+    )
+    attention_shadow = None
+    if attention_backend == "htp":
+        automatic_shadow = dump_intermediates or chunk_limit is not None
+        shadow_coverage = _parse_attention_shadow_coverage(
+            log,
+            automatic=automatic_shadow,
+            requested_sequences=attention_shadow_sequences,
+            reference=attention_shadow_reference,
+            layers=int(manifest["model"]["num_hidden_layers"]),
+            total_attention_calls=int(execution["kv_commits"]),
+        )
+        shadow_enabled = automatic_shadow or bool(attention_shadow_sequences)
+        attention_shadow = _parse_attention_shadow_summary(
+            log,
+            enabled=shadow_enabled,
+            expected_calls=int(shadow_coverage["expected_calls"]),
+        )
+        attention_shadow["coverage"] = shadow_coverage
     manifest_path = artifact_dir / "manifest.json"
     stage_provenance_path = stage_dir / "stage_provenance.json"
     runner_log_path = artifact_dir / log_name
     metrics = {
         "device": device_identity,
         "kv_mode": kv_mode,
+        "kv_store": kv_store,
+        "kv_capacity": kv_capacity,
+        "dump_intermediates": dump_intermediates,
+        "performance": performance,
+        "decode_steps_override": decode_steps,
         "kv_append_backend": kv_append_summary,
+        "attention_backend": attention_summary,
+        "attention_numerics": attention_numerics,
+        "attention_shadow": attention_shadow,
         "device_execution": execution,
         "provenance": {
             "manifest_canonical_sha256": sha256_bytes(canonical_json(manifest)),
@@ -2393,6 +3282,41 @@ def run_device(args: argparse.Namespace) -> None:
         },
         **outputs,
     }
+    if chunk_limit is not None:
+        metrics.update(
+            {
+                "chunk_limit": chunk_limit,
+                "diagnostic_only": True,
+                "ppl_eligible": False,
+            }
+        )
+    if dump_intermediates:
+        if pulled is None:
+            raise AssertionError("intermediate dumps require pulled artifacts")
+        intermediate_paths = sorted(
+            {
+                *pulled.glob("*_attention_context.f32"),
+                *pulled.glob("*_hidden.f32"),
+            },
+            key=lambda path: path.name,
+        )
+        metrics["intermediate_artifacts"] = {
+            path.name: {
+                "bytes": path.stat().st_size,
+                "sha256": sha256_file(path),
+            }
+            for path in intermediate_paths
+        }
+    if attention_build_receipt is not None:
+        receipt_path = stage_dir / "kv_attention/phase4_attention_build_receipt.json"
+        metrics["provenance"]["phase4_attention_build_receipt"] = {
+            "path": receipt_path.relative_to(stage_dir).as_posix(),
+            "sha256": sha256_file(receipt_path),
+            "profile_instrumented": attention_build_receipt[
+                "profile_instrumented"
+            ],
+            "geometry": attention_build_receipt["geometry"],
+        }
     _atomic_json(artifact_dir / metrics_name, metrics)
     print(
         "Phase 5 S26 deployment smoke passed: no host fallback, "
@@ -2494,6 +3418,13 @@ def parse_args() -> argparse.Namespace:
         help="directory holding the HTP KV append op package and model libraries; "
         "staged under kv_append/ for --kv-append-backend htp runs",
     )
+    stage.add_argument(
+        "--attention-adapter-dir",
+        type=Path,
+        default=None,
+        help="model-specific HTP fused-attention package/models; staged under "
+        "kv_attention/ for --attention-backend htp runs",
+    )
     stage.add_argument("--force", action="store_true")
     stage.set_defaults(func=stage_artifacts)
     run = subparsers.add_parser("run")
@@ -2508,10 +3439,78 @@ def parse_args() -> argparse.Namespace:
         help="KV policy; chunk_ppl_128 keeps policy outputs in separate paths",
     )
     run.add_argument(
+        "--attention-backend",
+        choices=("cpu", "htp"),
+        default="cpu",
+        help="which backend executes fused decode attention",
+    )
+    run.add_argument(
+        "--cpu-attention-algorithm",
+        choices=("two-pass", "packed-online"),
+        default="two-pass",
+        help=(
+            "CPU attention recurrence: historical two-pass reference or the "
+            "direct-packed online-softmax numerical control"
+        ),
+    )
+    run.add_argument(
+        "--attention-shadow-reference",
+        choices=("two-pass", "packed-online"),
+        default="two-pass",
+        help="CPU oracle used for same-invocation HTP attention checks",
+    )
+    run.add_argument(
+        "--attention-shadow-sequences",
+        type=_attention_shadow_sequences_arg,
+        default=(),
+        metavar="128,256,...",
+        help=(
+            "HTP-only long-context boundaries at which every layer is checked "
+            "against the selected same-invocation CPU oracle"
+        ),
+    )
+    run.add_argument(
         "--kv-append-backend",
         choices=("cpu", "htp"),
         default="cpu",
-        help="which backend executes TQ_KV_APPEND; attention always stays on the CPU",
+        help="which backend executes TQ_KV_APPEND",
+    )
+    run.add_argument(
+        "--kv-store",
+        choices=("auto", "file", "rpcmem"),
+        default="auto",
+        help="KV allocation backing; rpcmem permits a controlled CPU/HTP attention comparison",
+    )
+    run.add_argument(
+        "--kv-capacity",
+        choices=("plan", "active"),
+        default="plan",
+        help="TQ4 plane capacity; Phase-4 attention artifacts normally use active",
+    )
+    run.add_argument(
+        "--dump-intermediates",
+        action="store_true",
+        help="preserve layer attention/hidden tensors for the Phase-4 correctness gate",
+    )
+    run.add_argument(
+        "--performance",
+        action="store_true",
+        help="run the profiling path (incompatible with chunk_ppl_128 and intermediate dumps)",
+    )
+    run.add_argument(
+        "--decode-steps",
+        type=int,
+        default=None,
+        help="override the default-profile decode length (for smoke/profile sweeps)",
+    )
+    run.add_argument(
+        "--chunk-limit",
+        type=int,
+        default=None,
+        help=(
+            "bounded chunk_ppl_128 wiring diagnostic; only 1 is accepted, "
+            "executes one M=128 chunk/127 diagnostic targets and is never PPL"
+        ),
     )
     run.add_argument(
         "--resume-remote",

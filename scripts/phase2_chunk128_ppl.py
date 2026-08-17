@@ -23,6 +23,7 @@ import json
 import math
 import os
 import platform
+import re
 import time
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -70,6 +71,16 @@ INPUT_TOKENS = CHUNK_PPL_INPUT_TOKENS
 TARGET_COUNT = CHUNK_PPL_TARGETS
 CHUNK_COUNT = CHUNK_PPL_CHUNKS
 POLICIES = ("fp16", "tq4-lm-wht")
+ATTENTION_BACKENDS = ("cpu", "htp")
+ATTENTION_ALGORITHMS = ("two-pass", "packed-online")
+CANONICAL_PHASE4_SHADOW_SEQUENCES = tuple(range(128, 1025, 128))
+PHASE4_ABC_ARMS = ("A", "B", "C")
+NLL_TRACE_FORMAT = "FLOAT32_LE"
+NLL_TRACE_SUMMATION = "math.fsum(decoded FLOAT32_LE values in target order)"
+CANONICAL_NLL_SUMMATION = (
+    "Python binary64 left-to-right addition of schedule-ordered PyTorch "
+    "FP32 reduction=sum chunk values"
+)
 EXPECTED_TOKEN_IDS_SHA256 = (
     "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
 )
@@ -127,6 +138,17 @@ def _atomic_json(path: Path, value: object, *, force: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
     temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    os.replace(temporary, path)
+
+
+def _atomic_bytes(path: Path, value: bytes, *, force: bool) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing to replace a symlink: {path}")
+    if path.exists() and not force:
+        raise FileExistsError(f"output exists: {path}; pass --force to replace it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temporary.write_bytes(value)
     os.replace(temporary, path)
 
 
@@ -290,7 +312,9 @@ def score_logit_chunks(
     total_nll = 0.0
     rows: list[int] = []
     vocab_size: int | None = None
-    for index, ((start, stop), values) in enumerate(zip(segments, logits, strict=True)):
+    for index, ((start, stop), values) in enumerate(
+        zip(segments, logits, strict=True)
+    ):
         scored_rows = stop - start
         if values.ndim != 2 or values.shape[0] < scored_rows:
             raise ValueError(f"logit chunk {index} has insufficient rows")
@@ -308,6 +332,158 @@ def score_logit_chunks(
         "perplexity": math.exp(total_nll / target_count),
         "scored_rows": rows,
         "vocab_size": vocab_size,
+    }
+
+
+def score_logit_chunks_with_nll_trace(
+    input_ids: torch.Tensor,
+    logits: Sequence[torch.Tensor],
+    *,
+    chunk_size: int = CHUNK_SIZE,
+) -> tuple[dict[str, object], np.ndarray]:
+    """Score logits and retain one canonical FP32 NLL for every target.
+
+    The ordinary :func:`score_logit_chunks` path intentionally remains
+    unchanged for legacy Phase-2 receipts.  Phase-4 A/B/C opts into this
+    trace-aware path so its PPL remains independently reproducible after the
+    very large logit tensors have been removed.
+    """
+
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+        raise ValueError("input_ids must have shape [1, tokens]")
+    segments = chunk_segments(int(input_ids.shape[1]), chunk_size)
+    if len(logits) != len(segments):
+        raise ValueError("logit chunk count differs")
+    rows: list[int] = []
+    chunk_sums: list[float] = []
+    traces: list[np.ndarray] = []
+    vocab_size: int | None = None
+    for index, ((start, stop), values) in enumerate(zip(segments, logits, strict=True)):
+        scored_rows = stop - start
+        if values.ndim != 2 or values.shape[0] < scored_rows:
+            raise ValueError(f"logit chunk {index} has insufficient rows")
+        if vocab_size is None:
+            vocab_size = int(values.shape[1])
+        elif values.shape[1] != vocab_size:
+            raise ValueError("logit vocabulary size differs between chunks")
+        selected = values[:scored_rows]
+        if not torch.isfinite(selected).all():
+            raise ValueError("logits contain NaN or Inf")
+        targets = input_ids[0, start + 1 : stop + 1]
+        # Keep the published scorer semantics exactly: each chunk is reduced
+        # by PyTorch in FP32 and the eight returned Python floats are added in
+        # schedule order.  The per-target trace below is an audit artifact and
+        # must never replace this authoritative reduction.
+        chunk_sums.append(_summed_cross_entropy(selected, targets))
+        losses = functional.cross_entropy(
+            selected.float(), targets.to(dtype=torch.int64), reduction="none"
+        )
+        trace = losses.detach().to(device="cpu", dtype=torch.float32).numpy()
+        trace = np.asarray(trace, dtype="<f4")
+        if (
+            trace.ndim != 1
+            or trace.shape[0] != scored_rows
+            or not np.isfinite(trace).all()
+        ):
+            raise RuntimeError("per-target NLL trace is malformed")
+        traces.append(trace)
+        rows.append(scored_rows)
+    nll_trace = np.concatenate(traces).astype("<f4", copy=False)
+    target_count = sum(rows)
+    if nll_trace.shape != (target_count,):
+        raise RuntimeError("per-target NLL trace coverage differs")
+    total_nll = 0.0
+    for chunk_sum in chunk_sums:
+        total_nll += chunk_sum
+    return (
+        {
+            "summed_nll_fp32": total_nll,
+            "target_count": target_count,
+            "perplexity": math.exp(total_nll / target_count),
+            "scored_rows": rows,
+            "vocab_size": vocab_size,
+            "canonical_chunk_summed_nll_fp32": chunk_sums,
+            "canonical_nll_summation": CANONICAL_NLL_SUMMATION,
+        },
+        nll_trace,
+    )
+
+
+def _write_nll_trace(
+    path: Path,
+    values: np.ndarray,
+    *,
+    input_descriptor: Mapping[str, object],
+    scored_rows: Sequence[int],
+    canonical_score: Mapping[str, object],
+    force: bool,
+) -> dict[str, object]:
+    trace = np.asarray(values, dtype="<f4")
+    if trace.ndim != 1 or trace.shape[0] != TARGET_COUNT:
+        raise ValueError(f"NLL trace must contain exactly {TARGET_COUNT} values")
+    if not np.isfinite(trace).all():
+        raise ValueError("NLL trace contains NaN or Inf")
+    token_hash = input_descriptor.get("token_ids_sha256")
+    file_hash = input_descriptor.get("file_sha256")
+    if not isinstance(token_hash, str) or not isinstance(file_hash, str):
+        raise ValueError("input descriptor does not bind the token schedule")
+    canonical_rows = [CHUNK_SIZE] * (CHUNK_COUNT - 1) + [CHUNK_SIZE - 1]
+    if list(scored_rows) != canonical_rows:
+        raise ValueError("NLL trace scored rows differ from the canonical schedule")
+    chunk_sums = canonical_score.get("canonical_chunk_summed_nll_fp32")
+    canonical_sum = canonical_score.get("summed_nll_fp32")
+    canonical_ppl = canonical_score.get("perplexity")
+    if (
+        not isinstance(chunk_sums, list)
+        or len(chunk_sums) != CHUNK_COUNT
+        or any(not isinstance(value, float) or not math.isfinite(value) for value in chunk_sums)
+        or not isinstance(canonical_sum, float)
+        or not math.isfinite(canonical_sum)
+        or not isinstance(canonical_ppl, float)
+        or not math.isfinite(canonical_ppl)
+        or canonical_score.get("canonical_nll_summation")
+        != CANONICAL_NLL_SUMMATION
+    ):
+        raise ValueError("canonical chunk NLL evidence is malformed")
+    reconstructed_sum = 0.0
+    for value in chunk_sums:
+        reconstructed_sum += value
+    if (
+        reconstructed_sum != canonical_sum
+        or math.exp(reconstructed_sum / TARGET_COUNT) != canonical_ppl
+    ):
+        raise ValueError("canonical chunk NLL evidence does not reconstruct PPL")
+    trace_sum = math.fsum(float(value) for value in trace)
+    trace_ppl = math.exp(trace_sum / TARGET_COUNT)
+    payload = trace.tobytes(order="C")
+    _atomic_bytes(path, payload, force=force)
+    return {
+        "schema_version": 1,
+        "path": str(path),
+        "format": NLL_TRACE_FORMAT,
+        "bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "shape": [TARGET_COUNT],
+        "target_count": TARGET_COUNT,
+        "target_token_indices": {
+            "start_inclusive": 1,
+            "stop_exclusive": INPUT_TOKENS,
+            "step": 1,
+        },
+        "chunk_size": CHUNK_SIZE,
+        "chunk_count": CHUNK_COUNT,
+        "scored_rows": list(scored_rows),
+        "input_ids_file_sha256": file_hash,
+        "token_ids_sha256": token_hash,
+        "summation": NLL_TRACE_SUMMATION,
+        "role": "target_level_audit_not_authoritative_reduction",
+        "canonical_chunk_summed_nll_fp32": chunk_sums,
+        "canonical_nll_summation": CANONICAL_NLL_SUMMATION,
+        "canonical_summed_nll_fp32": canonical_sum,
+        "canonical_perplexity": canonical_ppl,
+        "trace_math_fsum_summed_nll_fp32": trace_sum,
+        "trace_math_fsum_perplexity": trace_ppl,
+        "trace_minus_canonical_summed_nll_fp32": trace_sum - canonical_sum,
     }
 
 
@@ -467,27 +643,105 @@ def run_host(args: argparse.Namespace) -> None:
     print(f"wrote {output}", flush=True)
 
 
+def _device_evidence_tag(
+    policy: str,
+    attention_backend: str,
+    kv_store: str = "auto",
+    cpu_attention_algorithm: str = "two-pass",
+    attention_shadow_reference: str = "two-pass",
+    attention_shadow_sequences: tuple[int, ...] = (),
+    kv_append_backend: str = "cpu",
+) -> str:
+    if policy not in POLICIES:
+        raise ValueError(f"unsupported KV policy: {policy}")
+    if attention_backend not in ATTENTION_BACKENDS:
+        raise ValueError(f"unsupported attention backend: {attention_backend}")
+    if kv_store not in ("auto", "file", "rpcmem"):
+        raise ValueError(f"unsupported KV store: {kv_store}")
+    if cpu_attention_algorithm not in ATTENTION_ALGORITHMS:
+        raise ValueError(f"unsupported CPU attention algorithm: {cpu_attention_algorithm}")
+    if attention_shadow_reference not in ATTENTION_ALGORITHMS:
+        raise ValueError(
+            f"unsupported attention shadow reference: {attention_shadow_reference}"
+        )
+    if (
+        any(type(value) is not int or value <= 0 for value in attention_shadow_sequences)
+        or tuple(sorted(set(attention_shadow_sequences)))
+        != attention_shadow_sequences
+    ):
+        raise ValueError("attention shadow sequences must be positive, sorted and unique")
+    if attention_shadow_sequences and attention_backend != "htp":
+        raise ValueError("attention shadow sequences require HTP attention")
+    if kv_append_backend not in ("cpu", "htp"):
+        raise ValueError(f"unsupported KV append backend: {kv_append_backend}")
+    if attention_backend == "htp":
+        tag = f"{policy}.htp_attention"
+    elif cpu_attention_algorithm == "packed-online":
+        tag = f"{policy}.cpu_packed_online"
+    elif kv_store == "rpcmem":
+        tag = f"{policy}.cpu_attention_rpcmem"
+    else:
+        tag = policy
+    if (
+        attention_backend == "cpu"
+        and cpu_attention_algorithm == "packed-online"
+        and kv_store == "rpcmem"
+    ):
+        tag += ".rpcmem"
+    # HTP append is the canonical A/B/C deployment contract and retains the
+    # published tag.  A CPU-append diagnostic is explicitly namespaced so it
+    # can never overwrite the HTP-append logits/log/metrics.
+    phase4_like = (
+        kv_store == "rpcmem"
+        or attention_backend == "htp"
+        or cpu_attention_algorithm == "packed-online"
+        or bool(attention_shadow_sequences)
+    )
+    if kv_append_backend == "cpu" and phase4_like:
+        tag += ".cpu_append"
+    if attention_shadow_sequences:
+        reference_tag = attention_shadow_reference.replace("-", "_")
+        sequence_tag = "-".join(str(value) for value in attention_shadow_sequences)
+        tag += f".shadow_{reference_tag}.s{sequence_tag}"
+    return tag
+
+
 def _require_policy_evidence_paths(
     logits_dir: Path,
     runner_log: Path,
     run_metrics: Path,
     policy: str,
+    attention_backend: str = "cpu",
+    kv_store: str = "auto",
+    cpu_attention_algorithm: str = "two-pass",
+    attention_shadow_reference: str = "two-pass",
+    attention_shadow_sequences: tuple[int, ...] = (),
+    kv_append_backend: str = "cpu",
 ) -> None:
     """Bind each score to the policy-specific files emitted by ``run-device``."""
 
-    output_names = {f"outputs_{policy}"}
+    evidence_tag = _device_evidence_tag(
+        policy,
+        attention_backend,
+        kv_store,
+        cpu_attention_algorithm,
+        attention_shadow_reference,
+        attention_shadow_sequences,
+        kv_append_backend,
+    )
+    output_names = {f"outputs_{evidence_tag}"}
     if logits_dir.name not in output_names and not logits_dir.name.endswith(
-        f"-outputs-{policy}"
+        f"-outputs-{evidence_tag}"
     ):
         raise ValueError(
             "logits directory is not policy-bound; expected outputs_"
-            f"{policy} or a *-outputs-{policy} pulled directory"
+            f"{evidence_tag} or a *-outputs-{evidence_tag} pulled directory"
         )
     if logits_dir.is_symlink() or not logits_dir.is_dir():
         raise FileNotFoundError(f"policy-specific logits directory is invalid: {logits_dir}")
 
-    expected_log = f"device_run.chunk_ppl_128.{policy}.log"
-    expected_metrics = f"device_phase5_metrics.chunk_ppl_128.{policy}.json"
+    expected_log = f"device_run.chunk_ppl_128.{evidence_tag}.log"
+    expected_metrics = f"device_phase5_metrics.chunk_ppl_128.{evidence_tag}.json"
     for path, expected, label in (
         (runner_log, expected_log, "runner log"),
         (run_metrics, expected_metrics, "run metrics"),
@@ -508,6 +762,137 @@ def _device_logit_paths(logits_dir: Path) -> list[Path]:
     return paths
 
 
+_ATTENTION_NUMERICS_RE = re.compile(
+    r"^ATTENTION_NUMERICS backend=(cpu|htp) "
+    r"algorithm=(two-pass|packed-online) "
+    r"cpu_control_algorithm=(two-pass|packed-online) "
+    r"shadow_reference=(none|two-pass|packed-online) pid=(\d+)$",
+    re.MULTILINE,
+)
+_ATTENTION_SHADOW_COVERAGE_RE = re.compile(
+    r"^ATTENTION_SHADOW_COVERAGE mode=(disabled|auto|selected|auto_selected) "
+    r"reference=(two-pass|packed-online) requested_sequences=(\S+) "
+    r"matched_sequences=(\S+) expected_calls=(\d+) actual_calls=(\d+) "
+    r"pid=(\d+)$",
+    re.MULTILINE,
+)
+
+
+def _marker_sequences(values: tuple[int, ...]) -> str:
+    return ",".join(str(value) for value in values) if values else "none"
+
+
+def _attention_shadow_sequences_arg(text: str) -> tuple[int, ...]:
+    try:
+        values = tuple(int(value) for value in text.split(","))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "attention shadow sequences must be comma-separated integers"
+        ) from error
+    if (
+        not values
+        or any(value <= 0 for value in values)
+        or tuple(sorted(set(values))) != values
+    ):
+        raise argparse.ArgumentTypeError(
+            "attention shadow sequences must be positive, sorted and unique"
+        )
+    return values
+
+
+def _verify_attention_algorithm_evidence(
+    log: str,
+    metrics: Mapping[str, object],
+    *,
+    attention_backend: str,
+    cpu_attention_algorithm: str,
+    attention_shadow_reference: str,
+    attention_shadow_sequences: tuple[int, ...],
+    layers: int,
+    calls: int,
+    pid: int,
+) -> None:
+    numerics_matches = _ATTENTION_NUMERICS_RE.findall(log)
+    if len(numerics_matches) != 1:
+        raise RuntimeError("runner log must contain one attention numerics marker")
+    expected_numerics = {
+        "backend": attention_backend,
+        "algorithm": (
+            cpu_attention_algorithm
+            if attention_backend == "cpu"
+            else "packed-online"
+        ),
+        "cpu_control_algorithm": cpu_attention_algorithm,
+        "shadow_reference": (
+            "none" if attention_backend == "cpu" else attention_shadow_reference
+        ),
+    }
+    backend, algorithm, control, shadow_reference, marker_pid = numerics_matches[0]
+    observed_numerics = {
+        "backend": backend,
+        "algorithm": algorithm,
+        "cpu_control_algorithm": control,
+        "shadow_reference": shadow_reference,
+    }
+    if (
+        int(marker_pid) != pid
+        or observed_numerics != expected_numerics
+        or metrics.get("attention_numerics") != expected_numerics
+    ):
+        raise RuntimeError("attention numerics evidence differs from the selected A/B/C arm")
+
+    shadow = metrics.get("attention_shadow")
+    coverage_matches = _ATTENTION_SHADOW_COVERAGE_RE.findall(log)
+    if attention_backend == "cpu":
+        if shadow is not None or coverage_matches:
+            raise RuntimeError("CPU attention evidence must not claim HTP shadow coverage")
+        return
+    if len(coverage_matches) != 1 or not isinstance(shadow, Mapping):
+        raise RuntimeError("HTP attention evidence lacks exact shadow coverage")
+    mode, reference, requested, matched, expected_text, actual_text, marker_pid = (
+        coverage_matches[0]
+    )
+    expected_shadow_calls = layers * len(attention_shadow_sequences)
+    expected_mode = "selected" if attention_shadow_sequences else "disabled"
+    expected_sequence_text = _marker_sequences(attention_shadow_sequences)
+    coverage = shadow.get("coverage")
+    expected_coverage = {
+        "mode": expected_mode,
+        "reference_algorithm": attention_shadow_reference,
+        "requested_sequences": list(attention_shadow_sequences),
+        "matched_sequences": list(attention_shadow_sequences),
+        "expected_calls": expected_shadow_calls,
+        "actual_calls": expected_shadow_calls,
+    }
+    if (
+        mode != expected_mode
+        or reference != attention_shadow_reference
+        or requested != expected_sequence_text
+        or matched != expected_sequence_text
+        or int(expected_text) != expected_shadow_calls
+        or int(actual_text) != expected_shadow_calls
+        or int(marker_pid) != pid
+        or coverage != expected_coverage
+        or shadow.get("enabled") is not bool(attention_shadow_sequences)
+        or shadow.get("calls") != expected_shadow_calls
+    ):
+        raise RuntimeError("HTP attention shadow coverage differs from the selected arm")
+    for key, limit, upper in (
+        ("worst_relative_rms", 2.0e-4, True),
+        ("minimum_cosine", 0.999999, False),
+        ("worst_normalized_max_abs", 5.0e-5, True),
+    ):
+        value = shadow.get(key)
+        if (
+            not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or (float(value) > limit if upper else float(value) < limit)
+        ):
+            raise RuntimeError("HTP attention shadow numerical gate failed")
+    if calls != CHUNK_COUNT * layers:
+        raise RuntimeError("attention shadow evidence uses another chunk schedule")
+
+
 def _verify_device_evidence(
     manifest: Mapping[str, object],
     *,
@@ -516,14 +901,40 @@ def _verify_device_evidence(
     logits_dir: Path,
     runner_log: Path,
     run_metrics: Path,
+    attention_backend: str = "cpu",
+    kv_store: str = "auto",
+    cpu_attention_algorithm: str = "two-pass",
+    attention_shadow_reference: str = "two-pass",
+    attention_shadow_sequences: tuple[int, ...] = (),
+    kv_append_backend: str = "cpu",
 ) -> tuple[dict[str, object], dict[str, object]]:
-    _require_policy_evidence_paths(logits_dir, runner_log, run_metrics, policy)
+    evidence_tag = _device_evidence_tag(
+        policy,
+        attention_backend,
+        kv_store,
+        cpu_attention_algorithm,
+        attention_shadow_reference,
+        attention_shadow_sequences,
+        kv_append_backend,
+    )
+    _require_policy_evidence_paths(
+        logits_dir,
+        runner_log,
+        run_metrics,
+        policy,
+        attention_backend,
+        kv_store,
+        cpu_attention_algorithm,
+        attention_shadow_reference,
+        attention_shadow_sequences,
+        kv_append_backend,
+    )
     log = runner_log.read_text()
     execution = verify_device_log(
         manifest,
         log,
         expected_kv_mode=policy,
-        expected_output_dir=f"outputs_{policy}",
+        expected_output_dir=f"outputs_{evidence_tag}",
     )
 
     num_layers = int(manifest["model"]["num_hidden_layers"])
@@ -547,8 +958,112 @@ def _verify_device_evidence(
         raise RuntimeError("verified device execution counters/profile differ")
 
     metrics = _load_json(run_metrics, label="policy-specific run metrics")
-    if metrics.get("kv_mode") != policy:
-        raise RuntimeError("run metrics KV policy differs")
+    if (
+        metrics.get("chunk_limit") is not None
+        or metrics.get("diagnostic_only") is True
+        or metrics.get("ppl_eligible") is False
+    ):
+        raise RuntimeError(
+            "bounded chunk diagnostic evidence is not eligible for PPL scoring"
+        )
+    if metrics.get("kv_mode") != policy or metrics.get("kv_store") != kv_store:
+        raise RuntimeError("run metrics KV policy/store differs")
+    kv_append = metrics.get("kv_append_backend")
+    if not isinstance(kv_append, Mapping):
+        raise RuntimeError("run metrics KV append backend evidence is missing")
+    kv_heads = int(manifest["model"]["num_key_value_heads"])
+    expected_kv_append = {
+        "backend": kv_append_backend,
+        "htp_append_calls": (
+            expected_kv_commits if kv_append_backend == "htp" else 0
+        ),
+        "cpu_append_calls": (
+            expected_kv_commits if kv_append_backend == "cpu" else 0
+        ),
+        "cpu_attention_calls": (
+            expected_kv_commits if attention_backend == "cpu" else 0
+        ),
+        "htp_attention_calls": (
+            expected_kv_commits if attention_backend == "htp" else 0
+        ),
+        "adapter_graph_executes": (
+            expected_kv_commits * kv_heads * 2
+            if kv_append_backend == "htp"
+            else 0
+        ),
+        "kv_output_staging_copies": 0,
+        "adapter_sessions_created": 1 if kv_append_backend == "htp" else 0,
+        "adapter_rejected_calls": 0,
+        "host_fallback": False,
+    }
+    mismatched_kv_append = {
+        key: (kv_append.get(key), expected)
+        for key, expected in expected_kv_append.items()
+        if kv_append.get(key) != expected
+    }
+    if mismatched_kv_append:
+        raise RuntimeError(
+            "run metrics KV append backend counters differ: "
+            f"{mismatched_kv_append}"
+        )
+    attention = metrics.get("attention_backend")
+    if not isinstance(attention, Mapping):
+        raise RuntimeError("run metrics attention backend evidence is missing")
+    expected_attention = {
+        "backend": attention_backend,
+        "htp_attention_calls": expected_kv_commits if attention_backend == "htp" else 0,
+        "cpu_attention_calls": expected_kv_commits if attention_backend == "cpu" else 0,
+        "adapter_graph_executes": expected_kv_commits if attention_backend == "htp" else 0,
+        "kv_output_staging_copies": 0,
+        "adapter_sessions_created": 1 if attention_backend == "htp" else 0,
+        "adapter_plane_reregistrations": 0,
+        "adapter_rejected_calls": 0,
+        "dispatch": "one_layer_all_heads" if attention_backend == "htp" else "cpu_reference",
+        "dense_kv_materialization_bytes": 0,
+        "host_fallback": False,
+    }
+    mismatched_attention = {
+        key: (attention.get(key), expected)
+        for key, expected in expected_attention.items()
+        if attention.get(key) != expected
+    }
+    if attention_backend == "htp":
+        for key in (
+            "adapter_input_copies",
+            "adapter_input_copy_bytes",
+            "adapter_output_copies",
+            "adapter_output_copy_bytes",
+            "adapter_persistent_mem_registrations",
+        ):
+            value = attention.get(key)
+            if not isinstance(value, int) or value <= 0:
+                mismatched_attention[key] = (value, "positive integer")
+    else:
+        for key in (
+            "adapter_input_copies",
+            "adapter_input_copy_bytes",
+            "adapter_output_copies",
+            "adapter_output_copy_bytes",
+            "adapter_persistent_mem_registrations",
+        ):
+            if attention.get(key) != 0:
+                mismatched_attention[key] = (attention.get(key), 0)
+    if mismatched_attention:
+        raise RuntimeError(
+            "run metrics attention backend counters differ: "
+            f"{mismatched_attention}"
+        )
+    _verify_attention_algorithm_evidence(
+        log,
+        metrics,
+        attention_backend=attention_backend,
+        cpu_attention_algorithm=cpu_attention_algorithm,
+        attention_shadow_reference=attention_shadow_reference,
+        attention_shadow_sequences=attention_shadow_sequences,
+        layers=num_layers,
+        calls=expected_kv_commits,
+        pid=int(execution["pid"]),
+    )
     if metrics.get("device_execution") != execution:
         raise RuntimeError("run metrics device execution differs from the verified log")
     provenance = metrics.get("provenance")
@@ -610,7 +1125,7 @@ def _verify_device_evidence(
     ):
         raise RuntimeError("run metrics final KV sequence lengths differ")
     cache_descriptor = metrics.get("cache_artifact")
-    cache_path = logits_dir / f"tq_cache_{policy}.bin"
+    cache_path = logits_dir / f"tq_cache_{evidence_tag}.bin"
     if (
         not isinstance(cache_descriptor, Mapping)
         or cache_descriptor.get("path") != cache_path.name
@@ -623,7 +1138,44 @@ def _verify_device_evidence(
     return execution, metrics
 
 
+def _validate_phase4_abc_trace_contract(args: argparse.Namespace) -> str | None:
+    arm = getattr(args, "phase4_abc_arm", None)
+    trace_output = getattr(args, "nll_trace_output", None)
+    if arm is None:
+        if trace_output is not None:
+            raise ValueError("--nll-trace-output requires --phase4-abc-arm")
+        return None
+    if trace_output is None:
+        raise ValueError("Phase-4 A/B/C scoring requires --nll-trace-output")
+    common = (
+        getattr(args, "kv_append_backend", "cpu") == "htp"
+        and getattr(args, "kv_store", "auto") == "rpcmem"
+    )
+    backend = getattr(args, "attention_backend", "cpu")
+    algorithm = getattr(args, "cpu_attention_algorithm", "two-pass")
+    shadow_reference = getattr(args, "attention_shadow_reference", "two-pass")
+    shadow_sequences = tuple(getattr(args, "attention_shadow_sequences", ()))
+    expected = {
+        "A": ("cpu", "two-pass", "two-pass", ()),
+        "B": ("cpu", "packed-online", "two-pass", ()),
+        "C": (
+            "htp",
+            "packed-online",
+            "packed-online",
+            CANONICAL_PHASE4_SHADOW_SEQUENCES,
+        ),
+    }[arm]
+    observed = (backend, algorithm, shadow_reference, shadow_sequences)
+    if not common or observed != expected:
+        raise ValueError(
+            f"Phase-4 arm {arm} requires htp append, rpcmem, and attention "
+            f"contract {expected}; observed {observed}"
+        )
+    return arm
+
+
 def run_score_device(args: argparse.Namespace) -> None:
+    phase4_arm = _validate_phase4_abc_trace_contract(args)
     phase5_root = args.phase5_artifact_dir.expanduser().resolve()
     manifest, manifest_path = _load_manifest(phase5_root)
     input_path = (
@@ -646,6 +1198,18 @@ def run_score_device(args: argparse.Namespace) -> None:
         logits_dir=logits_dir,
         runner_log=runner_log,
         run_metrics=run_metrics,
+        attention_backend=getattr(args, "attention_backend", "cpu"),
+        kv_store=getattr(args, "kv_store", "auto"),
+        cpu_attention_algorithm=getattr(
+            args, "cpu_attention_algorithm", "two-pass"
+        ),
+        attention_shadow_reference=getattr(
+            args, "attention_shadow_reference", "two-pass"
+        ),
+        attention_shadow_sequences=tuple(
+            getattr(args, "attention_shadow_sequences", ())
+        ),
+        kv_append_backend=getattr(args, "kv_append_backend", "cpu"),
     )
     paths = _device_logit_paths(logits_dir)
     expected_bytes = CHUNK_SIZE * vocab_size * np.dtype("<f4").itemsize
@@ -669,7 +1233,11 @@ def run_score_device(args: argparse.Namespace) -> None:
         )
         del mapped
     started = time.perf_counter()
-    score = score_logit_chunks(input_ids, arrays)
+    nll_trace: np.ndarray | None = None
+    if phase4_arm is None:
+        score = score_logit_chunks(input_ids, arrays)
+    else:
+        score, nll_trace = score_logit_chunks_with_nll_trace(input_ids, arrays)
     scoring_seconds = time.perf_counter() - started
     report = {
         "schema_version": 1,
@@ -677,6 +1245,18 @@ def run_score_device(args: argparse.Namespace) -> None:
         "execution_environment": "S26",
         "linear_path": f"HTP {manifest_weight_profile(manifest)}",
         "policy": args.policy,
+        "kv_append_backend": getattr(args, "kv_append_backend", "cpu"),
+        "attention_backend": getattr(args, "attention_backend", "cpu"),
+        "kv_store": getattr(args, "kv_store", "auto"),
+        "cpu_attention_algorithm": getattr(
+            args, "cpu_attention_algorithm", "two-pass"
+        ),
+        "attention_shadow_reference": getattr(
+            args, "attention_shadow_reference", "two-pass"
+        ),
+        "attention_shadow_sequences": list(
+            getattr(args, "attention_shadow_sequences", ())
+        ),
         "evaluation": {
             "input_tokens": INPUT_TOKENS,
             "target_count": TARGET_COUNT,
@@ -703,6 +1283,9 @@ def run_score_device(args: argparse.Namespace) -> None:
                 "sha256": sha256_file(run_metrics),
             },
             "verified_device_execution": execution,
+            "attention_numerics": metrics.get("attention_numerics"),
+            "attention_shadow": metrics.get("attention_shadow"),
+            "attention_backend_summary": metrics.get("attention_backend"),
             "device_identity": metrics.get("device"),
             "scorer_source_sha256": sha256_file(Path(__file__).resolve()),
             "python_version": platform.python_version(),
@@ -710,6 +1293,33 @@ def run_score_device(args: argparse.Namespace) -> None:
         },
     }
     output = args.output.expanduser().resolve()
+    if nll_trace is not None:
+        trace_output = args.nll_trace_output.expanduser().resolve()
+        forbidden = {
+            output,
+            input_path,
+            runner_log,
+            run_metrics,
+            *(path.resolve() for path in paths),
+        }
+        if trace_output in forbidden:
+            raise ValueError("NLL trace output aliases an input or receipt path")
+        for candidate in (output, trace_output):
+            if candidate.is_symlink():
+                raise ValueError(f"refusing to replace a symlink: {candidate}")
+            if candidate.exists() and not args.force:
+                raise FileExistsError(
+                    f"output exists: {candidate}; pass --force to replace it"
+                )
+        report["phase4_abc_arm"] = phase4_arm
+        report["nll_trace"] = _write_nll_trace(
+            trace_output,
+            nll_trace,
+            input_descriptor=input_descriptor,
+            scored_rows=score["scored_rows"],
+            canonical_score=score,
+            force=args.force,
+        )
     _atomic_json(output, report, force=args.force)
     print(json.dumps(score, indent=2))
     print(f"wrote {output}", flush=True)
@@ -745,6 +1355,57 @@ def parse_args() -> argparse.Namespace:
     device.add_argument("--output", type=Path, required=True)
     device.add_argument("--logits-dir", type=Path, required=True)
     device.add_argument("--policy", choices=POLICIES, required=True)
+    device.add_argument(
+        "--kv-append-backend",
+        choices=("cpu", "htp"),
+        default="cpu",
+        help=(
+            "select and verify the exact KV append evidence; canonical Phase-4 "
+            "A/B/C scoring requires htp"
+        ),
+    )
+    device.add_argument(
+        "--attention-backend",
+        choices=ATTENTION_BACKENDS,
+        default="cpu",
+        help="select CPU or HTP attention evidence; CPU preserves legacy file tags",
+    )
+    device.add_argument(
+        "--kv-store",
+        choices=("auto", "file", "rpcmem"),
+        default="auto",
+        help="select the exact KV backing used by the measured run",
+    )
+    device.add_argument(
+        "--cpu-attention-algorithm",
+        choices=ATTENTION_ALGORITHMS,
+        default="two-pass",
+        help="select A=two-pass or B/C=packed-online numerical evidence",
+    )
+    device.add_argument(
+        "--attention-shadow-reference",
+        choices=ATTENTION_ALGORITHMS,
+        default="two-pass",
+    )
+    device.add_argument(
+        "--attention-shadow-sequences",
+        type=_attention_shadow_sequences_arg,
+        default=(),
+        metavar="128,256,...",
+    )
+    device.add_argument(
+        "--phase4-abc-arm",
+        choices=PHASE4_ABC_ARMS,
+        help=(
+            "opt into the canonical Phase-4 A/B/C receipt contract; this "
+            "requires a durable per-target NLL trace"
+        ),
+    )
+    device.add_argument(
+        "--nll-trace-output",
+        type=Path,
+        help="write exactly 1,023 little-endian FP32 target NLL values",
+    )
     device.add_argument("--runner-log", type=Path, required=True)
     device.add_argument("--run-metrics", type=Path, required=True)
     device.add_argument("--device-execution-seconds", type=float)

@@ -17,12 +17,13 @@ from typing import TypeVar
 from .deployment_correctness import DEPLOYMENT_QUALIFICATION_SCOPE
 
 
-PHASE7_LOG_SCHEMA = 2
-PHASE7_METRICS_SCHEMA = 3
+PHASE7_LOG_SCHEMA = 3
+PHASE7_METRICS_SCHEMA = 4
 PHASE7_SCOPE = "qwen3_1_7b_s26_cold_process_performance"
 PHASE7_RUN_SCOPE = PHASE7_SCOPE + "_run"
 PHASE7_POLICIES = ("fp16", "tq4-lm-wht")
 PHASE7_TOKEN_MODES = ("teacher", "greedy")
+PHASE7_ATTENTION_BACKENDS = ("cpu", "htp")
 PHASE7_TOKEN_MODE = "greedy"
 PHASE7_DECODE_STEPS = 8
 PHASE7_MEASURED_RUNS = 3
@@ -63,6 +64,7 @@ PHASE7_QUALIFICATION_FIELDS = frozenset(
 PHASE7_SCHEMA_CONTRACT = {
     "schema_version": PHASE7_METRICS_SCHEMA,
     "scope": PHASE7_SCOPE,
+    "attention_backends": PHASE7_ATTENTION_BACKENDS,
     "provenance_fields": tuple(sorted(PHASE7_PROVENANCE_FIELDS)),
     "qualification_fields": tuple(sorted(PHASE7_QUALIFICATION_FIELDS)),
 }
@@ -72,8 +74,11 @@ _STEP_RE = re.compile(r"prefill|decode_\d{3}\Z")
 _FULL_PID_RE = re.compile(r"^FULL_MODEL_PID pid=(\d+)$")
 _FULL_MODE_RE = re.compile(
     r"^FULL_MODEL_MODE kv_mode=(fp16|tq4-lm-wht) token_mode=(teacher|greedy) "
-    r"decode_steps=(\d+) dump_intermediates=([01]) input_ids=(\S+) output_dir=(\S+) "
-    r"cache_path=(\S+) pid=(\d+)$"
+    r"decode_steps=(\d+) dump_intermediates=([01]) "
+    r"(?:cpu_attention_algorithm=(two-pass|packed-online) "
+    r"attention_shadow_reference=(two-pass|packed-online) "
+    r"attention_shadow_sequences=(\S+) )?"
+    r"input_ids=(\S+) output_dir=(\S+) cache_path=(\S+) pid=(\d+)$"
 )
 _RSS_RE = re.compile(
     r"^FULL_MODEL_RSS phase=(\S+) vm_size_kb=(\d+) rss_kb=(\d+) "
@@ -105,7 +110,7 @@ _MODEL_LOAD_KEYS = (
     "total_ns",
     "pid",
 )
-_STEP_KEYS = (
+_STEP_KEYS_BASE = (
     "step",
     "rows",
     "duration_ns",
@@ -127,6 +132,20 @@ _STEP_KEYS = (
     "lm_head_recover_ns",
     "lm_head_native_input_bytes",
     "lm_head_native_output_bytes",
+)
+_ATTENTION_KEYS = (
+    "attention_backend",
+    "attention_calls",
+    "attention_qk_norm_rope_ns",
+    "attention_score_key_ns",
+    "attention_value_ns",
+    "attention_append_ns",
+    "attention_commit_ns",
+    "attention_total_ns",
+    "attention_logical_read_bytes",
+    "attention_logical_append_bytes",
+)
+_LEGACY_CPU_ATTENTION_KEYS = (
     "cpu_attention_calls",
     "cpu_attention_qk_norm_rope_ns",
     "cpu_attention_score_key_ns",
@@ -136,6 +155,16 @@ _STEP_KEYS = (
     "cpu_attention_total_ns",
     "cpu_attention_logical_read_bytes",
     "cpu_attention_logical_append_bytes",
+)
+_STEP_KEYS_LEGACY = (
+    *_STEP_KEYS_BASE,
+    *_LEGACY_CPU_ATTENTION_KEYS,
+    "pid",
+)
+_STEP_KEYS_CURRENT = (
+    *_STEP_KEYS_BASE,
+    *_ATTENTION_KEYS,
+    *_LEGACY_CPU_ATTENTION_KEYS,
     "pid",
 )
 _KV_MEMORY_KEYS = (
@@ -160,7 +189,7 @@ _RUN_MARKER_KEYS = (
 _PHASE7_KEYS = {
     "PHASE7_MODE": _MODE_KEYS,
     "PHASE7_MODEL_LOAD": _MODEL_LOAD_KEYS,
-    "PHASE7_STEP": _STEP_KEYS,
+    "PHASE7_STEP": _STEP_KEYS_CURRENT,
     "PHASE7_KV_MEMORY": _KV_MEMORY_KEYS,
     "PHASE7_TRANSFER_SCOPE": _TRANSFER_SCOPE_KEYS,
     "PHASE7_RUN": _RUN_MARKER_KEYS,
@@ -172,6 +201,7 @@ _RUN_FIELDS = frozenset(
         "scope",
         "policy",
         "token_mode",
+        "attention_backend",
         "pid",
         "performance",
         "model_loads",
@@ -189,7 +219,17 @@ _RUN_FIELDS = frozenset(
 )
 _MODEL_LOAD_FIELDS = frozenset(_MODEL_LOAD_KEYS[:-1])
 _STEP_FIELDS = frozenset(
-    {"name", "rows", "duration_ns", "projection", "mlp", "lm_head", "cpu_attention"}
+    {
+        "name",
+        "rows",
+        "duration_ns",
+        "projection",
+        "mlp",
+        "lm_head",
+        "attention_backend",
+        "cpu_attention",
+        "htp_attention",
+    }
 )
 _HTP_GROUP_FIELDS = frozenset(
     {"calls", "prepare_ns", "execute_ns", "recover_ns", "native_input_bytes", "native_output_bytes"}
@@ -245,6 +285,7 @@ _METRICS_FIELDS = frozenset(
         "qualification",
         "policy",
         "token_mode",
+        "attention_backend",
         "prefill_tokens",
         "decode_steps",
         "runs",
@@ -343,6 +384,35 @@ def _distribution(values: Sequence[int], *, label: str) -> dict[str, object]:
     }
 
 
+def _nonnegative_distribution(
+    values: Sequence[int], *, label: str
+) -> dict[str, object]:
+    """Distribution for optional HTP DSP component counters.
+
+    Canonical (uninstrumented) HTP attention runs intentionally report zero
+    for QK/PV subcomponents while retaining positive end-to-end attention
+    time.  Zero is therefore measured/unsupported attribution, not a missing
+    sample.
+    """
+
+    checked = [
+        _integer(value, label=f"{label}[{index}]")
+        for index, value in enumerate(values)
+    ]
+    if not checked:
+        raise ValueError(f"{label} cannot be empty")
+    total = sum(checked)
+    return {
+        "count": len(checked),
+        "min": min(checked),
+        "max": max(checked),
+        "mean": total / len(checked),
+        "p50": nearest_rank(checked, 0.50),
+        "p95": nearest_rank(checked, 0.95),
+        "sum": total,
+    }
+
+
 def _ordered_fields(line: str, prefix: str, keys: tuple[str, ...]) -> dict[str, str]:
     parts = line.split()
     if not parts or parts[0] != prefix:
@@ -360,6 +430,32 @@ def _ordered_fields(line: str, prefix: str, keys: tuple[str, ...]) -> dict[str, 
             f"{prefix} field order/coverage differs: expected={keys}, actual={tuple(actual_keys)}"
         )
     return result
+
+
+def _ordered_fields_one_of(
+    line: str,
+    prefix: str,
+    key_sets: tuple[tuple[str, ...], ...],
+) -> dict[str, str]:
+    """Parse one marker whose field contract has explicit legacy variants.
+
+    Phase-4 extended ``PHASE7_STEP`` with backend-neutral attention fields,
+    while retaining the old ``cpu_attention_*`` fields in the native log for
+    auditability.  Accepting only these two complete ordered contracts keeps
+    old CPU logs readable without making the Phase-7 namespace permissive.
+    """
+
+    parts = line.split()
+    if not parts or parts[0] != prefix:
+        raise ValueError(f"malformed {prefix} marker")
+    actual_keys = tuple(token.partition("=")[0] for token in parts[1:])
+    for keys in key_sets:
+        if actual_keys == keys:
+            return _ordered_fields(line, prefix, keys)
+    raise ValueError(
+        f"{prefix} field order/coverage differs: expected one of={key_sets}, "
+        f"actual={actual_keys}"
+    )
 
 
 def _text_uint(fields: Mapping[str, str], key: str, *, positive: bool = False) -> int:
@@ -501,26 +597,78 @@ def _parse_step(
         expected_calls=PHASE7_LM_HEAD_CALLS_PER_STEP,
         expected_bytes=_graph_native_bytes(manifest, shape, "lm_head"),
     )
-    attention_calls = _text_uint(fields, "cpu_attention_calls", positive=True)
+    current_marker = "attention_backend" in fields
+    attention_backend = fields.get("attention_backend", "cpu")
+    if attention_backend not in PHASE7_ATTENTION_BACKENDS:
+        raise RuntimeError("PHASE7_STEP attention backend is unsupported")
+    attention_prefix = "attention" if current_marker else "cpu_attention"
+    attention_calls = _text_uint(
+        fields, f"{attention_prefix}_calls", positive=True
+    )
     if attention_calls != PHASE7_ATTENTION_CALLS_PER_STEP:
-        raise RuntimeError("CPU attention call count must be exactly 28 per step")
+        raise RuntimeError("attention call count must be exactly 28 per step")
     attention = {
         "calls": attention_calls,
-        "qk_norm_rope_ns": _text_uint(fields, "cpu_attention_qk_norm_rope_ns", positive=True),
-        "score_key_ns": _text_uint(fields, "cpu_attention_score_key_ns", positive=True),
-        "value_ns": _text_uint(fields, "cpu_attention_value_ns", positive=True),
-        "append_ns": _text_uint(fields, "cpu_attention_append_ns", positive=True),
-        "commit_ns": _text_uint(fields, "cpu_attention_commit_ns", positive=True),
-        "total_ns": _text_uint(fields, "cpu_attention_total_ns", positive=True),
-        "logical_read_bytes": _text_uint(fields, "cpu_attention_logical_read_bytes"),
-        "logical_append_bytes": _text_uint(fields, "cpu_attention_logical_append_bytes", positive=True),
+        "qk_norm_rope_ns": _text_uint(
+            fields, f"{attention_prefix}_qk_norm_rope_ns"
+        ),
+        "score_key_ns": _text_uint(fields, f"{attention_prefix}_score_key_ns"),
+        "value_ns": _text_uint(fields, f"{attention_prefix}_value_ns"),
+        "append_ns": _text_uint(fields, f"{attention_prefix}_append_ns"),
+        "commit_ns": _text_uint(fields, f"{attention_prefix}_commit_ns"),
+        "total_ns": _text_uint(
+            fields, f"{attention_prefix}_total_ns", positive=True
+        ),
+        "logical_read_bytes": _text_uint(
+            fields, f"{attention_prefix}_logical_read_bytes"
+        ),
+        "logical_append_bytes": _text_uint(
+            fields, f"{attention_prefix}_logical_append_bytes", positive=True
+        ),
     }
+    if attention_backend == "cpu" and any(
+        attention[field] == 0
+        for field in (
+            "qk_norm_rope_ns",
+            "score_key_ns",
+            "value_ns",
+            "append_ns",
+            "commit_ns",
+        )
+    ):
+        raise RuntimeError("CPU attention timing components must be positive")
+    if current_marker:
+        legacy_cpu = {
+            "calls": _text_uint(fields, "cpu_attention_calls"),
+            "qk_norm_rope_ns": _text_uint(
+                fields, "cpu_attention_qk_norm_rope_ns"
+            ),
+            "score_key_ns": _text_uint(fields, "cpu_attention_score_key_ns"),
+            "value_ns": _text_uint(fields, "cpu_attention_value_ns"),
+            "append_ns": _text_uint(fields, "cpu_attention_append_ns"),
+            "commit_ns": _text_uint(fields, "cpu_attention_commit_ns"),
+            "total_ns": _text_uint(fields, "cpu_attention_total_ns"),
+            "logical_read_bytes": _text_uint(
+                fields, "cpu_attention_logical_read_bytes"
+            ),
+            "logical_append_bytes": _text_uint(
+                fields, "cpu_attention_logical_append_bytes"
+            ),
+        }
+        if attention_backend == "cpu" and legacy_cpu != attention:
+            raise RuntimeError(
+                "new CPU attention fields differ from their legacy mirror"
+            )
+        if attention_backend == "htp" and any(legacy_cpu.values()):
+            raise RuntimeError(
+                "HTP attention log reports non-zero legacy CPU attention"
+            )
     component_total = sum(
         attention[name]
         for name in ("qk_norm_rope_ns", "score_key_ns", "value_ns", "append_ns", "commit_ns")
     )
     if attention["total_ns"] < component_total:
-        raise RuntimeError("CPU attention total is smaller than its five components")
+        raise RuntimeError("attention total is smaller than its five components")
     vector_bytes = head_dim * 2 if policy == "fp16" else head_dim // 2 + 2
     # CURRENT_PACKED means the append kernel stores this step before the
     # cache-only attention kernel runs.  Prefill row r reads positions
@@ -534,9 +682,9 @@ def _parse_step(
     )
     expected_append = rows * kv_heads * 2 * vector_bytes * PHASE7_LAYERS
     if attention["logical_read_bytes"] != expected_read:
-        raise RuntimeError("CPU attention logical read bytes differ from KV geometry")
+        raise RuntimeError("attention logical read bytes differ from KV geometry")
     if attention["logical_append_bytes"] != expected_append:
-        raise RuntimeError("CPU attention logical append bytes differ from KV geometry")
+        raise RuntimeError("attention logical append bytes differ from KV geometry")
     duration = _text_uint(fields, "duration_ns", positive=True)
     timed_components = attention["total_ns"] + sum(
         group[field]
@@ -552,8 +700,21 @@ def _parse_step(
         "projection": projection,
         "mlp": mlp,
         "lm_head": lm_head,
-        "cpu_attention": attention,
+        "attention_backend": attention_backend,
+        "cpu_attention": attention if attention_backend == "cpu" else None,
+        "htp_attention": attention if attention_backend == "htp" else None,
     }
+
+
+def _step_attention(step: Mapping[str, object]) -> Mapping[str, object]:
+    backend = step.get("attention_backend")
+    if backend not in PHASE7_ATTENTION_BACKENDS:
+        raise ValueError("step attention backend is unsupported")
+    selected = step.get(f"{backend}_attention")
+    other_backend = "htp" if backend == "cpu" else "cpu"
+    if step.get(f"{other_backend}_attention") is not None:
+        raise ValueError("step records metrics for both attention backends")
+    return _mapping(selected, label=f"{backend}_attention")
 
 
 def _parse_memory(log: str, *, pid: int) -> dict[str, object]:
@@ -606,17 +767,24 @@ def parse_performance_log(
     if len(mode_matches) != 1:
         raise RuntimeError("expected exactly one legacy FULL_MODEL_MODE marker")
     legacy_mode = mode_matches[0]
+    current_mode = legacy_mode.group(5) is not None
+    cpu_algorithm = legacy_mode.group(5) if current_mode else "two-pass"
+    shadow_reference = legacy_mode.group(6) if current_mode else "two-pass"
+    shadow_sequences = legacy_mode.group(7) if current_mode else "none"
     if (
         legacy_mode.group(1) != policy
         or legacy_mode.group(2) != token_mode
         or int(legacy_mode.group(3)) != decode_steps
         or int(legacy_mode.group(4)) != 0
-        or int(legacy_mode.group(8)) != pid
+        or int(legacy_mode.group(11)) != pid
+        or cpu_algorithm not in ("two-pass", "packed-online")
+        or shadow_reference not in ("two-pass", "packed-online")
+        or shadow_sequences != "none"
     ):
         raise RuntimeError("legacy FULL_MODEL_MODE differs from Phase-7 protocol")
-    if output_dir is not None and legacy_mode.group(6) != output_dir:
+    if output_dir is not None and legacy_mode.group(9) != output_dir:
         raise RuntimeError("legacy FULL_MODEL_MODE output_dir differs")
-    if cache_path is not None and legacy_mode.group(7) != cache_path:
+    if cache_path is not None and legacy_mode.group(10) != cache_path:
         raise RuntimeError("legacy FULL_MODEL_MODE cache_path differs")
 
     phase7: list[tuple[str, dict[str, str]]] = []
@@ -627,7 +795,15 @@ def parse_performance_log(
         keys = _PHASE7_KEYS.get(prefix)
         if keys is None:
             raise RuntimeError(f"unknown Phase-7 marker: {prefix}")
-        phase7.append((prefix, _ordered_fields(line, prefix, keys)))
+        if prefix == "PHASE7_STEP":
+            fields = _ordered_fields_one_of(
+                line,
+                prefix,
+                (_STEP_KEYS_CURRENT, _STEP_KEYS_LEGACY),
+            )
+        else:
+            fields = _ordered_fields(line, prefix, keys)
+        phase7.append((prefix, fields))
     expected_prefixes = ["PHASE7_MODE", "PHASE7_MODEL_LOAD"]
     expected_prefixes.extend("PHASE7_STEP" for _ in range(1 + decode_steps))
     expected_prefixes.extend(("PHASE7_KV_MEMORY", "PHASE7_TRANSFER_SCOPE", "PHASE7_RUN"))
@@ -662,6 +838,12 @@ def parse_performance_log(
         )
         for index in range(1 + decode_steps)
     ]
+    attention_backends = {
+        str(step["attention_backend"]) for step in steps
+    }
+    if len(attention_backends) != 1:
+        raise RuntimeError("PHASE7_STEP attention backend changes within one run")
+    attention_backend = next(iter(attention_backends))
 
     kv_fields = phase7[-3][1]
     if _text_uint(kv_fields, "pid", positive=True) != pid:
@@ -683,8 +865,12 @@ def parse_performance_log(
         "active_payload_bytes": active,
         "logical_vector_bytes": vector_bytes,
         "tokens": tokens,
-        "logical_read_bytes": sum(int(step["cpu_attention"]["logical_read_bytes"]) for step in steps),
-        "logical_append_bytes": sum(int(step["cpu_attention"]["logical_append_bytes"]) for step in steps),
+        "logical_read_bytes": sum(
+            int(_step_attention(step)["logical_read_bytes"]) for step in steps
+        ),
+        "logical_append_bytes": sum(
+            int(_step_attention(step)["logical_append_bytes"]) for step in steps
+        ),
         "flush_ns": _text_uint(kv_fields, "flush_ns", positive=True),
     }
 
@@ -774,6 +960,7 @@ def parse_performance_log(
         "scope": PHASE7_RUN_SCOPE,
         "policy": policy,
         "token_mode": token_mode,
+        "attention_backend": attention_backend,
         "pid": pid,
         "performance": True,
         "model_loads": 1,
@@ -844,18 +1031,25 @@ def _validate_step_summary(step: object, *, index: int, prefill_tokens: int) -> 
     lm_head = _validate_htp_group(
         value.get("lm_head"), label=f"steps[{index}].lm_head", calls=PHASE7_LM_HEAD_CALLS_PER_STEP
     )
-    attention = _mapping(value.get("cpu_attention"), label=f"steps[{index}].cpu_attention")
-    _exact_fields(attention, _ATTENTION_FIELDS, label=f"steps[{index}].cpu_attention")
-    if _positive_integer(attention.get("calls"), label="cpu_attention.calls") != PHASE7_ATTENTION_CALLS_PER_STEP:
-        raise ValueError("cpu_attention.calls differs")
-    for field in ("qk_norm_rope_ns", "score_key_ns", "value_ns", "append_ns", "commit_ns", "total_ns"):
-        _positive_integer(attention.get(field), label=f"cpu_attention.{field}")
+    backend = value.get("attention_backend")
+    if backend not in PHASE7_ATTENTION_BACKENDS:
+        raise ValueError(f"steps[{index}].attention_backend differs")
+    attention = _step_attention(value)
+    label = f"steps[{index}].{backend}_attention"
+    _exact_fields(attention, _ATTENTION_FIELDS, label=label)
+    if _positive_integer(attention.get("calls"), label=f"{label}.calls") != PHASE7_ATTENTION_CALLS_PER_STEP:
+        raise ValueError(f"{backend}_attention.calls differs")
+    for field in ("qk_norm_rope_ns", "score_key_ns", "value_ns", "append_ns", "commit_ns"):
+        timing = _integer(attention.get(field), label=f"{label}.{field}")
+        if backend == "cpu" and timing == 0:
+            raise ValueError(f"{label}.{field} must be positive")
+    _positive_integer(attention.get("total_ns"), label=f"{label}.total_ns")
     for field in ("logical_read_bytes", "logical_append_bytes"):
-        _integer(attention.get(field), label=f"cpu_attention.{field}")
+        _integer(attention.get(field), label=f"{label}.{field}")
     if int(attention["total_ns"]) < sum(
         int(attention[field]) for field in ("qk_norm_rope_ns", "score_key_ns", "value_ns", "append_ns", "commit_ns")
     ):
-        raise ValueError("cpu_attention.total_ns is smaller than its components")
+        raise ValueError(f"{backend}_attention.total_ns is smaller than its components")
     component_ns = int(attention["total_ns"]) + sum(
         int(group[field])
         for group in (projection, mlp, lm_head)
@@ -877,6 +1071,9 @@ def validate_performance_run(run: Mapping[str, object]) -> None:
         raise ValueError("Phase-7 run scope/policy differs")
     if value.get("token_mode") not in PHASE7_TOKEN_MODES:
         raise ValueError("Phase-7 token mode differs")
+    attention_backend = value.get("attention_backend")
+    if attention_backend not in PHASE7_ATTENTION_BACKENDS:
+        raise ValueError("Phase-7 attention backend differs")
     _positive_integer(value.get("pid"), label="pid")
     if _boolean(value.get("performance"), label="performance") is not True:
         raise ValueError("Phase-7 run requires performance=true")
@@ -899,6 +1096,11 @@ def validate_performance_run(run: Mapping[str, object]) -> None:
         _validate_step_summary(step, index=index, prefill_tokens=prefill)
         for index, step in enumerate(steps)
     ]
+    if any(
+        step["attention_backend"] != attention_backend
+        for step in checked_steps
+    ):
+        raise ValueError("Phase-7 step attention backend differs from run")
     latency = _mapping(value.get("latency"), label="latency")
     _exact_fields(latency, _LATENCY_FIELDS, label="latency")
     ttft = _positive_integer(latency.get("ttft_ns"), label="latency.ttft_ns")
@@ -946,9 +1148,15 @@ def validate_performance_run(run: Mapping[str, object]) -> None:
         raise ValueError("active KV payload exceeds reserved bytes")
     for field in ("logical_vector_bytes", "tokens", "logical_read_bytes", "logical_append_bytes", "flush_ns"):
         _positive_integer(kv.get(field), label=f"kv.{field}")
-    if int(kv["logical_read_bytes"]) != sum(int(step["cpu_attention"]["logical_read_bytes"]) for step in checked_steps):
+    if int(kv["logical_read_bytes"]) != sum(
+        int(_step_attention(step)["logical_read_bytes"])
+        for step in checked_steps
+    ):
         raise ValueError("KV logical read total differs")
-    if int(kv["logical_append_bytes"]) != sum(int(step["cpu_attention"]["logical_append_bytes"]) for step in checked_steps):
+    if int(kv["logical_append_bytes"]) != sum(
+        int(_step_attention(step)["logical_append_bytes"])
+        for step in checked_steps
+    ):
         raise ValueError("KV logical append total differs")
     memory = _mapping(value.get("memory"), label="memory")
     _exact_fields(memory, _MEMORY_FIELDS, label="memory")
@@ -1047,6 +1255,10 @@ def _validate_qualification(
 
 
 def _aggregate_values(runs: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    attention_backends = {str(run["attention_backend"]) for run in runs}
+    if len(attention_backends) != 1:
+        raise ValueError("all Phase-7 runs must use one attention backend")
+    attention_backend = next(iter(attention_backends))
     ttft = [int(run["latency"]["ttft_ns"]) for run in runs]
     tpot = [int(value) for run in runs for value in run["latency"]["decode_step_ns"]]
     total = [int(run["latency"]["total_ns"]) for run in runs]
@@ -1069,7 +1281,7 @@ def _aggregate_values(runs: Sequence[Mapping[str, object]]) -> dict[str, object]
     )
     attention_groups = {
         field: [
-            sum(int(step["cpu_attention"][field]) for step in run["steps"])
+            sum(int(_step_attention(step)[field]) for step in run["steps"])
             for run in runs
         ]
         for field in attention_fields
@@ -1100,7 +1312,7 @@ def _aggregate_values(runs: Sequence[Mapping[str, object]]) -> dict[str, object]
         field: _distribution([int(run["kv"][field]) for run in runs], label=f"kv.{field}")
         for field in sorted(_KV_FIELDS)
     }
-    return {
+    result = {
         "ttft_ns": _distribution(ttft, label="ttft_ns"),
         "tpot_ns": _distribution(tpot, label="tpot_ns"),
         "total_ns": _distribution(total, label="total_ns"),
@@ -1116,31 +1328,33 @@ def _aggregate_values(runs: Sequence[Mapping[str, object]]) -> dict[str, object]
         "htp_lm_head_execute_ns": _distribution(
             htp_groups["lm_head"], label="htp_lm_head_execute_ns"
         ),
-        "cpu_attention_ns": _distribution(
-            attention_groups["total_ns"], label="cpu_attention_ns"
-        ),
-        "cpu_attention_qk_norm_rope_ns": _distribution(
-            attention_groups["qk_norm_rope_ns"], label="cpu_attention_qk_norm_rope_ns"
-        ),
-        "cpu_attention_score_key_ns": _distribution(
-            attention_groups["score_key_ns"], label="cpu_attention_score_key_ns"
-        ),
-        "cpu_attention_value_ns": _distribution(
-            attention_groups["value_ns"], label="cpu_attention_value_ns"
-        ),
-        "cpu_attention_append_ns": _distribution(
-            attention_groups["append_ns"], label="cpu_attention_append_ns"
-        ),
-        "cpu_attention_commit_ns": _distribution(
-            attention_groups["commit_ns"], label="cpu_attention_commit_ns"
-        ),
-        "cpu_attention_without_commit_ns": _distribution(
-            attention_without_commit, label="cpu_attention_without_commit_ns"
-        ),
         "vm_hwm_kb": _distribution(vm_hwm, label="vm_hwm_kb"),
         "transfer": transfer,
         "kv": kv,
     }
+    prefix = f"{attention_backend}_attention"
+    distribution = (
+        _distribution
+        if attention_backend == "cpu"
+        else _nonnegative_distribution
+    )
+    for output_suffix, source_field in (
+        ("ns", "total_ns"),
+        ("qk_norm_rope_ns", "qk_norm_rope_ns"),
+        ("score_key_ns", "score_key_ns"),
+        ("value_ns", "value_ns"),
+        ("append_ns", "append_ns"),
+        ("commit_ns", "commit_ns"),
+    ):
+        label = f"{prefix}_{output_suffix}"
+        result[label] = distribution(
+            attention_groups[source_field], label=label
+        )
+    without_commit_label = f"{prefix}_without_commit_ns"
+    result[without_commit_label] = distribution(
+        attention_without_commit, label=without_commit_label
+    )
+    return result
 
 
 def aggregate_performance_runs(
@@ -1166,6 +1380,7 @@ def aggregate_performance_runs(
     protocol_sets = (
         {str(run["policy"]) for run in checked},
         {str(run["token_mode"]) for run in checked},
+        {str(run["attention_backend"]) for run in checked},
         {int(run["prefill_tokens"]) for run in checked},
         {int(run["decode_steps"]) for run in checked},
     )
@@ -1189,8 +1404,9 @@ def aggregate_performance_runs(
         "qualification": checked_qualification,
         "policy": next(iter(protocol_sets[0])),
         "token_mode": next(iter(protocol_sets[1])),
-        "prefill_tokens": next(iter(protocol_sets[2])),
-        "decode_steps": next(iter(protocol_sets[3])),
+        "attention_backend": next(iter(protocol_sets[2])),
+        "prefill_tokens": next(iter(protocol_sets[3])),
+        "decode_steps": next(iter(protocol_sets[4])),
         "runs": checked,
         "aggregate": _aggregate_values(checked),
         "complete": True,
@@ -1229,6 +1445,7 @@ def validate_performance_metrics(metrics: Mapping[str, object]) -> None:
     protocol = (
         {str(run["policy"]) for run in checked},
         {str(run["token_mode"]) for run in checked},
+        {str(run["attention_backend"]) for run in checked},
         {int(run["prefill_tokens"]) for run in checked},
         {int(run["decode_steps"]) for run in checked},
     )
@@ -1238,6 +1455,7 @@ def validate_performance_metrics(metrics: Mapping[str, object]) -> None:
     actual_protocol = (
         value.get("policy"),
         value.get("token_mode"),
+        value.get("attention_backend"),
         value.get("prefill_tokens"),
         value.get("decode_steps"),
     )
@@ -1256,6 +1474,7 @@ __all__ = [
     "PHASE7_SCOPE",
     "PHASE7_POLICIES",
     "PHASE7_TOKEN_MODES",
+    "PHASE7_ATTENTION_BACKENDS",
     "PHASE7_TOKEN_MODE",
     "PHASE7_DECODE_STEPS",
     "PHASE7_MEASURED_RUNS",

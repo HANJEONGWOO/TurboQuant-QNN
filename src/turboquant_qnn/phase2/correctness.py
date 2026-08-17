@@ -62,8 +62,11 @@ _SAFE_RELATIVE_RE = re.compile(r"[A-Za-z0-9._/-]+\Z")
 
 _MODE_RE = re.compile(
     r"^FULL_MODEL_MODE kv_mode=(fp16|tq4-lm-wht) token_mode=(teacher|greedy) "
-    r"decode_steps=(\d+) dump_intermediates=([01]) input_ids=(\S+) output_dir=(\S+) "
-    r"cache_path=(\S+) pid=(\d+)$"
+    r"decode_steps=(\d+) dump_intermediates=([01]) "
+    r"(?:cpu_attention_algorithm=(two-pass|packed-online) "
+    r"attention_shadow_reference=(two-pass|packed-online) "
+    r"attention_shadow_sequences=(\S+) )?"
+    r"input_ids=(\S+) output_dir=(\S+) cache_path=(\S+) pid=(\d+)$"
 )
 _KV_READY_RE = re.compile(
     r"^KV_MODE_READY mode=(fp16|tq4-lm-wht) token_mode=(teacher|greedy) "
@@ -604,7 +607,11 @@ def verify_device_case_log(
     if len(mode_matches) != 1:
         raise RuntimeError("expected exactly one FULL_MODEL_MODE marker")
     mode = mode_matches[0]
-    pid = int(mode.group(8))
+    pid = int(mode.group(11))
+    current_mode = mode.group(5) is not None
+    cpu_algorithm = mode.group(5) if current_mode else "two-pass"
+    shadow_reference = mode.group(6) if current_mode else "two-pass"
+    shadow_sequences = mode.group(7) if current_mode else "none"
     expected_mode = (
         policy,
         token_mode,
@@ -620,12 +627,17 @@ def verify_device_case_log(
         mode.group(2),
         int(mode.group(3)),
         int(mode.group(4)),
-        mode.group(5),
-        mode.group(6),
-        mode.group(7),
+        mode.group(8),
+        mode.group(9),
+        mode.group(10),
         pid,
     )
-    if actual_mode != expected_mode:
+    if (
+        actual_mode != expected_mode
+        or cpu_algorithm != "two-pass"
+        or shadow_reference != "two-pass"
+        or shadow_sequences != "none"
+    ):
         raise RuntimeError(f"FULL_MODEL_MODE differs: {actual_mode}")
     if lines.count(f"FULL_MODEL_PID pid={pid}") != 1:
         raise RuntimeError("Phase-6 run did not use exactly one process")
@@ -973,6 +985,7 @@ def inspect_fp16_device_kv_cache(
     phase5_interface: Mapping[str, object],
     *,
     expected_tokens: int = DEFAULT_PREFILL_TOKENS + PHASE6_DECODE_STEPS,
+    expected_capacity: int | None = None,
 ) -> dict[str, object]:
     """Validate the complete ``F16KVD1`` mmap cache and its committed payload."""
 
@@ -982,7 +995,12 @@ def inspect_fp16_device_kv_cache(
     layers = int(phase5_interface["num_layers"])
     heads = int(phase5_interface["num_kv_heads"])
     head_dim = int(phase5_interface["head_dim"])
-    max_tokens = expected_tokens
+    max_tokens = expected_tokens if expected_capacity is None else expected_capacity
+    if expected_tokens < 0 or max_tokens <= 0 or expected_tokens > max_tokens:
+        raise ValueError(
+            "FP16 KV expected tokens/capacity are invalid: "
+            f"tokens={expected_tokens}, capacity={max_tokens}"
+        )
     vector_bytes = head_dim * 2
     state_offset = _FP16_HEADER_BYTES
     key_offset = _align_up(

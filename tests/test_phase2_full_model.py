@@ -52,6 +52,7 @@ from turboquant_qnn.phase2.full_model import (
     activation_transport_contract,
     assert_minimal_stage,
     optional_stage_files,
+    optional_shared_htp_stage_files,
     build_device_plan,
     build_receipt_id,
     chunk_ppl_calibration_source_fingerprint,
@@ -88,6 +89,121 @@ from turboquant_qnn.phase2.full_model import (
 )
 
 
+def test_htp_attention_shadow_summary_is_fail_closed() -> None:
+    line = (
+        "ATTENTION_SHADOW_SUMMARY enabled=1 calls=84 "
+        "worst_relative_rms=1.5e-06 minimum_cosine=1 "
+        "worst_normalized_max_abs=2e-06 worst_max_abs=3e-06 "
+        "max_relative_rms_gate=0.0002 min_cosine_gate=0.999999 "
+        "max_normalized_max_abs_gate=0.00005 pid=7\n"
+    )
+    result = full_model_script._parse_attention_shadow_summary(
+        line, enabled=True, expected_calls=84
+    )
+    assert result["calls"] == 84
+    assert result["worst_relative_rms"] == pytest.approx(1.5e-06)
+    assert result["max_normalized_max_abs_gate"] == pytest.approx(5.0e-5)
+    with pytest.raises(RuntimeError, match="shadow gate"):
+        full_model_script._parse_attention_shadow_summary(
+            line.replace("1.5e-06", "0.01"), enabled=True, expected_calls=84
+        )
+    with pytest.raises(RuntimeError, match="shadow gate"):
+        full_model_script._parse_attention_shadow_summary(
+            line, enabled=False, expected_calls=84
+        )
+    with pytest.raises(RuntimeError, match="shadow gate"):
+        full_model_script._parse_attention_shadow_summary(
+            line.replace(
+                "worst_normalized_max_abs=2e-06",
+                "worst_normalized_max_abs=0.000051",
+            ),
+            enabled=True,
+            expected_calls=84,
+        )
+
+
+def test_attention_numerics_and_selected_shadow_coverage_are_fail_closed() -> None:
+    numerics = (
+        "ATTENTION_NUMERICS backend=htp algorithm=packed-online "
+        "cpu_control_algorithm=two-pass shadow_reference=packed-online pid=7\n"
+    )
+    parsed_numerics = full_model_script._parse_attention_numerics(
+        numerics,
+        expected_backend="htp",
+        cpu_attention_algorithm="two-pass",
+        attention_shadow_reference="packed-online",
+    )
+    assert parsed_numerics["algorithm"] == "packed-online"
+    with pytest.raises(RuntimeError, match="differs from CLI"):
+        full_model_script._parse_attention_numerics(
+            numerics,
+            expected_backend="htp",
+            cpu_attention_algorithm="two-pass",
+            attention_shadow_reference="two-pass",
+        )
+
+    coverage = (
+        "ATTENTION_SHADOW_COVERAGE mode=selected reference=packed-online "
+        "requested_sequences=128,256,512,1024 "
+        "matched_sequences=128,256,512,1024 expected_calls=144 "
+        "actual_calls=144 pid=7\n"
+    )
+    parsed_coverage = full_model_script._parse_attention_shadow_coverage(
+        coverage,
+        automatic=False,
+        requested_sequences=(128, 256, 512, 1024),
+        reference="packed-online",
+        layers=36,
+        total_attention_calls=288,
+    )
+    assert parsed_coverage["expected_calls"] == 144
+    assert parsed_coverage["matched_sequences"][-1] == 1024
+    with pytest.raises(RuntimeError, match="coverage is incomplete"):
+        full_model_script._parse_attention_shadow_coverage(
+            coverage.replace("matched_sequences=128,256,512,1024", "matched_sequences=128,256,512"),
+            automatic=False,
+            requested_sequences=(128, 256, 512, 1024),
+            reference="packed-online",
+            layers=36,
+            total_attention_calls=288,
+        )
+
+
+def test_cpu_attention_algorithm_and_shadow_boundaries_have_distinct_outputs() -> None:
+    assert full_model_script._chunk_runtime_names(
+        "tq4-lm-wht", cpu_attention_algorithm="packed-online"
+    ) == (
+        "tq4-lm-wht.cpu_packed_online.cpu_append",
+        "outputs_tq4-lm-wht.cpu_packed_online.cpu_append",
+        "tq_cache_tq4-lm-wht.cpu_packed_online.cpu_append.bin",
+    )
+    assert full_model_script._chunk_runtime_names(
+        "tq4-lm-wht",
+        cpu_attention_algorithm="packed-online",
+        kv_append_backend="htp",
+    ) == (
+        "tq4-lm-wht.cpu_packed_online",
+        "outputs_tq4-lm-wht.cpu_packed_online",
+        "tq_cache_tq4-lm-wht.cpu_packed_online.bin",
+    )
+    assert full_model_script._chunk_runtime_names(
+        "tq4-lm-wht",
+        "htp",
+        "rpcmem",
+        "two-pass",
+        "packed-online",
+        (128, 256, 384, 512, 640, 768, 896, 1024),
+        "htp",
+    )[0] == (
+        "tq4-lm-wht.htp_attention.shadow_packed_online."
+        "s128-256-384-512-640-768-896-1024"
+    )
+    with pytest.raises(ValueError, match="sorted and unique"):
+        full_model_script._attention_output_tag(
+            "fp16", attention_shadow_sequences=(256, 128)
+        )
+
+
 def _hash(character: str) -> str:
     return hashlib.sha256(character.encode()).hexdigest()
 
@@ -96,6 +212,7 @@ def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path:
     expected_files = (
         "device/phase2_full_model.cpp",
         "device/tq_kv_append_htp.cpp",
+        "device/tq_decode_attention_htp.cpp",
         "device/turboquant_custom_op_api.h",
     )
     assert FULL_MODEL_NATIVE_SOURCE_FILES == expected_files
@@ -889,17 +1006,19 @@ def test_optional_adapter_stage_files_are_all_or_nothing():
 
     complete = expected_stage_files()
     optional = optional_stage_files()
-    # The CDSP resolves an op-package skel from the process working directory,
-    # which is the stage root, so the skel must be staged there too.
-    assert "libOpPkgExample_v81skel.so" in optional
+    shared = optional_shared_htp_stage_files()
+    # The CDSP resolves the skel from the stage root.  It is shared by append
+    # and attention instead of belonging to either optional adapter group.
+    assert shared == {"libOpPkgExample_v81skel.so"}
+    assert "libOpPkgExample_v81skel.so" not in optional
     assert not (optional & complete)
 
     assert_minimal_stage(complete, require_complete=True)
-    assert_minimal_stage(complete | optional, require_complete=True)
+    assert_minimal_stage(complete | optional | shared, require_complete=True)
 
     partial = sorted(optional)[:-1]
     with pytest.raises(ValueError, match="partial HTP KV-append adapter"):
-        assert_minimal_stage(complete | set(partial), require_complete=True)
+        assert_minimal_stage(complete | set(partial) | shared, require_complete=True)
     with pytest.raises(ValueError, match="forbidden non-runtime artifact"):
         assert_minimal_stage(complete | {"kv_append/stray.so"})
 
@@ -964,7 +1083,8 @@ def test_kv_append_backend_summary_is_re_derived_not_trusted():
     def line(**overrides):
         fields = {
             "backend": "htp", "htp_append_calls": 224, "cpu_append_calls": 0,
-            "cpu_attention_calls": 224, "adapter_graph_executes": 224 * kv_heads * 2,
+            "cpu_attention_calls": 224, "htp_attention_calls": 0,
+            "adapter_graph_executes": 224 * kv_heads * 2,
             "adapter_input_copies": 3584, "adapter_input_copy_bytes": 234881024,
             "kv_output_staging_copies": 0, "adapter_sessions_created": 1,
             "adapter_persistent_mem_registrations": 1,
@@ -976,6 +1096,7 @@ def test_kv_append_backend_summary_is_re_derived_not_trusted():
             "KV_APPEND_BACKEND_SUMMARY backend={backend} "
             "htp_append_calls={htp_append_calls} cpu_append_calls={cpu_append_calls} "
             "cpu_attention_calls={cpu_attention_calls} "
+            "htp_attention_calls={htp_attention_calls} "
             "adapter_graph_executes={adapter_graph_executes} "
             "adapter_input_copies={adapter_input_copies} "
             "adapter_input_copy_bytes={adapter_input_copy_bytes} "
@@ -1132,8 +1253,16 @@ def test_chunk_device_script_requires_teacher_m128_and_separates_policies():
     assert '--chunk-size 128' in script
     assert '--token-mode teacher' in script
     assert 'KV_MODE="${1:-tq4-lm-wht}"' in script
-    assert 'OUTPUT_DIR="outputs_${KV_MODE}"' in script
-    assert 'CACHE_PATH="tq_cache_${KV_MODE}.bin"' in script
+    assert 'OUTPUT_DIR="outputs_${OUTPUT_TAG}"' in script
+    assert 'CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"' in script
+    assert 'ATTENTION_BACKEND="${3:-cpu}"' in script
+    assert 'CHUNK_LIMIT="${8:-all}"' in script
+    assert 'case "$CHUNK_LIMIT" in all|1)' in script
+    assert 'CANARY_ARGS="--chunk-limit 1"' in script
+    assert 'OUTPUT_TAG="${OUTPUT_TAG}.canary_chunk1"' in script
+    assert 'auto:cpu:two-pass:none|file:cpu:two-pass:none' in script
+    assert 'OUTPUT_TAG="${OUTPUT_TAG}.cpu_append"' in script
+    assert '$CANARY_ARGS $BACKEND_ARGS $ATTENTION_ARGS' in script
     assert '--output-dir "$OUTPUT_DIR"' in script
     assert '--cache-path "$CACHE_PATH"' in script
     assert full_model_script._chunk_runtime_names("fp16") == (
@@ -1146,8 +1275,49 @@ def test_chunk_device_script_requires_teacher_m128_and_separates_policies():
         "outputs_tq4-lm-wht",
         "tq_cache_tq4-lm-wht.bin",
     )
+    assert full_model_script._chunk_runtime_names(
+        "fp16", kv_store="file", kv_append_backend="cpu"
+    ) == ("fp16", "outputs_fp16", "tq_cache_fp16.bin")
+    assert full_model_script._chunk_runtime_names(
+        "fp16", kv_store="rpcmem", kv_append_backend="cpu"
+    ) == (
+        "fp16.cpu_attention_rpcmem.cpu_append",
+        "outputs_fp16.cpu_attention_rpcmem.cpu_append",
+        "tq_cache_fp16.cpu_attention_rpcmem.cpu_append.bin",
+    )
     with pytest.raises(ValueError, match="unsupported"):
         full_model_script._chunk_runtime_names("unknown")
+
+
+def test_non_chunk_producer_and_shell_preserve_legacy_cpu_paths() -> None:
+    assert full_model_script._non_chunk_runtime_names(
+        "fp16", kv_append_backend="cpu"
+    ) == ("fp16", "outputs", "tq_cache.bin")
+    assert full_model_script._non_chunk_runtime_names(
+        "tq4-lm-wht", kv_store="file", kv_append_backend="cpu"
+    ) == ("tq4-lm-wht", "outputs", "tq_cache.bin")
+    assert full_model_script._non_chunk_runtime_names(
+        "fp16", kv_store="rpcmem", kv_append_backend="cpu"
+    ) == (
+        "fp16.cpu_attention_rpcmem.cpu_append",
+        "outputs_fp16.cpu_attention_rpcmem.cpu_append",
+        "tq_cache_fp16.cpu_attention_rpcmem.cpu_append.bin",
+    )
+    assert full_model_script._non_chunk_runtime_names(
+        "fp16", kv_store="rpcmem", kv_append_backend="htp"
+    ) == (
+        "fp16.cpu_attention_rpcmem",
+        "outputs_cpu_attention_rpcmem",
+        "tq_cache_cpu_attention_rpcmem.bin",
+    )
+
+    shell = full_model_script._device_script(
+        "/data/local/tmp/turboquant-phase2", _manifest()
+    )
+    assert 'OUTPUT_DIR="outputs"' in shell
+    assert 'CACHE_PATH="tq_cache.bin"' in shell
+    assert 'auto:cpu:two-pass:none|file:cpu:two-pass:none' in shell
+    assert 'OUTPUT_TAG="${OUTPUT_TAG}.cpu_append"' in shell
 
 
 def test_phase5_current_packed_contract_is_bound_to_manifest_receipts_and_plan():
@@ -1619,12 +1789,100 @@ def test_device_log_requires_single_pid_591_calls_and_all_kv_layers():
         verify_device_log(manifest, reordered)
 
 
+def _performance_device_log(
+    manifest: dict[str, object], *, pid: int = 8765
+) -> str:
+    context_bytes = sum(
+        int(shard["context_bytes"]) for shard in manifest["context_shards"]
+    )
+    steps = execution_steps(manifest)
+    layers = int(manifest["model"]["num_hidden_layers"])
+    lines = [
+        f"FULL_MODEL_PID pid={pid}",
+        f"A16_TRANSPORT_READY abi=a16_per_row_absmax_v1 method=per_row_absmax "
+        f"normalized_absmax=1 calibration_range_guard={ACTIVATION_RANGE_GUARD:g} pid={pid}",
+        f"PHASE7_MODE performance=1 clock=steady_clock unit=ns "
+        f"prefill_tokens={steps[0][1]} decode_steps={len(steps) - 1} "
+        f"kv_mode=fp16 token_mode=teacher pid={pid}",
+        f"FULL_MODEL_RESIDENT_READY static_bytes=10 context_bytes={context_bytes} "
+        f"checksum=30 pid={pid}",
+        f"QNN_CONTEXT_SWITCHING_READY persistent_binary=1 memory_limit_hint_mb=512 pid={pid}",
+    ]
+    for shard in manifest["context_shards"]:
+        lines.extend(
+            (
+                f"QNN_CONTEXT_BINARY_MMAP shard={shard['index']} "
+                f"bytes={shard['context_bytes']} advice=dontneed pid={pid}",
+                f"QNN_CONTEXT_CONFIG shard={shard['index']} persistent_binary=1 "
+                f"memory_limit_hint_mb=512 pid={pid}",
+                f"QNN_CONTEXT_READY shard={shard['index']} "
+                f"graphs={len(shard['graph_keys'])} pid={pid}",
+            )
+        )
+    lines.append(
+        f"FULL_MODEL_CONTEXTS_READY count={len(manifest['context_shards'])} "
+        f"graphs={len(manifest['graphs'])} pid={pid}"
+    )
+    for step, rows in steps:
+        lines.append(
+            f"PHASE7_STEP step={step} rows={rows} duration_ns=1 "
+            f"projection_calls={layers * 4} mlp_calls={layers * 3} "
+            f"lm_head_calls=1 attention_backend=htp attention_calls={layers} pid={pid}"
+        )
+    htp_calls, _ = expected_execution(manifest)
+    lines.extend(
+        (
+            f"A16_SATURATION_SUMMARY calls={len(htp_calls)} input_low=0 input_high=0 "
+            f"output_low=0 output_high=0 pid={pid}",
+            f"FULL_MODEL_OK pid={pid}",
+        )
+    )
+    return "\n".join(lines)
+
+
+def test_device_log_accepts_only_explicit_complete_phase7_performance_protocol():
+    manifest = _manifest()
+    log = _performance_device_log(manifest)
+    expected_htp, expected_kv = expected_execution(manifest)
+
+    report = verify_device_log(manifest, log)
+    assert report["performance"] is True
+    assert report["execution_evidence"] == "phase7_step_aggregate"
+    assert report["htp_calls"] == len(expected_htp) == 591
+    assert report["kv_commits"] == len(expected_kv) == 84
+    assert report["htp_graph_markers"] == 0
+    assert report["kv_commit_markers"] == 0
+    assert report["logits_steps"] == []
+
+    with pytest.raises(RuntimeError, match="PHASE7_MODE performance=1"):
+        verify_device_log(
+            manifest, log.replace("performance=1", "performance=0", 1)
+        )
+    decode_line = next(
+        line for line in log.splitlines() if line.startswith("PHASE7_STEP step=decode_001")
+    )
+    with pytest.raises(RuntimeError, match="PHASE7_STEP count"):
+        verify_device_log(manifest, log.replace("\n" + decode_line, "", 1))
+    with pytest.raises(RuntimeError, match="schedule/call-count/PID"):
+        verify_device_log(
+            manifest, log.replace("projection_calls=112", "projection_calls=111", 1)
+        )
+    with pytest.raises(RuntimeError, match="mixed PHASE7_STEP and HTP_GRAPH"):
+        verify_device_log(
+            manifest,
+            log
+            + "\nHTP_GRAPH step=prefill layer=0 op=q_proj "
+            + "graph=tq_prefill_l000_q_proj pid=8765",
+        )
+
+
 def _chunk_device_log(
     manifest: dict[str, object],
     *,
     kv_mode: str = "fp16",
     output_dir: str = "outputs_fp16",
     pid: int = 7654,
+    chunk_limit: int | None = None,
 ) -> str:
     context_bytes = sum(
         int(shard["context_bytes"]) for shard in manifest["context_shards"]
@@ -1648,12 +1906,22 @@ def _chunk_device_log(
                 f"graphs={len(shard['graph_keys'])} pid={pid}",
             )
         )
-    lines.append(f"FULL_MODEL_CONTEXTS_READY count=8 graphs=197 pid={pid}")
     lines.append(
-        f"CHUNK_PPL_MODE profile=chunk_ppl_128 chunk_size=128 chunks=8 "
-        f"input_tokens=1024 targets=1023 last_chunk_scored_rows=127 pid={pid}"
+        f"FULL_MODEL_CONTEXTS_READY count={len(manifest['context_shards'])} "
+        f"graphs={len(manifest['graphs'])} pid={pid}"
     )
-    for event in expected_event_stream(manifest):
+    if chunk_limit is None:
+        lines.append(
+            f"CHUNK_PPL_MODE profile=chunk_ppl_128 chunk_size=128 chunks=8 "
+            f"input_tokens=1024 targets=1023 last_chunk_scored_rows=127 pid={pid}"
+        )
+    else:
+        lines.append(
+            "CHUNK_CANARY_MODE profile=chunk_ppl_128 chunk_size=128 "
+            f"chunk_limit=1 input_tokens=128 diagnostic_targets=127 "
+            f"ppl_eligible=0 pid={pid}"
+        )
+    for event in expected_event_stream(manifest, chunk_limit=chunk_limit):
         if event[0] == "HTP":
             _, step, layer, op, graph = event
             lines.append(
@@ -1665,25 +1933,42 @@ def _chunk_device_log(
                 f"KV_LAYER_COMMIT step={step} layer={layer} before={before} "
                 f"after={after} pid={pid}"
             )
-    for index in range(CHUNK_PPL_CHUNKS):
+    chunks = CHUNK_PPL_CHUNKS if chunk_limit is None else chunk_limit
+    for index in range(chunks):
         position = index * CHUNK_PPL_ROWS
-        scored_rows = 128 if index < 7 else 127
+        scored_rows = (
+            128 if chunk_limit is None and index < 7 else 127
+        )
         step = f"chunk_{index:03d}"
         lines.extend(
             (
                 f"FULL_MODEL_LOGITS step={step} rows=128 vocab=151936 finite=1 "
                 f"path={output_dir}/{step}_logits.f32 pid={pid}",
-                f"CHUNK_PPL_LOGITS step={step} chunk={index} position={position} "
-                f"rows=128 scored_rows={scored_rows} target_start={position + 1} "
-                f"target_stop={position + 1 + scored_rows} "
-                f"path={output_dir}/{step}_logits.f32 mode={kv_mode} pid={pid}",
+                (
+                    f"CHUNK_PPL_LOGITS step={step} chunk={index} position={position} "
+                    f"rows=128 scored_rows={scored_rows} target_start={position + 1} "
+                    f"target_stop={position + 1 + scored_rows} "
+                    f"path={output_dir}/{step}_logits.f32 mode={kv_mode} pid={pid}"
+                    if chunk_limit is None
+                    else f"CHUNK_CANARY_LOGITS step=chunk_000 chunk=0 position=0 "
+                    f"rows=128 diagnostic_rows=127 target_start=1 target_stop=128 "
+                    f"path={output_dir}/chunk_000_logits.f32 mode={kv_mode} "
+                    f"ppl_eligible=0 pid={pid}"
+                ),
             )
         )
+    htp_calls, _kv_calls = expected_execution(manifest, chunk_limit=chunk_limit)
     lines.extend(
         (
-            f"CHUNK_PPL_SUMMARY chunks=8 input_tokens=1024 targets=1023 "
-            f"final_cache_tokens=1024 unscored_logits=1 mode={kv_mode} pid={pid}",
-            f"A16_SATURATION_SUMMARY calls=1576 input_low=0 input_high=0 "
+            (
+                f"CHUNK_PPL_SUMMARY chunks=8 input_tokens=1024 targets=1023 "
+                f"final_cache_tokens=1024 unscored_logits=1 mode={kv_mode} pid={pid}"
+                if chunk_limit is None
+                else f"CHUNK_CANARY_SUMMARY chunks=1 input_tokens=128 "
+                f"diagnostic_targets=127 final_cache_tokens=128 "
+                f"unscored_logits=1 ppl_eligible=0 mode={kv_mode} pid={pid}"
+            ),
+            f"A16_SATURATION_SUMMARY calls={len(htp_calls)} input_low=0 input_high=0 "
             f"output_low=0 output_high=0 pid={pid}",
             f"FULL_MODEL_OK pid={pid}",
         )
@@ -1741,11 +2026,115 @@ def test_chunk_device_log_markers_are_fail_closed_and_policy_bound():
         verify_device_log(manifest, log)
 
 
+def test_bounded_chunk_canary_is_one_full_decoder_chunk_and_never_ppl():
+    manifest = _chunk_manifest()
+    log = _chunk_device_log(
+        manifest,
+        output_dir="outputs_fp16.canary_chunk1",
+        chunk_limit=1,
+    )
+    report = verify_device_log(
+        manifest,
+        log,
+        expected_kv_mode="fp16",
+        expected_output_dir="outputs_fp16.canary_chunk1",
+        chunk_limit=1,
+    )
+    layers = int(manifest["model"]["num_hidden_layers"])
+    assert report["htp_calls"] == layers * 7 + 1
+    assert report["kv_commits"] == layers
+    assert report["logits_steps"] == ["chunk_000"]
+    assert "chunk_ppl" not in report
+    assert report["chunk_canary"] == {
+        "profile": "chunk_canary_1",
+        "source_profile": EXECUTION_PROFILE_CHUNK_PPL_128,
+        "kv_mode": "fp16",
+        "chunk_size": 128,
+        "chunk_limit": 1,
+        "input_tokens": 128,
+        "diagnostic_target_count": 127,
+        "ppl_eligible": False,
+    }
+
+    with pytest.raises(RuntimeError):
+        verify_device_log(
+            manifest,
+            log,
+            expected_kv_mode="fp16",
+            expected_output_dir="outputs_fp16.canary_chunk1",
+        )
+    with pytest.raises(ValueError, match="only chunk_limit=1"):
+        verify_device_log(
+            manifest,
+            log,
+            expected_kv_mode="fp16",
+            expected_output_dir="outputs_fp16.canary_chunk1",
+            chunk_limit=2,
+        )
+    with pytest.raises(RuntimeError, match="must not emit a chunk PPL marker"):
+        verify_device_log(
+            manifest,
+            log + "\nCHUNK_PPL_SUMMARY forged",
+            expected_kv_mode="fp16",
+            expected_output_dir="outputs_fp16.canary_chunk1",
+            chunk_limit=1,
+        )
+    with pytest.raises(RuntimeError, match="row/target/path"):
+        verify_device_log(
+            manifest,
+            log.replace("diagnostic_rows=127", "diagnostic_rows=128"),
+            expected_kv_mode="fp16",
+            expected_output_dir="outputs_fp16.canary_chunk1",
+            chunk_limit=1,
+        )
+
+
+def test_bounded_chunk_canary_output_inventory_is_exact(tmp_path, monkeypatch):
+    manifest = _chunk_manifest()
+    manifest["model"]["vocab_size"] = 3
+    layers = int(manifest["model"]["num_hidden_layers"])
+    output_dir = tmp_path / "outputs"
+    output_dir.mkdir()
+    np.zeros((128, 3), dtype="<f4").tofile(
+        output_dir / "chunk_000_logits.f32"
+    )
+    cache_path = output_dir / "tq_cache_fp16.canary_chunk1.bin"
+    cache_path.write_bytes(b"cache")
+    monkeypatch.setattr(
+        "turboquant_qnn.phase2.correctness.inspect_fp16_device_kv_cache",
+        lambda *_args, **_kwargs: {"sequence_lengths": [128] * layers},
+    )
+
+    verified = verify_pulled_outputs(
+        manifest,
+        output_dir,
+        cache_path,
+        kv_mode="fp16",
+        chunk_limit=1,
+    )
+    assert set(verified["outputs"]) == {"chunk_000"}
+
+    (output_dir / "chunk_001_logits.f32").write_bytes(b"stale")
+    with pytest.raises(ValueError, match="output inventory differs"):
+        verify_pulled_outputs(
+            manifest,
+            output_dir,
+            cache_path,
+            kv_mode="fp16",
+            chunk_limit=1,
+        )
+
+
 def test_pulled_chunk_outputs_and_cache_are_cryptographically_described(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     manifest = _chunk_manifest()
     manifest["model"]["vocab_size"] = 3
+    # Exercise the Phase-4 active-capacity override against a historical
+    # plan-capacity manifest rather than a manifest already sized to 1024.
+    manifest["device_kv_interface"] = geometry_kv_interface(
+        manifest["model"], max_tokens=4096
+    )
     output_dir = tmp_path / "outputs_fp16"
     output_dir.mkdir()
     for index in range(CHUNK_PPL_CHUNKS):
@@ -1753,13 +2142,17 @@ def test_pulled_chunk_outputs_and_cache_are_cryptographically_described(
         values.tofile(output_dir / f"chunk_{index:03d}_logits.f32")
     cache_path = tmp_path / "tq_cache_tq4-lm-wht.bin"
     cache_path.write_bytes(b"synthetic-cache")
+    inspected_descriptors = []
     monkeypatch.setattr(
         full_model_contract,
         "inspect_device_kv_cache",
-        lambda path, descriptor: {
-            "sequence_lengths": [CHUNK_PPL_INPUT_TOKENS] * 28,
-            "file_bytes": Path(path).stat().st_size,
-        },
+        lambda path, descriptor: (
+            inspected_descriptors.append(descriptor)
+            or {
+                "sequence_lengths": [CHUNK_PPL_INPUT_TOKENS] * 28,
+                "file_bytes": Path(path).stat().st_size,
+            }
+        ),
     )
 
     report = verify_pulled_outputs(
@@ -1781,6 +2174,21 @@ def test_pulled_chunk_outputs_and_cache_are_cryptographically_described(
         "bytes": len(b"synthetic-cache"),
         "sha256": hashlib.sha256(b"synthetic-cache").hexdigest(),
     }
+    assert inspected_descriptors[-1] == manifest["device_kv_interface"]
+
+    verify_pulled_outputs(
+        manifest,
+        output_dir,
+        cache_path,
+        kv_mode="tq4-lm-wht",
+        kv_capacity="active",
+    )
+    active = inspected_descriptors[-1]
+    assert active["max_tokens"] == CHUNK_PPL_INPUT_TOKENS
+    assert active["abi_id"] == manifest["device_kv_interface"]["abi_id"]
+    assert active["packed_cache"]["total_bytes"] < manifest[
+        "device_kv_interface"
+    ]["packed_cache"]["total_bytes"]
 
 
 def _write_fp16_cache(
@@ -1791,6 +2199,7 @@ def _write_fp16_cache(
     head_dim: int,
     tokens: int,
     abi_id: str,
+    committed_tokens: int | None = None,
 ) -> None:
     alignment = 64
     align = lambda value: (value + alignment - 1) & -alignment
@@ -1833,7 +2242,8 @@ def _write_fp16_cache(
         bytes.fromhex(abi_id),
         bytes(64),
     )
-    state = struct.Struct("<IIQ48s").pack(tokens, 0, 1, bytes(48))
+    committed = tokens if committed_tokens is None else committed_tokens
+    state = struct.Struct("<IIQ48s").pack(committed, 0, 1, bytes(48))
     with path.open("wb") as stream:
         stream.write(header)
         stream.write(state * layers)
@@ -1879,6 +2289,33 @@ def test_pulled_fp16_cache_uses_f16kvd1_geometry_and_fails_closed(tmp_path: Path
     assert report["cache"]["index_bits"] == 16
     assert report["cache"]["max_tokens"] == CHUNK_PPL_INPUT_TOKENS
     assert report["cache"]["sequence_lengths"] == [CHUNK_PPL_INPUT_TOKENS] * 2
+
+    # The bounded canary commits one chunk while retaining the production
+    # 1,024-token allocation/persistent-plane geometry.
+    canary_outputs = tmp_path / "outputs_fp16_canary"
+    canary_outputs.mkdir()
+    np.zeros((CHUNK_PPL_ROWS, 3), dtype="<f4").tofile(
+        canary_outputs / "chunk_000_logits.f32"
+    )
+    canary_cache = canary_outputs / "tq_cache_fp16.canary_chunk1.bin"
+    _write_fp16_cache(
+        canary_cache,
+        layers=2,
+        heads=2,
+        head_dim=4,
+        tokens=CHUNK_PPL_INPUT_TOKENS,
+        committed_tokens=CHUNK_PPL_ROWS,
+        abi_id=interface["abi_id"],
+    )
+    canary = verify_pulled_outputs(
+        manifest,
+        canary_outputs,
+        canary_cache,
+        kv_mode="fp16",
+        chunk_limit=1,
+    )
+    assert canary["cache"]["max_tokens"] == CHUNK_PPL_INPUT_TOKENS
+    assert canary["cache"]["sequence_lengths"] == [CHUNK_PPL_ROWS] * 2
 
     corrupted = bytearray(cache_path.read_bytes())
     corrupted[0] ^= 0x01

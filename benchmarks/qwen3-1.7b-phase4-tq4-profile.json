@@ -1,0 +1,247 @@
+{
+  "adapter_host_timing": {
+    "execute_ns": 914507914,
+    "input_copy_ns": 462809,
+    "mem_register_ns": 16029736,
+    "output_copy_ns": 422028,
+    "total_ns": 921617496,
+    "transform_copy_ns": 199846
+  },
+  "client_transfers": {
+    "cpu_to_htp_bytes": 4311552,
+    "cpu_to_htp_copies": 588,
+    "dense_kv_materialization_bytes": 0,
+    "htp_to_cpu_bytes": 4128768,
+    "htp_to_cpu_copies": 84,
+    "kv_output_or_full_cache_staging_copies": 0,
+    "linear_graph_client_transfer": {
+      "accounting_kind": "raw_client_buffer_native_payload",
+      "cpu_to_htp_calls": 591,
+      "cpu_to_htp_native_bytes": 18653184,
+      "execute_ns": 22725323952,
+      "hardware_traffic": "unobserved",
+      "htp_to_cpu_calls": 591,
+      "htp_to_cpu_native_bytes": 26113536,
+      "prepare_ns": 124581879,
+      "qnn_internal": "unobserved",
+      "recover_ns": 89710947
+    }
+  },
+  "counters": {
+    "adapter_graph_executes": 84,
+    "adapter_input_copies": 588,
+    "adapter_input_copy_bytes": 4311552,
+    "adapter_output_copies": 84,
+    "adapter_output_copy_bytes": 4128768,
+    "adapter_persistent_mem_registrations": 248,
+    "adapter_plane_reregistrations": 0,
+    "adapter_rejected_calls": 0,
+    "adapter_sessions_created": 1,
+    "backend": "htp",
+    "cpu_attention_calls": 0,
+    "dense_kv_materialization_bytes": 0,
+    "dispatch": "one_layer_all_heads",
+    "host_fallback": false,
+    "htp_attention_calls": 84,
+    "kv_output_staging_copies": 0
+  },
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850"
+  },
+  "dispatch": {
+    "attention_calls": 84,
+    "graph_executes": 84,
+    "kind": "one_layer_all_heads",
+    "mean_graph_executes_per_attention_call": 1.0
+  },
+  "end_to_end_latency": {
+    "decode_tokens": 2,
+    "decode_total_ns": 16247664525,
+    "instrumented": true,
+    "source": "validated PHASE7_RUN",
+    "token_per_second": 0.12309461442428446,
+    "tpot_ns": 8123832262,
+    "ttft_ns": 9324099893
+  },
+  "evidence": {
+    "manifest": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-1.7b-all-w16a16-v81/manifest.json",
+      "sha256": "5080aad4917e0fc134d3640fdaf0d53a4bf0a529ab8aa3b62fb07b668086b084"
+    },
+    "metrics": {
+      "bytes": 36167,
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-1.7b-all-w16a16-v81/device_phase5_metrics.tq4-lm-wht.htp_attention.profile.json",
+      "sha256": "c510fc01bf4f9b4b95a648dcd7af7cce14e2936f9cfa12c10a1b229d611b73ee"
+    },
+    "raw_log": {
+      "bytes": 11187,
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-1.7b-all-w16a16-v81/device_run.tq4-lm-wht.htp_attention.profile.log",
+      "sha256": "c7b8f62e55155be2bdeb5e21b2c97781680b5206b016f00c0071db1191952279"
+    },
+    "stage_provenance": {
+      "attention_build_receipt_sha256": "2d882e135b5e4f59f033fd025db2722e33e02440b05b2787b7f801658152d129",
+      "files_canonical_sha256": "5aa1700db5a482d66b7451dc10566db571e0d463b802cab740e791d7d80c6c38",
+      "path": "/mnt/d/TurboQuant-QNN/stages/phase4-1.7b-profile-current/stage_provenance.json",
+      "runner_binary_sha256": "09b4c6c77aef043e2e101a5a59bfcf4418b0c6a40a6497b0929150de2a7afb4a",
+      "sha256": "857cf198ea82d10d70abf3e73f1dd6c1bace07388d5afeaa457eeba6346c6c1a"
+    }
+  },
+  "memory_registration": {
+    "persistent_registrations": 248,
+    "plane_reregistrations": 0,
+    "registration_ns": 16029736
+  },
+  "model_role": "1.7B fast smoke only; 4B remains the final acceptance baseline",
+  "policy": "tq4-lm-wht",
+  "qtimer_hz": 19200000,
+  "schema_version": 2,
+  "scope": "qwen3_1_7b_phase4c_short_smoke_instrumented",
+  "sequence_buckets": [
+    {
+      "adapter_total_ns": 522867708,
+      "calls": 28,
+      "dispatch_execute_ns": 517175889,
+      "mean_adapter_total_ns": 18673846.714285713,
+      "mean_dispatch_execute_ns": 18470567.464285713,
+      "sequence_length": 16,
+      "stages": {
+        "normalize": {
+          "ns": 16098177.083333334,
+          "ticks": 309085
+        },
+        "packed_k_load_decode": {
+          "ns": 176332031.25,
+          "ticks": 3385575
+        },
+        "packed_v_load_decode": {
+          "ns": 176409010.41666666,
+          "ticks": 3387053
+        },
+        "pv": {
+          "ns": 12858906.25,
+          "ticks": 246891
+        },
+        "qk": {
+          "ns": 37067187.5,
+          "ticks": 711690
+        },
+        "softmax": {
+          "ns": 25156093.75,
+          "ticks": 482997
+        },
+        "total": {
+          "ns": 452025364.5833333,
+          "ticks": 8678887
+        }
+      }
+    },
+    {
+      "adapter_total_ns": 193160831,
+      "calls": 28,
+      "dispatch_execute_ns": 192416402,
+      "mean_adapter_total_ns": 6898601.107142857,
+      "mean_dispatch_execute_ns": 6872014.357142857,
+      "sequence_length": 17,
+      "stages": {
+        "normalize": {
+          "ns": 1056093.75,
+          "ticks": 20277
+        },
+        "packed_k_load_decode": {
+          "ns": 75798750.0,
+          "ticks": 1455336
+        },
+        "packed_v_load_decode": {
+          "ns": 75868854.16666667,
+          "ticks": 1456682
+        },
+        "pv": {
+          "ns": 1565937.5,
+          "ticks": 30066
+        },
+        "qk": {
+          "ns": 4090364.5833333335,
+          "ticks": 78535
+        },
+        "softmax": {
+          "ns": 3235364.5833333335,
+          "ticks": 62119
+        },
+        "total": {
+          "ns": 163354739.58333334,
+          "ticks": 3136411
+        }
+      }
+    },
+    {
+      "adapter_total_ns": 205588957,
+      "calls": 28,
+      "dispatch_execute_ns": 204915623,
+      "mean_adapter_total_ns": 7342462.75,
+      "mean_dispatch_execute_ns": 7318415.107142857,
+      "sequence_length": 18,
+      "stages": {
+        "normalize": {
+          "ns": 1065937.5,
+          "ticks": 20466
+        },
+        "packed_k_load_decode": {
+          "ns": 80806562.5,
+          "ticks": 1551486
+        },
+        "packed_v_load_decode": {
+          "ns": 80893906.25,
+          "ticks": 1553163
+        },
+        "pv": {
+          "ns": 1683385.4166666667,
+          "ticks": 32321
+        },
+        "qk": {
+          "ns": 4449739.583333333,
+          "ticks": 85435
+        },
+        "softmax": {
+          "ns": 3445520.8333333335,
+          "ticks": 66154
+        },
+        "total": {
+          "ns": 174168437.5,
+          "ticks": 3344034
+        }
+      }
+    }
+  ],
+  "stages": {
+    "normalize": {
+      "ns": 18220208.333333332,
+      "ticks": 349828
+    },
+    "packed_k_load_decode": {
+      "ns": 332937343.75,
+      "ticks": 6392397
+    },
+    "packed_v_load_decode": {
+      "ns": 333171770.8333333,
+      "ticks": 6396898
+    },
+    "pv": {
+      "ns": 16108229.166666666,
+      "ticks": 309278
+    },
+    "qk": {
+      "ns": 45607291.666666664,
+      "ticks": 875660
+    },
+    "softmax": {
+      "ns": 31836979.166666668,
+      "ticks": 611270
+    },
+    "total": {
+      "ns": 789548541.6666666,
+      "ticks": 15159332
+    }
+  },
+  "warning": "instrumented short diagnostic pass; TPOT/token-s use the canonical Phase-7 field definitions but are not canonical 4B acceptance or production-performance baselines"
+}

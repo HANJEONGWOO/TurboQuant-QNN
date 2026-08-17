@@ -1,9 +1,10 @@
 # Phase 4 HTP Attention foundation
 
-이 문서는 Phase 4 전체 모델 통합 전에 고정한 HTP Attention의 실행·메모리
-계약을 설명합니다. 현재 상태는 **foundation hardware PASS**이며 Phase 4 전체
-완료를 뜻하지 않습니다. Qwen3-4B decoder loop 연결, 1,024-token PPL parity와
-성능 최적화는 후속 작업입니다.
+이 문서는 Phase 4 전체 모델 통합 전에 고정하고 S26에서 통과시킨 HTP Attention의
+실행·메모리 계약을 보존하는 **historical foundation checkpoint**입니다. foundation
+hardware PASS 자체는 Phase 4 전체 완료를 뜻하지 않습니다. 이후 production adapter와
+full-model dispatch가 연결됐으며, 현재 Qwen3-4B 검증 상태는
+[Phase 4 HTP fused Attention](phase4_htp_attention.md)에 기록합니다.
 
 ## 고정한 네 가지 조건
 
@@ -124,15 +125,23 @@ bash scripts/phase4_attention_foundation.sh all
 - build/deploy/fail-closed 검증:
   `scripts/phase4_attention_foundation.sh`
 
-## 다음 구현 범위
+## foundation 이후 상태
 
-foundation 이후 Phase 4에서 남는 작업은 다음과 같습니다.
+foundation 이후 다음 항목은 구현됐습니다.
 
-1. `tq_decode_attention_htp` production adapter와 full-model runner dispatch 연결
-2. Qwen3-4B 실제 36 layer, Query/KV head 32/8, capacity 1,024 graph 준비
-3. M=128과 M=16/M=1 shape 전환 검증
-4. CPU attention 대비 전체 logits·PPL parity와 fail-closed negative control
-5. HVX vectorization, tile tuning, TTFT/TPOT·전력·메모리 측정
+1. `tq_decode_attention_htp` production adapter와 full-model runner dispatch
+2. Phase 3 HTP append와 Phase 4 HTP Attention의 process-local runtime 공유
+3. Qwen3-1.7B M=16/M=1 FP16 same-policy smoke gate와 current-source 계측
+4. strict-IEEE HVX/blocked kernel과 Qwen3-4B 1,024-token 전체 실행
+
+production 최종 판정과 남은 최적화는 다음과 같습니다.
+
+1. Qwen3-4B FP16은 같은 packed-online recurrence의 CPU(B)↔HTP(C) gate PASS
+2. 기존 CPU two-pass(A)↔HTP packed-online(C)는 recurrence+backend 복합 진단으로
+   재분류했으며, TQ4 B↔C는 all-boundary op-local shadow PASS에도 독립 end-to-end
+   gate FAIL
+3. 따라서 Phase 4A는 PASS, Phase 4B와 전체는 `SUBSTANTIALLY_DONE`
+4. 추가 tile tuning과 비계측 production TTFT/TPOT·전력·메모리 측정은 후속 작업
 
 Phase 3 append의 head별 execute와 transient slot registration은 이번 변경 범위에
 포함하지 않았습니다. 새 Attention 구조를 그 방식으로 확장하지 않았다는 것이 이번
