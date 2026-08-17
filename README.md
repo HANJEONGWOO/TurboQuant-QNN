@@ -5,7 +5,8 @@ Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 
 reference cache를 연결합니다. Phase 2에는 QNN graph/offline context와 S26 native
 runtime도 포함되어 projection/MLP를 HTP에서 실행합니다. Phase 3에서는 KV
 append/packing까지 HTP custom op로 옮겼습니다. Phase 4에서는 direct-packed fused
-Attention도 HTP에 연결했습니다. 4B 최종 판정은 CPU recurrence와 backend 효과를
+Attention도 HTP에 연결했습니다. Phase 5에서는 반복 decoder RMSNorm·RoPE·residual·
+SiLU/multiply와 hidden recurrence까지 HTP-accessible rpcmem으로 옮겼습니다. 4B 최종 판정은 CPU recurrence와 backend 효과를
 분리하는 A/B/C 통제 비교를 사용합니다.
 
 > [!NOTE]
@@ -1387,6 +1388,62 @@ commit·attention·logits 없이 fail-closed로 종료했고, 별도 post-execut
 - [`qwen3-4b-phase4-positive-evidence.json`](benchmarks/qwen3-4b-phase4-positive-evidence.json) — A/B/C raw log·metrics·NLL trace durable bundle
 - [`qwen3-4b-phase4-negative-control.json`](benchmarks/qwen3-4b-phase4-negative-control.json)
 - [`phase4_attention_fault_retry_receipt.json`](benchmarks/phase4_attention_fault_retry_receipt.json)
+
+#### Phase 5 — NPU-resident Decoder Block
+
+Phase 5는 tokenizer/decode-loop/최종 token 선택은 CPU에 남기고, layer마다 반복되는
+다음 경로를 HTP에서 실행합니다.
+
+`RMSNorm → Q/K/V projection → RoPE → KV append → packed-KV attention → O projection → residual`
+
+`RMSNorm → gate/up projection → SiLU×up → down projection → residual`
+
+각 row shape은 하나의 application-owned rpcmem workspace를 사용합니다. hidden A/B,
+norm/projection/attention/MLP intermediate와 logits가 그 allocation 안에 있으며, linear
+context와 custom-op context가 prepare 단계에서 persistent memhandle을 등록합니다.
+실행 중 mem registration, CPU elementwise fallback, layer 사이 hidden host round-trip은
+금지됩니다. Host가 정상 경로에서 쓰는 것은 step 시작의 embedding hidden seed 한 번,
+읽는 것은 마지막 logits뿐입니다.
+
+Qwen3-4B, S26, M=128 한 chunk(36 layers)의 bounded canary 결과입니다. 두 arm은
+HTP append·HTP attention·rpcmem·FP16 linear를 동일하게 고정하고 decoder backend만
+CPU→HTP로 바꿨습니다. 이 canary는 127-target 진단이며 PPL 결과가 아닙니다.
+
+| KV policy | resident 실행 | linear / decoder glue | host intermediate / CPU fallback / invocation registration | worst-row rel-RMS | min cosine | normalized max-abs | argmax | 판정 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| FP16 | PASS | 253 / 289 | 0 / 0 / 0 | 0.00743 | 0.999979 | 0.00262 | 128/128 | **PASS** |
+| TQ4-LM-WHT | PASS | 253 / 289 | 0 / 0 / 0 | 0.92491 | 0.785464 | 0.21424 | 119/128 | **FAIL (numerical)** |
+
+FP16은 decoder-backend 격리 gate를 통과했습니다. TQ4는 모든 HTP 실행·카운터와
+각 attention 호출의 CPU shadow를 통과했지만, 작은 decoder 수치 차이가 다음 layer의
+4-bit 재양자화 경계를 바꾸며 증폭되는 것과 일치하는 end-to-end 실패를 보였습니다.
+원인을 하나로 확정하거나 임계값을 완화하지 않았습니다. 따라서 현재 판정은
+**Phase 5 FP16 bounded hardware PASS / TQ4 numerical FAIL / 전체 SUBSTANTIALLY_DONE**입니다.
+
+동일 4B artifact와 1,024-token/1,023-target WikiText-2 protocol로 8×M128 PPL도
+측정했습니다. append·attention·rpcmem은 고정하고 decoder backend만 바꿨습니다.
+
+| KV policy | CPU decoder PPL | HTP resident decoder PPL | HTP 변화 | 판정 |
+| --- | ---: | ---: | ---: | --- |
+| FP16 | 9.963409 | 9.959820 | -0.0360% | **PASS** |
+| TQ4-LM-WHT | 11.906369 | 11.001205 | -7.6023% | quality 개선, tensor parity는 미해결 |
+
+HTP resident 기준 TQ4는 FP16보다 PPL이 `+10.4559%`입니다. 낮아진 TQ4 PPL은 실제
+end-to-end 품질 결과지만, bounded canary의 같은-policy tensor 차이를 없애거나 그
+수치 drift가 일반적으로 유익함을 증명하지는 않습니다. 따라서 전체 판정은 계속
+**SUBSTANTIALLY_DONE**이며, M16→M1 shape switching, TQ4 divergence 진단과 성능
+최적화가 후속 gate입니다.
+
+상세 계약과 재현 명령은 [Phase 5 NPU-resident Decoder Block](docs/phase5_npu_resident_decoder.md),
+수치는 다음 receipt에 있습니다.
+
+- [`qwen3-4b-phase5-resident-decoder.json`](benchmarks/qwen3-4b-phase5-resident-decoder.json) — 대표 판정과 하위 evidence SHA
+- [`qwen3-4b-phase5-fp16-resident-decoder-canary.json`](benchmarks/qwen3-4b-phase5-fp16-resident-decoder-canary.json)
+- [`qwen3-4b-phase5-tq4-resident-decoder-canary.json`](benchmarks/qwen3-4b-phase5-tq4-resident-decoder-canary.json)
+- [`qwen3-4b-phase5-fp16-cpu-decoder-ppl.json`](benchmarks/qwen3-4b-phase5-fp16-cpu-decoder-ppl.json)
+- [`qwen3-4b-phase5-fp16-htp-decoder-ppl.json`](benchmarks/qwen3-4b-phase5-fp16-htp-decoder-ppl.json)
+- [`qwen3-4b-phase5-tq4-cpu-decoder-ppl.json`](benchmarks/qwen3-4b-phase5-tq4-cpu-decoder-ppl.json)
+- [`qwen3-4b-phase5-tq4-htp-decoder-ppl.json`](benchmarks/qwen3-4b-phase5-tq4-htp-decoder-ppl.json)
 
 판정과 품질 해석은 다음 두 축으로 분리합니다.
 

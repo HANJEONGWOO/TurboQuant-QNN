@@ -1,0 +1,193 @@
+{
+  "schema_version": 1,
+  "scope": "qwen3_4b_phase5_npu_resident_decoder",
+  "status": "SUBSTANTIALLY_DONE",
+  "generated_on": "2026-08-17",
+  "model": {
+    "id": "Qwen/Qwen3-4B",
+    "layers": 36,
+    "query_heads": 32,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "hidden_size": 2560
+  },
+  "hardware": {
+    "device": "SM-S948N",
+    "soc": "SM8850",
+    "backend": "QAIRT 2.48 HTP"
+  },
+  "acceptance_scope": {
+    "execution_profile": "chunk_canary_1",
+    "rows": 128,
+    "chunks": 1,
+    "diagnostic_targets": 127,
+    "ppl_eligible": false,
+    "kv_append_backend": "htp",
+    "attention_backend": "htp",
+    "kv_store": "rpcmem",
+    "reference_decoder_backend": "cpu",
+    "candidate_decoder_backend": "htp"
+  },
+  "implementation_contract": {
+    "resident_attention_sublayer": [
+      "rmsnorm",
+      "qkv_projection",
+      "rope",
+      "kv_append",
+      "packed_kv_attention",
+      "o_projection",
+      "residual"
+    ],
+    "resident_mlp_sublayer": [
+      "rmsnorm",
+      "gate_up_projection",
+      "silu_multiply",
+      "down_projection",
+      "residual"
+    ],
+    "hidden_workspace": "single_application_owned_rpcmem_allocation_per_row_shape",
+    "hidden_roundtrips_per_decoder_layer": 0,
+    "invocation_mem_registrations": 0,
+    "cpu_elementwise_fallbacks": 0,
+    "cpu_responsibilities": [
+      "embedding_seed",
+      "tokenizer_and_prompt_control",
+      "sequence_metadata_and_decode_loop",
+      "final_logits_consumption_and_token_selection"
+    ]
+  },
+  "expected_candidate_counters": {
+    "linear_graph_executes": 253,
+    "decoder_glue_graph_executes": 289,
+    "kv_append_calls": 36,
+    "kv_append_graph_executes": 576,
+    "attention_calls": 36,
+    "attention_graph_executes": 36,
+    "decoder_sessions": 1,
+    "decoder_workspaces": 1,
+    "host_hidden_loads": 1,
+    "host_hidden_load_bytes": 1310720,
+    "host_intermediate_copies": 0,
+    "invocation_mem_registrations": 0,
+    "cpu_elementwise_fallbacks": 0,
+    "host_fallback": false
+  },
+  "results": {
+    "fp16": {
+      "status": "PASS",
+      "worst_row_relative_rms": 0.007425841253359536,
+      "minimum_row_cosine": 0.9999790322783144,
+      "worst_row_normalized_max_abs": 0.002615062761506276,
+      "argmax_rate": 1.0
+    },
+    "tq4_lm_wht": {
+      "status": "FAIL",
+      "worst_row_relative_rms": 0.9249058869559122,
+      "minimum_row_cosine": 0.785463503683789,
+      "worst_row_normalized_max_abs": 0.2142433234421365,
+      "argmax_rate": 0.9296875,
+      "interpretation": "The resident execution contract and all 36 same-invocation attention shadows pass, but recurrent end-to-end decoder parity does not. Small upstream numeric differences followed by TQ4 requantization are a plausible amplification path, not a uniquely proven root cause."
+    }
+  },
+  "full_ppl": {
+    "protocol": {
+      "dataset": "WikiText-2 pinned token stream",
+      "input_tokens": 1024,
+      "target_count": 1023,
+      "chunk_size": 128,
+      "chunks": 8,
+      "attention_shadow": "disabled; validation-only shadow does not feed recurrence",
+      "kv_append_backend": "htp",
+      "attention_backend": "htp",
+      "kv_store": "rpcmem"
+    },
+    "expected_htp_decoder_counters": {
+      "linear_graph_executes": 2024,
+      "decoder_glue_graph_executes": 2312,
+      "kv_append_calls": 288,
+      "kv_append_graph_executes": 4608,
+      "attention_calls": 288,
+      "attention_graph_executes": 288,
+      "host_hidden_loads": 8,
+      "host_hidden_load_bytes": 10485760,
+      "host_intermediate_copies": 0,
+      "invocation_mem_registrations": 0,
+      "cpu_elementwise_fallbacks": 0,
+      "host_fallback": false
+    },
+    "fp16": {
+      "cpu_decoder_ppl": 9.96340900354186,
+      "htp_decoder_ppl": 9.95981956814709,
+      "relative_htp_vs_cpu_percent": -0.03602617732,
+      "verdict": "PASS"
+    },
+    "tq4_lm_wht": {
+      "cpu_decoder_ppl": 11.906368834833234,
+      "htp_decoder_ppl": 11.001205053580117,
+      "relative_htp_vs_cpu_percent": -7.602349581217,
+      "htp_tq4_vs_htp_fp16_percent": 10.455866979393,
+      "verdict": "QUALITY_PASS_PARITY_NOT_PROVEN",
+      "interpretation": "The lower PPL is a real end-to-end quality result, but it does not repair the failed same-policy tensor-parity canary or prove that the numerical drift is generally beneficial."
+    }
+  },
+  "gates": {
+    "max_row_relative_rms": 0.03,
+    "min_row_cosine": 0.9995,
+    "max_row_normalized_max_abs": 0.04,
+    "min_argmax_rate": 1.0
+  },
+  "evidence": {
+    "fp16_comparison": {
+      "path": "benchmarks/qwen3-4b-phase5-fp16-resident-decoder-canary.json",
+      "sha256": "9afe75143303db847a93d12711a03c9d95760df0fb85a6d629bb8972f5abd76d"
+    },
+    "tq4_comparison": {
+      "path": "benchmarks/qwen3-4b-phase5-tq4-resident-decoder-canary.json",
+      "sha256": "6db1291b5504cba283fe9fe6906ec8962706ba7971dbbaa068bb381dfb6acf04"
+    },
+    "fp16_cpu_decoder_ppl": {
+      "path": "benchmarks/qwen3-4b-phase5-fp16-cpu-decoder-ppl.json",
+      "sha256": "bf9c2d6aa6782dd41bce3638ba13fd75d3799013eb90d9c15dc7d06974f5452e"
+    },
+    "fp16_htp_decoder_ppl": {
+      "path": "benchmarks/qwen3-4b-phase5-fp16-htp-decoder-ppl.json",
+      "sha256": "7c65127489c24fbfe6f8ed80312cbc194648e4cb4cfb0656f9dd605911a29413"
+    },
+    "tq4_cpu_decoder_ppl": {
+      "path": "benchmarks/qwen3-4b-phase5-tq4-cpu-decoder-ppl.json",
+      "sha256": "3cbb64b616144f7997c830822ca13080044c41fcc18e9964e339b9008d18ffdf"
+    },
+    "tq4_htp_decoder_ppl": {
+      "path": "benchmarks/qwen3-4b-phase5-tq4-htp-decoder-ppl.json",
+      "sha256": "52b538e244d375a13ad7985b14c31d1590f58e04016033ccdbe038cb287a98b1"
+    },
+    "stage_provenance": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128/stage_provenance.json",
+      "sha256": "6856b13de5cd50892f7b62c6891da5784c46e68d058e48be5ff15f2d99bdc957"
+    },
+    "decoder_build_receipt": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/phase5-decoder-4b-current/phase5_decoder_build_receipt.json",
+      "sha256": "d9302adc63864fd4a8cccac726e0045631c7a48447998d706b8f661442a9ab0a"
+    }
+  },
+  "source_sha256": {
+    "device/tq_decoder_resident_api.h": "aa0e7bfcdff9c07d7580de82b40f93665cbd30cd6c0c515c94186cd0fbbdd30d",
+    "device/tq_decoder_resident_htp.cpp": "b446c0522fbe7c079d29394916484fcc0969ec8ef29eed1ee7093f21fa23380b",
+    "device/tq_decoder_resident_op.cpp": "297e3bf475c5be297a41012acb9b475c9687ec604cf694f76a2b599f5fe64592",
+    "device/tq_htp_decoder_resident_model.cpp": "046b4b96c5aa11eb1ce3e326421243387e75c117c2ab1e78d67b5f0464209315",
+    "device/phase2_full_model.cpp": "2574e8221a0ef066a108543358f861595592516bc244fbcef1777ac9010eb360"
+  },
+  "remaining": [
+    "TQ4 recurrent numerical divergence diagnosis and correction",
+    "4B M16 prefill to M1 decode shape-switch validation",
+    "current-source resident-decoder execute-failure and retry negative control",
+    "HTP kernel and dispatch performance optimization"
+  ],
+  "claims_not_made": [
+    "all model operations are NPU-only",
+    "the bounded one-chunk diagnostic is a PPL result",
+    "the scalar correctness kernels improve latency",
+    "the TQ4 divergence has a uniquely proven cause",
+    "the lower TQ4 HTP-decoder PPL proves same-policy tensor parity"
+  ]
+}

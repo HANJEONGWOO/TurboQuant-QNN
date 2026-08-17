@@ -40,6 +40,10 @@ ATTENTION_OP = ROOT / "device/tq_decode_attention_fused_op.cpp"
 APPEND_FP16_OP = ROOT / "device/tq_kv_append_fp16_op.cpp"
 APPEND_TQ4_OP = ROOT / "device/tq_kv_append_tq4_op.cpp"
 ATTENTION_MODEL = ROOT / "device/tq_htp_decode_attention_model.cpp"
+DECODER_OP = ROOT / "device/tq_decoder_resident_op.cpp"
+DECODER_MODEL = ROOT / "device/tq_htp_decoder_resident_model.cpp"
+DECODER_ADAPTER = ROOT / "device/tq_decoder_resident_htp.cpp"
+DECODER_API = ROOT / "device/tq_decoder_resident_api.h"
 ATTENTION_SHADOW_MAX_RELATIVE_RMS = 2.0e-4
 ATTENTION_SHADOW_MIN_COSINE = 0.999999
 ATTENTION_SHADOW_MAX_NORMALIZED_MAX_ABS = 5.0e-5
@@ -83,9 +87,12 @@ def read_plan(path: Path) -> dict[str, str]:
             result[key] = value
     required = {
         "model.num_layers",
+        "model.hidden_size",
+        "model.intermediate_size",
         "model.num_query_heads",
         "model.num_kv_heads",
         "model.head_dim",
+        "model.vocab_size",
         "model.prefill_tokens",
         "model.decode_steps",
         "cache.max_tokens",
@@ -108,17 +115,27 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         'static constexpr auto sg_opNameTqKvAppendFp16 = "TqKvAppendFp16";\n'
         'static constexpr auto sg_opNameTqKvAppendTq4 = "TqKvAppendTq4";\n'
         'static constexpr auto sg_opNameTqAttentionFp16 = "TqDecodeAttentionFp16";\n'
-        'static constexpr auto sg_opNameTqAttentionTq4 = "TqDecodeAttentionTq4";',
+        'static constexpr auto sg_opNameTqAttentionTq4 = "TqDecodeAttentionTq4";\n'
+        'static constexpr auto sg_opNameTqDecoderRmsNorm = "TqDecoderRmsNorm";\n'
+        'static constexpr auto sg_opNameTqDecoderHeadNormRope = "TqDecoderHeadNormRope";\n'
+        'static constexpr auto sg_opNameTqDecoderCastF16F32 = "TqDecoderCastF16F32";\n'
+        'static constexpr auto sg_opNameTqDecoderCastF32F16 = "TqDecoderCastF32F16";\n'
+        'static constexpr auto sg_opNameTqDecoderResidualRmsNorm = "TqDecoderResidualRmsNorm";\n'
+        'static constexpr auto sg_opNameTqDecoderSiluMultiply = "TqDecoderSiluMultiply";\n'
+        'static constexpr auto sg_opNameTqDecoderResidual = "TqDecoderResidual";',
     )
     text = text.replace(
         'static std::array<const char *, 4> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton}};',
-        'static std::array<const char *, 8> sg_opNames{\n'
+        'static std::array<const char *, 15> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton, sg_opNameTqKvAppendFp16,\n'
         '     sg_opNameTqKvAppendTq4, sg_opNameTqAttentionFp16,\n'
-        '     sg_opNameTqAttentionTq4}};',
+        '     sg_opNameTqAttentionTq4, sg_opNameTqDecoderRmsNorm,\n'
+        '     sg_opNameTqDecoderHeadNormRope, sg_opNameTqDecoderCastF16F32,\n'
+        '     sg_opNameTqDecoderCastF32F16, sg_opNameTqDecoderResidualRmsNorm,\n'
+        '     sg_opNameTqDecoderSiluMultiply, sg_opNameTqDecoderResidual}};',
     )
     needle = """  } else {
     return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
@@ -143,6 +160,28 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 14 ||
         opConfig.v1.numOfOutputs != {outputs})
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderRmsNorm) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 3 ||
+        opConfig.v1.numOfOutputs != 1)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderHeadNormRope) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 5 ||
+        opConfig.v1.numOfOutputs != 1)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderCastF16F32 ||
+                         std::string(opConfig.v1.typeName) == sg_opNameTqDecoderCastF32F16) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 1 ||
+        opConfig.v1.numOfOutputs != 1)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderResidualRmsNorm) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 4 ||
+        opConfig.v1.numOfOutputs != 2)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderSiluMultiply ||
+                         std::string(opConfig.v1.typeName) == sg_opNameTqDecoderResidual) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 2 ||
+        opConfig.v1.numOfOutputs != 1)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else {{
     return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }}
@@ -157,7 +196,8 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "extern void register_softmax_ops();\n"
         "extern void register_tq_kv_append_fp16_ops();\n"
         "extern void register_tq_kv_append_tq4_ops();\n"
-        "extern void register_tq_decode_attention_ops();",
+        "extern void register_tq_decode_attention_ops();\n"
+        "extern void register_tq_decoder_resident_ops();",
     )
     text = text.replace(
         "  register_softmax_ops();\n  return THIS_PKG_NAME_STR;",
@@ -165,6 +205,7 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "  register_tq_kv_append_fp16_ops();\n"
         "  register_tq_kv_append_tq4_ops();\n"
         "  register_tq_decode_attention_ops();\n"
+        "  register_tq_decoder_resident_ops();\n"
         "  return THIS_PKG_NAME_STR;",
     )
     for marker in (
@@ -173,6 +214,10 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "TqDecodeAttentionFp16",
         "TqDecodeAttentionTq4",
         "register_tq_decode_attention_ops",
+        "TqDecoderRmsNorm",
+        "TqDecoderHeadNormRope",
+        "TqDecoderResidualRmsNorm",
+        "register_tq_decoder_resident_ops",
     ):
         if marker not in text:
             raise RuntimeError(f"QAIRT interface patch omitted {marker}")
@@ -206,6 +251,7 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     patch_v81_strict_qfloat_flags(build / "Makefile")
     shutil.copy2(APPEND_FP16_OP, build / APPEND_FP16_OP.name)
     shutil.copy2(APPEND_TQ4_OP, build / APPEND_TQ4_OP.name)
+    shutil.copy2(DECODER_OP, build / DECODER_OP.name)
     attention_text = ATTENTION_OP.read_text()
     if args.profile:
         attention_text = "#define TQ_ATTN_PROFILE 1\n" + attention_text
@@ -327,6 +373,45 @@ def build_models(args: argparse.Namespace, output: Path, plan: dict[str, str]) -
                 output / f"lib{library}.so",
             )
 
+    decoder_geometry = {
+        "TQ_DECODER_HIDDEN": int(plan["model.hidden_size"]),
+        "TQ_DECODER_INTERMEDIATE": int(plan["model.intermediate_size"]),
+        "TQ_DECODER_QUERY_HEADS": int(plan["model.num_query_heads"]),
+        "TQ_DECODER_KV_HEADS": int(plan["model.num_kv_heads"]),
+        "TQ_DECODER_HEAD_DIM": int(plan["model.head_dim"]),
+    }
+    for rows, label in ((1, "decode"), (16, "prefill_r16"), (128, "prefill_r128")):
+        source = output / f"decoder_{label}.cpp"
+        source.write_text(
+            f"#define TQ_DECODER_ROWS {rows}\n"
+            + "".join(
+                f"#define {key} {value}\n"
+                for key, value in decoder_geometry.items()
+            )
+            + DECODER_MODEL.read_text()
+        )
+        library = f"qnn_tqdecoder_{label}"
+        model_output = output / f"model_decoder_{label}"
+        run(
+            [
+                str(generator),
+                "-c",
+                source.name,
+                "-t",
+                "aarch64-android",
+                "-l",
+                library,
+                "-o",
+                model_output.name,
+            ],
+            cwd=output,
+            env=env,
+        )
+        shutil.copy2(
+            model_output / "aarch64-android" / f"lib{library}.so",
+            output / f"lib{library}.so",
+        )
+
 
 def build_adapter(args: argparse.Namespace) -> None:
     plan_path = args.plan.resolve()
@@ -373,6 +458,14 @@ def build_adapter(args: argparse.Namespace) -> None:
                 output / "tq_decode_attention_scalar_oracle_v81.o"
             ),
             "dense_kv_materialization_bytes": 0,
+            "phase5_decoder_resident": {
+                "linear_transport": "fp16",
+                "workspace": "single_rpcmem_allocation_per_row_shape",
+                "hidden_host_roundtrips": 0,
+                "cpu_elementwise_fallbacks": 0,
+                "invocation_mem_registrations": 0,
+                "glue_graph_executes_per_layer": 8,
+            },
             "profile_schema": (
                 [
                     "schema",
@@ -391,12 +484,46 @@ def build_adapter(args: argparse.Namespace) -> None:
         },
         "source_sha256": {
             str(path.relative_to(ROOT)): sha256(path)
-            for path in (ATTENTION_OP, APPEND_FP16_OP, APPEND_TQ4_OP, ATTENTION_MODEL)
+            for path in (
+                ATTENTION_OP,
+                APPEND_FP16_OP,
+                APPEND_TQ4_OP,
+                ATTENTION_MODEL,
+                DECODER_OP,
+                DECODER_MODEL,
+            )
         },
         "artifact_sha256": {path.name: sha256(path) for path in artifacts},
     }
-    (output / "phase4_attention_build_receipt.json").write_text(
+    phase4_receipt_path = output / "phase4_attention_build_receipt.json"
+    phase4_receipt_path.write_text(
         json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+    )
+    phase5_receipt = {
+        "schema_version": 1,
+        "status": "BUILD_VERIFIED_NOT_HARDWARE_VALIDATED",
+        "phase4_parent_receipt_sha256": sha256(phase4_receipt_path),
+        "plan": receipt["plan"],
+        "geometry": {
+            **receipt["geometry"],
+            "hidden_size": int(plan["model.hidden_size"]),
+            "intermediate_size": int(plan["model.intermediate_size"]),
+            "vocab_size": int(plan["model.vocab_size"]),
+        },
+        "contract": receipt["contract"]["phase5_decoder_resident"],
+        "source_sha256": {
+            str(path.relative_to(ROOT)): sha256(path)
+            for path in (
+                DECODER_OP,
+                DECODER_MODEL,
+                DECODER_ADAPTER,
+                DECODER_API,
+            )
+        },
+        "artifact_sha256": receipt["artifact_sha256"],
+    }
+    (output / "phase5_decoder_build_receipt.json").write_text(
+        json.dumps(phase5_receipt, indent=2, sort_keys=True) + "\n"
     )
     print(f"built Phase-4 attention adapter for {receipt['geometry']} at {output}")
 

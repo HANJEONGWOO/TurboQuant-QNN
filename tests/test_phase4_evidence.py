@@ -570,7 +570,7 @@ def test_nll_trace_recomputes_and_rejects_tamper_length_and_forged_ppl() -> None
         evidence._verify_nll_trace_bytes(unbound, raw, label="unbound")
 
 
-def test_fault_retry_receipt_is_current_source_and_raw_log_bound() -> None:
+def test_fault_retry_receipt_is_build_source_and_raw_log_bound() -> None:
     receipt_path = ROOT / "benchmarks/phase4_attention_fault_retry_receipt.json"
     receipt = json.loads(receipt_path.read_text())
     assert receipt["status"] == "PASS_HARDWARE"
@@ -579,13 +579,24 @@ def test_fault_retry_receipt_is_current_source_and_raw_log_bound() -> None:
     local_build = receipt["local_build"]
     current_sources = {
         "adapter_source_sha256": ROOT / "device/tq_decode_attention_htp.cpp",
-        "phase2_reference_source_sha256": ROOT / "device/phase2_full_model.cpp",
         "probe_source_sha256": ROOT / "device/tq_decode_attention_htp_fault_probe.cpp",
         "script_sha256": ROOT / "scripts/phase4_attention_fault_retry.sh",
         "test_source_sha256": ROOT / "tests/test_phase4_attention_fault_retry.py",
     }
     for key, path in current_sources.items():
         assert local_build[key] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # The Phase-4 probe is historical build evidence.  Phase 5 adds a new
+    # resident-decoder path to the shared full-model translation unit, so the
+    # current file SHA is expected to move without rewriting the already-run
+    # Phase-4 receipt.  Keep the exact source/object identities that produced
+    # the fault-probe binary instead of pretending that it was rebuilt.
+    assert local_build["phase2_reference_source_sha256"] == (
+        "72d8309129cab747e0db4e63acb845a9d621db0f197d6be56a065a58d8d1284e"
+    )
+    assert local_build["phase2_reference_object_sha256"] == (
+        "ad393343a6a2fd776cc07240ac24503d8fd0dd1938d913898b575b0de20cb3d1"
+    )
 
     hardware = receipt["hardware_execution"]
     committed = receipt["evidence"]

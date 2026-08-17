@@ -32,6 +32,7 @@ import numpy as np
 import torch
 import torch.nn.functional as functional
 
+from scripts.phase2_full_model import _parse_decoder_backend_summary
 from turboquant_qnn.hf_cache import TurboQuantCache, cache_policy
 from turboquant_qnn.phase2.attention import CURRENT_PACKED, CustomAttentionRouter
 from turboquant_qnn.phase2.full_model import (
@@ -73,6 +74,7 @@ CHUNK_COUNT = CHUNK_PPL_CHUNKS
 POLICIES = ("fp16", "tq4-lm-wht")
 ATTENTION_BACKENDS = ("cpu", "htp")
 ATTENTION_ALGORITHMS = ("two-pass", "packed-online")
+DECODER_BACKENDS = ("cpu", "htp")
 CANONICAL_PHASE4_SHADOW_SEQUENCES = tuple(range(128, 1025, 128))
 PHASE4_ABC_ARMS = ("A", "B", "C")
 NLL_TRACE_FORMAT = "FLOAT32_LE"
@@ -651,6 +653,7 @@ def _device_evidence_tag(
     attention_shadow_reference: str = "two-pass",
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
+    decoder_backend: str = "cpu",
 ) -> str:
     if policy not in POLICIES:
         raise ValueError(f"unsupported KV policy: {policy}")
@@ -674,6 +677,14 @@ def _device_evidence_tag(
         raise ValueError("attention shadow sequences require HTP attention")
     if kv_append_backend not in ("cpu", "htp"):
         raise ValueError(f"unsupported KV append backend: {kv_append_backend}")
+    if decoder_backend not in DECODER_BACKENDS:
+        raise ValueError(f"unsupported decoder backend: {decoder_backend}")
+    if decoder_backend == "htp" and (
+        kv_append_backend != "htp"
+        or attention_backend != "htp"
+        or kv_store != "rpcmem"
+    ):
+        raise ValueError("HTP decoder requires HTP append, HTP attention and rpcmem")
     if attention_backend == "htp":
         tag = f"{policy}.htp_attention"
     elif cpu_attention_algorithm == "packed-online":
@@ -703,6 +714,8 @@ def _device_evidence_tag(
         reference_tag = attention_shadow_reference.replace("-", "_")
         sequence_tag = "-".join(str(value) for value in attention_shadow_sequences)
         tag += f".shadow_{reference_tag}.s{sequence_tag}"
+    if decoder_backend == "htp":
+        tag += ".htp_decoder"
     return tag
 
 
@@ -717,6 +730,7 @@ def _require_policy_evidence_paths(
     attention_shadow_reference: str = "two-pass",
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
+    decoder_backend: str = "cpu",
 ) -> None:
     """Bind each score to the policy-specific files emitted by ``run-device``."""
 
@@ -728,6 +742,7 @@ def _require_policy_evidence_paths(
         attention_shadow_reference,
         attention_shadow_sequences,
         kv_append_backend,
+        decoder_backend,
     )
     output_names = {f"outputs_{evidence_tag}"}
     if logits_dir.name not in output_names and not logits_dir.name.endswith(
@@ -907,6 +922,7 @@ def _verify_device_evidence(
     attention_shadow_reference: str = "two-pass",
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
+    decoder_backend: str = "cpu",
 ) -> tuple[dict[str, object], dict[str, object]]:
     evidence_tag = _device_evidence_tag(
         policy,
@@ -916,6 +932,7 @@ def _verify_device_evidence(
         attention_shadow_reference,
         attention_shadow_sequences,
         kv_append_backend,
+        decoder_backend,
     )
     _require_policy_evidence_paths(
         logits_dir,
@@ -928,6 +945,7 @@ def _verify_device_evidence(
         attention_shadow_reference,
         attention_shadow_sequences,
         kv_append_backend,
+        decoder_backend,
     )
     log = runner_log.read_text()
     execution = verify_device_log(
@@ -968,6 +986,14 @@ def _verify_device_evidence(
         )
     if metrics.get("kv_mode") != policy or metrics.get("kv_store") != kv_store:
         raise RuntimeError("run metrics KV policy/store differs")
+    decoder = _parse_decoder_backend_summary(
+        log,
+        expected_backend=decoder_backend,
+        execution=execution,
+        manifest=manifest,
+    )
+    if metrics.get("decoder_backend") != decoder:
+        raise RuntimeError("run metrics decoder backend evidence differs")
     kv_append = metrics.get("kv_append_backend")
     if not isinstance(kv_append, Mapping):
         raise RuntimeError("run metrics KV append backend evidence is missing")
@@ -1150,6 +1176,7 @@ def _validate_phase4_abc_trace_contract(args: argparse.Namespace) -> str | None:
     common = (
         getattr(args, "kv_append_backend", "cpu") == "htp"
         and getattr(args, "kv_store", "auto") == "rpcmem"
+        and getattr(args, "decoder_backend", "cpu") == "cpu"
     )
     backend = getattr(args, "attention_backend", "cpu")
     algorithm = getattr(args, "cpu_attention_algorithm", "two-pass")
@@ -1210,6 +1237,7 @@ def run_score_device(args: argparse.Namespace) -> None:
             getattr(args, "attention_shadow_sequences", ())
         ),
         kv_append_backend=getattr(args, "kv_append_backend", "cpu"),
+        decoder_backend=getattr(args, "decoder_backend", "cpu"),
     )
     paths = _device_logit_paths(logits_dir)
     expected_bytes = CHUNK_SIZE * vocab_size * np.dtype("<f4").itemsize
@@ -1246,6 +1274,7 @@ def run_score_device(args: argparse.Namespace) -> None:
         "linear_path": f"HTP {manifest_weight_profile(manifest)}",
         "policy": args.policy,
         "kv_append_backend": getattr(args, "kv_append_backend", "cpu"),
+        "decoder_backend": getattr(args, "decoder_backend", "cpu"),
         "attention_backend": getattr(args, "attention_backend", "cpu"),
         "kv_store": getattr(args, "kv_store", "auto"),
         "cpu_attention_algorithm": getattr(
@@ -1286,6 +1315,7 @@ def run_score_device(args: argparse.Namespace) -> None:
             "attention_numerics": metrics.get("attention_numerics"),
             "attention_shadow": metrics.get("attention_shadow"),
             "attention_backend_summary": metrics.get("attention_backend"),
+            "decoder_backend_summary": metrics.get("decoder_backend"),
             "device_identity": metrics.get("device"),
             "scorer_source_sha256": sha256_file(Path(__file__).resolve()),
             "python_version": platform.python_version(),
@@ -1369,6 +1399,12 @@ def parse_args() -> argparse.Namespace:
         choices=ATTENTION_BACKENDS,
         default="cpu",
         help="select CPU or HTP attention evidence; CPU preserves legacy file tags",
+    )
+    device.add_argument(
+        "--decoder-backend",
+        choices=DECODER_BACKENDS,
+        default="cpu",
+        help="select and verify the CPU-reference or HTP-resident decoder evidence",
     )
     device.add_argument(
         "--kv-store",

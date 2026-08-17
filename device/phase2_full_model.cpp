@@ -26,6 +26,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -39,9 +40,12 @@
 #include <vector>
 
 #include "QnnInterface.h"
+#include "QnnMem.h"
 #include "QnnProperty.h"
+#include "HTP/QnnHtpMem.h"
 #include "System/QnnSystemContext.h"
 #include "System/QnnSystemInterface.h"
+#include "tq_decoder_resident_api.h"
 #include "turboquant_custom_op_api.h"
 
 namespace {
@@ -1410,6 +1414,15 @@ struct HtpAttentionAdapterGuard {
   }
 };
 #endif  // TQ_WITH_HTP_ATTENTION
+
+#ifdef TQ_WITH_HTP_DECODER
+struct HtpDecoderResidentGuard {
+  bool active = false;
+  ~HtpDecoderResidentGuard() {
+    if (active) tq_decoder_resident_htp_shutdown();
+  }
+};
+#endif  // TQ_WITH_HTP_DECODER
 
 void head_norm_rope(std::vector<float>* states, size_t rows, size_t heads,
                     size_t head_dim, const std::vector<float>& norm_weight,
@@ -2857,6 +2870,22 @@ Qnn_Tensor_t make_client_tensor(const TensorMetadata& metadata, void* data, uint
   return tensor;
 }
 
+Qnn_Tensor_t make_memhandle_tensor(const TensorMetadata& metadata,
+                                   Qnn_MemHandle_t handle) {
+  if (handle == nullptr) fail("native QNN memhandle is null");
+  Qnn_Tensor_t tensor = make_client_tensor(metadata, nullptr, 0);
+  if (metadata.version == QNN_TENSOR_VERSION_1) {
+    tensor.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    tensor.v1.memHandle = handle;
+  } else if (metadata.version == QNN_TENSOR_VERSION_2) {
+    tensor.v2.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    tensor.v2.memHandle = handle;
+  } else {
+    fail("unsupported QNN tensor version while binding a memhandle");
+  }
+  return tensor;
+}
+
 struct GraphMetadata {
   std::string name;
   TensorMetadata input;
@@ -3209,6 +3238,131 @@ class QnnRuntime {
     return output;
   }
 
+  // Register one FP16 graph's input/output regions from the Phase-5 rpcmem
+  // workspace.  Registration is performed once before the first decoder
+  // execute; execute_resident() only selects these handles.
+  void prepare_resident(const GraphSpec& spec,
+                        const TqDecoderWorkspaceDescriptor& workspace,
+                        const TqDecoderResidentTensor& input,
+                        const TqDecoderResidentTensor& output) {
+    const GraphMetadata& graph = find_graph(spec);
+    validate_graph(spec, graph);
+    if (spec.numeric_format != "fp16" ||
+        input.data_type != TQ_DECODER_TENSOR_FLOAT16 ||
+        output.data_type != TQ_DECODER_TENSOR_FLOAT16 ||
+        input.element_count != checked_product(
+            {spec.input_rows, spec.input_features}, spec.prefix + " resident input") ||
+        output.element_count != checked_product(
+            {spec.input_rows, spec.output_features}, spec.prefix + " resident output") ||
+        workspace.allocation_base == nullptr || workspace.allocation_bytes == 0 ||
+        input.offset > workspace.allocation_bytes ||
+        input.bytes > workspace.allocation_bytes - input.offset ||
+        output.offset > workspace.allocation_bytes ||
+        output.bytes > workspace.allocation_bytes - output.offset) {
+      fail(spec.prefix + " is incompatible with the FP16 resident workspace");
+    }
+    if (resident_bindings_.count(spec.prefix) != 0) {
+      fail(spec.prefix + " resident graph was registered more than once");
+    }
+    if (!ensure_kv_rpcmem()) {
+      fail("Phase-5 resident graph requires libcdsprpc rpcmem helpers");
+    }
+    const int fd = g_kv_rpc_to_fd(workspace.allocation_base);
+    if (fd < 0) fail("rpcmem_to_fd failed for the Phase-5 workspace");
+    ResidentGraphBinding binding;
+    binding.context = spec.context;
+    binding.input = resident_region_handle(
+        spec.context, fd, workspace.allocation_bytes, input.offset,
+        graph.input, spec.prefix + " input");
+    binding.output = resident_region_handle(
+        spec.context, fd, workspace.allocation_bytes, output.offset,
+        graph.output, spec.prefix + " output");
+    resident_bindings_.emplace(spec.prefix, binding);
+    resident_workspace_identity_ = workspace.allocation_identity;
+  }
+
+  void execute_resident(const GraphSpec& spec, const std::string& step,
+                        const std::string& layer,
+                        const std::string& operation) {
+    const GraphMetadata& graph = find_graph(spec);
+    validate_graph(spec, graph);
+    const auto found = resident_bindings_.find(spec.prefix);
+    if (found == resident_bindings_.end() || found->second.input == nullptr ||
+        found->second.output == nullptr) {
+      fail(spec.prefix + " resident graph was not prepared");
+    }
+    Qnn_Tensor_t input = make_memhandle_tensor(graph.input, found->second.input);
+    Qnn_Tensor_t output = make_memhandle_tensor(graph.output, found->second.output);
+    const PerformanceTimePoint started = PerformanceClock::now();
+    const Qnn_ErrorHandle_t status = qnn_->QNN_INTERFACE_VER_NAME.graphExecute(
+        graph.handle, &input, 1, &output, 1, nullptr, nullptr);
+    const PerformanceTimePoint finished = PerformanceClock::now();
+    if (status != QNN_SUCCESS) {
+      fail("resident graphExecute failed for " + spec.name + ": " +
+           qnn_error(status));
+    }
+    const uint64_t execute_ns =
+        performance_ ? elapsed_ns(started, finished, spec.prefix + " resident execute") : 0;
+    if (performance_) {
+      QnnGroupPerformance* const group = performance_group(operation);
+      group->calls = checked_add_u64(group->calls, UINT64_C(1),
+                                     "resident QNN group calls");
+      group->execute_ns = checked_add_u64(group->execute_ns, execute_ns,
+                                          "resident QNN execute time");
+      group->native_input_bytes = checked_add_u64(
+          group->native_input_bytes,
+          checked_mul_u64(spec.input_rows, spec.input_features * sizeof(uint16_t),
+                          "resident QNN input bytes"),
+          "resident QNN input bytes");
+      group->native_output_bytes = checked_add_u64(
+          group->native_output_bytes,
+          checked_mul_u64(spec.input_rows, spec.output_features * sizeof(uint16_t),
+                          "resident QNN output bytes"),
+          "resident QNN output bytes");
+    }
+    ++execute_count_;
+    ++resident_execute_count_;
+    if (!performance_) {
+      std::cout << "HTP_GRAPH step=" << step << " layer=" << layer
+                << " op=" << operation << " graph=" << graph.name
+                << " resident=1 pid=" << getpid() << '\n';
+    }
+  }
+
+  std::vector<float> recover_resident_fp16(
+      const TqDecoderResidentTensor& tensor) const {
+    if (tensor.data == nullptr || tensor.data_type != TQ_DECODER_TENSOR_FLOAT16) {
+      fail("resident FP16 recovery tensor is invalid");
+    }
+    const auto* source = reinterpret_cast<const uint16_t*>(tensor.data);
+    std::vector<float> result(static_cast<size_t>(tensor.element_count));
+    for (size_t index = 0; index < result.size(); ++index) {
+      result[index] = half_to_float(source[index]);
+      if (!std::isfinite(result[index])) {
+        fail("resident FP16 graph produced a non-finite value");
+      }
+    }
+    return result;
+  }
+
+  uint64_t resident_execute_count() const { return resident_execute_count_; }
+  uint64_t resident_registration_count() const {
+    return resident_registration_count_;
+  }
+
+  // The Phase-5 workspace is owned by the decoder adapter, while these
+  // memhandles are owned by the main linear runtime.  They must be removed
+  // before decoder shutdown frees rpcmem, including on exception paths.
+  void release_resident_bindings() noexcept {
+    if (qnn_ == nullptr) return;
+    resident_bindings_.clear();
+    for (auto& entry : resident_region_handles_) {
+      deregister_resident_handle(&entry.second.handle);
+    }
+    resident_region_handles_.clear();
+    resident_workspace_identity_ = 0;
+  }
+
   size_t context_count() const { return contexts_.size(); }
   size_t graph_count() const { return graph_count_; }
   size_t execute_count() const { return execute_count_; }
@@ -3217,6 +3371,82 @@ class QnnRuntime {
   const QnnPerformance& performance_stats() const { return performance_stats_; }
 
  private:
+  struct ResidentGraphBinding {
+    size_t context = 0;
+    Qnn_MemHandle_t input = nullptr;
+    Qnn_MemHandle_t output = nullptr;
+  };
+
+  struct ResidentRegionBinding {
+    Qnn_MemHandle_t handle = nullptr;
+    Qnn_DataType_t data_type = QNN_DATATYPE_UNDEFINED;
+    std::vector<uint32_t> dimensions;
+  };
+
+  Qnn_MemHandle_t resident_region_handle(
+      size_t context_index, int fd, uint64_t allocation_bytes,
+      uint64_t offset, const TensorMetadata& metadata,
+      const std::string& what) {
+    const std::pair<size_t, uint64_t> key{context_index, offset};
+    const auto found = resident_region_handles_.find(key);
+    if (found != resident_region_handles_.end()) {
+      if (found->second.handle == nullptr ||
+          found->second.data_type != metadata.data_type ||
+          found->second.dimensions != metadata.dimensions) {
+        fail("Phase-5 resident region is reused with incompatible tensor metadata: " +
+             what);
+      }
+      return found->second.handle;
+    }
+    Qnn_MemHandle_t handle = register_resident_region(
+        contexts_[context_index].handle, fd, allocation_bytes, offset,
+        metadata, what);
+    resident_region_handles_.emplace(
+        key, ResidentRegionBinding{handle, metadata.data_type,
+                                   metadata.dimensions});
+    resident_registration_count_ = checked_add_u64(
+        resident_registration_count_, UINT64_C(1),
+        "Phase-5 resident mem registrations");
+    return handle;
+  }
+
+  Qnn_MemHandle_t register_resident_region(
+      Qnn_ContextHandle_t context, int fd, uint64_t allocation_bytes,
+      uint64_t offset, const TensorMetadata& metadata,
+      const std::string& what) {
+    QnnMemHtp_Descriptor_t htp{};
+    htp.type = QNN_HTP_MEM_SHARED_BUFFER;
+    htp.size = allocation_bytes;
+    htp.sharedBufferConfig.fd = fd;
+    htp.sharedBufferConfig.offset = offset;
+    Qnn_MemDescriptor_t descriptor{};
+    descriptor.memShape.numDim =
+        static_cast<uint32_t>(metadata.dimensions.size());
+    descriptor.memShape.dimSize =
+        const_cast<uint32_t*>(metadata.dimensions.data());
+    descriptor.memShape.shapeConfig = nullptr;
+    descriptor.dataType = metadata.data_type;
+    descriptor.memType = QNN_MEM_TYPE_CUSTOM;
+    descriptor.customInfo = &htp;
+    Qnn_MemHandle_t handle = nullptr;
+    const Qnn_ErrorHandle_t status =
+        qnn_->QNN_INTERFACE_VER_NAME.memRegister(
+            context, &descriptor, 1, &handle);
+    if (status != QNN_SUCCESS || handle == nullptr) {
+      fail("QnnMem_register failed for " + what + ": " + qnn_error(status));
+    }
+    return handle;
+  }
+
+  void deregister_resident_handle(Qnn_MemHandle_t* handle) noexcept {
+    if (handle == nullptr || *handle == nullptr || qnn_ == nullptr ||
+        qnn_->QNN_INTERFACE_VER_NAME.memDeRegister == nullptr) {
+      return;
+    }
+    (void)qnn_->QNN_INTERFACE_VER_NAME.memDeRegister(handle, 1);
+    *handle = nullptr;
+  }
+
   QnnGroupPerformance* performance_group(const std::string& operation) {
     if (operation == "q_proj" || operation == "k_proj" || operation == "v_proj" ||
         operation == "o_proj") {
@@ -3261,6 +3491,9 @@ class QnnRuntime {
         qnn_api.contextCreateFromBinary == nullptr || qnn_api.contextFree == nullptr ||
         qnn_api.graphRetrieve == nullptr || qnn_api.graphExecute == nullptr) {
       fail("QNN core provider lacks a required backend/device/context/graph API");
+    }
+    if (qnn_api.memRegister == nullptr || qnn_api.memDeRegister == nullptr) {
+      fail("QNN core provider lacks resident-memory registration APIs");
     }
 
     dlerror();
@@ -3420,6 +3653,7 @@ class QnnRuntime {
 
   void cleanup() noexcept {
     if (qnn_ != nullptr) {
+      release_resident_bindings();
       for (auto context = contexts_.rbegin(); context != contexts_.rend(); ++context) {
         if (context->handle != nullptr) {
           qnn_->QNN_INTERFACE_VER_NAME.contextFree(context->handle, nullptr);
@@ -3453,6 +3687,20 @@ class QnnRuntime {
   bool performance_ = false;
   A16Saturation saturation_;
   QnnPerformance performance_stats_;
+  std::unordered_map<std::string, ResidentGraphBinding> resident_bindings_;
+  std::map<std::pair<size_t, uint64_t>, ResidentRegionBinding>
+      resident_region_handles_;
+  uint64_t resident_workspace_identity_ = 0;
+  uint64_t resident_execute_count_ = 0;
+  uint64_t resident_registration_count_ = 0;
+};
+
+struct ResidentLinearBindingGuard {
+  QnnRuntime* runtime = nullptr;
+  bool active = false;
+  ~ResidentLinearBindingGuard() {
+    if (active && runtime != nullptr) runtime->release_resident_bindings();
+  }
 };
 
 struct RunnerOptions {
@@ -3480,6 +3728,11 @@ struct RunnerOptions {
   // and application-owned KV allocation and fails closed (no CPU fallback).
   std::string attention_backend = "cpu";
   std::string attention_adapter_dir;
+  // Phase-5: keep the repeated decoder hidden/intermediate tensors in one
+  // rpcmem workspace and run RMSNorm, RoPE, residuals and gated activation on
+  // HTP.  CPU remains the backward-compatible default.
+  std::string decoder_backend = "cpu";
+  std::string decoder_adapter_dir;
   // Keep --attention-backend cpu backward compatible with the original
   // two-pass implementation, while allowing a full-model CPU online-softmax
   // control that follows the same packed/tiled recurrence as the HTP kernel.
@@ -3586,6 +3839,12 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (args.count("attention-adapter-dir") != 0) {
     result.attention_adapter_dir = args.at("attention-adapter-dir");
   }
+  if (args.count("decoder-backend") != 0) {
+    result.decoder_backend = args.at("decoder-backend");
+  }
+  if (args.count("decoder-adapter-dir") != 0) {
+    result.decoder_adapter_dir = args.at("decoder-adapter-dir");
+  }
   if (args.count("cpu-attention-algorithm") != 0) {
     result.cpu_attention_algorithm = args.at("cpu-attention-algorithm");
   }
@@ -3607,6 +3866,9 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   }
   if (result.attention_backend != "cpu" && result.attention_backend != "htp") {
     fail("--attention-backend must be cpu or htp");
+  }
+  if (result.decoder_backend != "cpu" && result.decoder_backend != "htp") {
+    fail("--decoder-backend must be cpu or htp");
   }
   if (result.cpu_attention_algorithm != "two-pass" &&
       result.cpu_attention_algorithm != "packed-online") {
@@ -3637,6 +3899,20 @@ RunnerOptions read_runner_options(const CliArgs& args) {
       !result.attention_adapter_dir.empty()) {
     fail("--attention-adapter-dir requires --attention-backend htp");
   }
+  if (result.decoder_backend == "htp" &&
+      result.decoder_adapter_dir.empty()) {
+    fail("--decoder-backend htp requires --decoder-adapter-dir");
+  }
+  if (result.decoder_backend == "cpu" &&
+      !result.decoder_adapter_dir.empty()) {
+    fail("--decoder-adapter-dir requires --decoder-backend htp");
+  }
+  if (result.decoder_backend == "htp" &&
+      (result.kv_append_backend != "htp" ||
+       result.attention_backend != "htp" || result.kv_store != "rpcmem")) {
+    fail("--decoder-backend htp requires HTP append, HTP attention and "
+         "--kv-store rpcmem");
+  }
   if (result.attention_backend != "htp" &&
       !result.attention_shadow_sequences.empty()) {
     fail("--attention-shadow-sequences requires --attention-backend htp");
@@ -3645,6 +3921,13 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (result.kv_append_backend == "htp") {
     fail("this build does not include the HTP KV append backend "
          "(compile with -DTQ_WITH_HTP_APPEND and device/tq_kv_append_htp.cpp)");
+  }
+#endif
+#ifndef TQ_WITH_HTP_DECODER
+  if (result.decoder_backend == "htp") {
+    fail("this build does not include the HTP resident decoder backend "
+         "(compile with -DTQ_WITH_HTP_DECODER and "
+         "device/tq_decoder_resident_htp.cpp)");
   }
 #endif
 #ifndef TQ_WITH_HTP_ATTENTION
@@ -3662,6 +3945,10 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   }
   if (result.performance && !result.attention_shadow_sequences.empty()) {
     fail("--performance 1 is incompatible with --attention-shadow-sequences");
+  }
+  if (result.performance && result.decoder_backend == "htp") {
+    fail("Phase-5 resident decoder performance receipts are not yet enabled; "
+         "run correctness mode first");
   }
   return result;
 }
@@ -3857,6 +4144,12 @@ class FullModelRunner {
         options_.cpu_attention_algorithm == "packed-online"
             ? &tq_decode_attention_packed_online_cpu
             : &tq_decode_attention_cpu;
+    if (options_.decoder_backend == "htp" &&
+        config_.activation_transport_abi !=
+            kExpectedFp16ActivationTransportAbi) {
+      fail("Phase-5 HTP resident decoder requires FP16 linear transport; "
+           "A16 remains available through --decoder-backend cpu");
+    }
     if (chunk_ppl_mode()) {
       if (!options_.chunk_size_overridden ||
           options_.chunk_size != config_.chunk_size) {
@@ -3951,6 +4244,10 @@ class FullModelRunner {
               << " input_ids=" << input_ids_relative_
               << " output_dir=" << output_dir_relative_
               << " cache_path=" << cache_path_relative_ << " pid=" << getpid() << '\n';
+    std::cout << "DECODER_BACKEND_MODE backend=" << options_.decoder_backend
+              << " resident_workspace="
+              << (options_.decoder_backend == "htp" ? 1 : 0)
+              << " pid=" << getpid() << '\n';
     if (config_.activation_transport_abi == kExpectedFp16ActivationTransportAbi) {
       std::cout << "FP16_TRANSPORT_READY abi="
                 << kExpectedFp16ActivationTransportAbi
@@ -4059,7 +4356,9 @@ class FullModelRunner {
       // one linear runtime plus one shared custom-op runtime.
       const bool joint_htp_attention = options_.attention_backend == "htp";
       const std::string arm_pkg =
-          joint_htp_attention
+          options_.decoder_backend == "htp"
+              ? options_.decoder_adapter_dir + "/libOpPkgExample_arm.so"
+              : joint_htp_attention
               ? options_.attention_adapter_dir + "/libOpPkgExample_arm.so"
               : adapter_dir + "/libOpPkgExample_arm.so";
       // The prefill append model is row-shape specific (its token dimension is
@@ -4130,6 +4429,16 @@ class FullModelRunner {
                 << " softmax=online pid=" << getpid() << '\n';
     }
 #endif  // TQ_WITH_HTP_ATTENTION
+#ifdef TQ_WITH_HTP_DECODER
+    // Declared after the attention guard: reverse destruction tears down
+    // decoder workspace handles first, attention second, append owner third,
+    // and only then releases the KV rpcmem allocation.
+    HtpDecoderResidentGuard decoder_resident_guard;
+    // Declared after decoder_resident_guard so reverse destruction first
+    // removes the main-runtime memhandles that point into decoder rpcmem.
+    ResidentLinearBindingGuard resident_linear_binding_guard{
+        &runtime, options_.decoder_backend == "htp"};
+#endif
 #ifdef TQ_WITH_HTP_APPEND
     if (options_.kv_append_backend == "htp") {
       // Build the adapter's backend, context, graph and persistent input
@@ -4223,6 +4532,48 @@ class FullModelRunner {
                   << getpid() << '\n';
       }
 #endif  // TQ_WITH_HTP_ATTENTION
+#ifdef TQ_WITH_HTP_DECODER
+      if (options_.decoder_backend == "htp") {
+        const void* shared_provider = nullptr;
+        void* shared_backend = nullptr;
+        void* shared_device = nullptr;
+        HtpAppendRuntimeLeaseGuard runtime_lease_guard;
+        std::array<char, 512> borrow_error{};
+        const uint32_t borrow_status = tq_kv_append_htp_borrow_runtime(
+            prepare_buffer.allocation_identity, &shared_provider,
+            &shared_backend, &shared_device, borrow_error.data(),
+            borrow_error.size());
+        if (borrow_status != TQ_STATUS_OK) {
+          fail("cannot borrow prepared HTP append runtime for decoder: " +
+               std::string(borrow_error.data()));
+        }
+        runtime_lease_guard.backend_handle = shared_backend;
+        runtime_lease_guard.active = true;
+        const std::string prefill_rows = std::to_string(
+            chunk_ppl_mode() ? config_.chunk_size : config_.prefill_tokens);
+        const std::string decode_model =
+            options_.decoder_adapter_dir + "/libqnn_tqdecoder_decode.so";
+        const std::string prefill_model =
+            options_.decoder_adapter_dir + "/libqnn_tqdecoder_prefill_r" +
+            prefill_rows + ".so";
+        std::array<char, 512> configure_error{};
+        const uint32_t configure_status =
+            tq_decoder_resident_htp_configure_shared(
+                shared_provider, shared_backend, shared_device,
+                shared_backend, decode_model.c_str(), prefill_model.c_str(),
+                configure_error.data(), configure_error.size());
+        if (configure_status != TQ_STATUS_OK) {
+          fail("shared HTP decoder adapter configuration failed: " +
+               std::string(configure_error.data()));
+        }
+        runtime_lease_guard.active = false;
+        decoder_resident_guard.active = true;
+        std::cout << "DECODER_ADAPTER_READY backend=htp adapter_dir="
+                  << options_.decoder_adapter_dir
+                  << " runtime=shared_append hidden_storage=rpcmem"
+                  << " cpu_elementwise_fallback=0 pid=" << getpid() << '\n';
+      }
+#endif  // TQ_WITH_HTP_DECODER
     }
 #endif  // TQ_WITH_HTP_APPEND
 #ifdef TQ_WITH_HTP_ATTENTION
@@ -4273,6 +4624,100 @@ class FullModelRunner {
       }
     }
 #endif  // TQ_WITH_HTP_ATTENTION
+#ifdef TQ_WITH_HTP_DECODER
+    if (options_.decoder_backend == "htp") {
+      std::vector<uint32_t> prepare_rows;
+      if (chunk_ppl_mode()) {
+        prepare_rows.push_back(static_cast<uint32_t>(config_.chunk_size));
+      } else {
+        prepare_rows.push_back(static_cast<uint32_t>(config_.prefill_tokens));
+        if (decode_steps_ != 0 && prepare_rows.front() != UINT32_C(1)) {
+          prepare_rows.push_back(UINT32_C(1));
+        }
+      }
+      std::vector<TqDecoderLayerWeights> weights(config_.layers);
+      for (size_t layer = 0; layer < config_.layers; ++layer) {
+        const LayerConstants& source = layer_constants_[layer];
+        weights[layer] = TqDecoderLayerWeights{
+            TqConstTensorF32{source.input_norm.data(),
+                             static_cast<uint64_t>(source.input_norm.size())},
+            TqConstTensorF32{source.post_norm.data(),
+                             static_cast<uint64_t>(source.post_norm.size())},
+            TqConstTensorF32{source.q_norm.data(),
+                             static_cast<uint64_t>(source.q_norm.size())},
+            TqConstTensorF32{source.k_norm.data(),
+                             static_cast<uint64_t>(source.k_norm.size())}};
+      }
+      std::array<char, 512> prepare_error{};
+      const uint32_t prepare_status = tq_decoder_resident_htp_prepare(
+          static_cast<uint32_t>(config_.layers),
+          static_cast<uint32_t>(config_.hidden_size),
+          static_cast<uint32_t>(config_.intermediate_size),
+          static_cast<uint32_t>(config_.query_heads),
+          static_cast<uint32_t>(config_.kv_heads),
+          static_cast<uint32_t>(config_.head_dim),
+          static_cast<uint32_t>(config_.vocab_size), config_.rms_epsilon,
+          config_.rope_theta, weights.data(),
+          TqConstTensorF32{final_norm_.data(),
+                           static_cast<uint64_t>(final_norm_.size())},
+          prepare_rows.data(), static_cast<uint32_t>(prepare_rows.size()),
+          prepare_error.data(), prepare_error.size());
+      if (prepare_status != TQ_STATUS_OK) {
+        fail("HTP resident decoder preparation failed: " +
+             std::string(prepare_error.data()));
+      }
+      auto register_graph_set = [&](uint32_t rows,
+                                    const std::vector<LayerGraphSpecs>& graphs,
+                                    const GraphSpec& lm_graph) {
+        TqDecoderWorkspaceDescriptor workspace{};
+        workspace.struct_version = TQ_DECODER_RESIDENT_API_VERSION;
+        workspace.struct_bytes = sizeof(workspace);
+        std::array<char, 512> workspace_error{};
+        if (tq_decoder_resident_htp_workspace(
+                rows, &workspace, workspace_error.data(),
+                workspace_error.size()) != TQ_STATUS_OK) {
+          fail("cannot query resident decoder workspace: " +
+               std::string(workspace_error.data()));
+        }
+        for (const LayerGraphSpecs& layer : graphs) {
+          runtime.prepare_resident(layer.q, workspace, workspace.attention_norm,
+                                   workspace.q_projection);
+          runtime.prepare_resident(layer.k, workspace, workspace.attention_norm,
+                                   workspace.k_projection);
+          runtime.prepare_resident(layer.v, workspace, workspace.attention_norm,
+                                   workspace.v_projection);
+          runtime.prepare_resident(layer.o, workspace,
+                                   workspace.attention_context_fp16,
+                                   workspace.attention_branch);
+          runtime.prepare_resident(layer.gate, workspace, workspace.mlp_norm,
+                                   workspace.gate);
+          runtime.prepare_resident(layer.up, workspace, workspace.mlp_norm,
+                                   workspace.up);
+          runtime.prepare_resident(layer.down, workspace, workspace.gated,
+                                   workspace.down);
+        }
+        runtime.prepare_resident(lm_graph, workspace, workspace.final_norm,
+                                 workspace.logits);
+        resident_workspaces_.emplace(rows, workspace);
+        std::cout << "DECODER_WORKSPACE_PREPARED rows=" << rows
+                  << " allocation_identity=" << workspace.allocation_identity
+                  << " allocation_bytes=" << workspace.allocation_bytes
+                  << " linear_graphs=" << graphs.size() * kLinearsPerLayer + 1
+                  << " pid=" << getpid() << '\n';
+      };
+      if (chunk_ppl_mode()) {
+        register_graph_set(static_cast<uint32_t>(config_.chunk_size),
+                           prefill_graphs_, prefill_lm_);
+      } else {
+        register_graph_set(static_cast<uint32_t>(config_.prefill_tokens),
+                           prefill_graphs_, prefill_lm_);
+        if (decode_steps_ != 0 && config_.prefill_tokens != 1) {
+          register_graph_set(UINT32_C(1), decode_graphs_, decode_lm_);
+        }
+      }
+      tq_decoder_resident_htp_reset_counters();
+    }
+#endif  // TQ_WITH_HTP_DECODER
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       if (cache->sequence(layer) != 0) {
         fail("full-model run requires a fresh zero-length KV cache; remove cache-path");
@@ -4758,6 +5203,65 @@ class FullModelRunner {
                 << options_.cpu_attention_algorithm
                 << " shadow_reference=none pid=" << getpid() << '\n';
     }
+#ifdef TQ_WITH_HTP_DECODER
+    if (options_.decoder_backend == "htp") {
+      TqDecoderResidentCounters counters{};
+      tq_decoder_resident_htp_counters(&counters);
+      if (config_.layers == 0 || appends_expected % config_.layers != 0) {
+        fail("resident decoder call schedule is not layer-aligned");
+      }
+      const uint64_t steps = appends_expected / config_.layers;
+      const uint64_t expected_glue_executes = checked_add_u64(
+          checked_mul_u64(appends_expected, UINT64_C(8),
+                          "resident decoder glue executes"),
+          steps, "resident final RMSNorm executes");
+      if (counters.sessions_created != 1 ||
+          counters.workspaces_created != resident_workspaces_.size() ||
+          counters.graph_executes != expected_glue_executes ||
+          counters.persistent_mem_registrations == 0 ||
+          counters.invocation_mem_registrations != 0 ||
+          counters.host_hidden_loads != steps ||
+          counters.host_intermediate_copies != 0 ||
+          counters.cpu_elementwise_fallbacks != 0 ||
+          counters.rejected_calls != 0 ||
+          runtime.resident_execute_count() != expected_executes ||
+          runtime.resident_registration_count() == 0) {
+        fail("HTP resident decoder counters do not match the executed schedule");
+      }
+      std::cout << "DECODER_BACKEND_SUMMARY backend=htp"
+                << " sessions_created=" << counters.sessions_created
+                << " workspaces_created=" << counters.workspaces_created
+                << " graph_executes=" << counters.graph_executes
+                << " linear_graph_executes="
+                << runtime.resident_execute_count()
+                << " persistent_mem_registrations="
+                << counters.persistent_mem_registrations
+                << " linear_mem_registrations="
+                << runtime.resident_registration_count()
+                << " invocation_mem_registrations="
+                << counters.invocation_mem_registrations
+                << " host_hidden_loads=" << counters.host_hidden_loads
+                << " host_hidden_load_bytes="
+                << counters.host_hidden_load_bytes
+                << " host_intermediate_copies="
+                << counters.host_intermediate_copies
+                << " cpu_elementwise_fallbacks="
+                << counters.cpu_elementwise_fallbacks
+                << " rejected_calls=" << counters.rejected_calls
+                << " hidden_allocation=rpcmem host_fallback=0 pid="
+                << getpid() << '\n';
+    } else
+#endif
+    {
+      std::cout << "DECODER_BACKEND_SUMMARY backend=cpu"
+                << " sessions_created=0 workspaces_created=0 graph_executes=0"
+                << " linear_graph_executes=0 persistent_mem_registrations=0"
+                << " linear_mem_registrations=0 invocation_mem_registrations=0"
+                << " host_hidden_loads=0 host_hidden_load_bytes=0"
+                << " host_intermediate_copies=0 cpu_elementwise_fallbacks=0"
+                << " rejected_calls=0 hidden_allocation=host host_fallback=0 pid="
+                << getpid() << '\n';
+    }
     if (require_prior_reads &&
         (read_totals_.key_vectors == 0 || read_totals_.value_vectors == 0)) {
       fail("multi-step execution completed without reading prior KV cache vectors");
@@ -5029,11 +5533,352 @@ class FullModelRunner {
     return static_cast<int32_t>(best);
   }
 
+#ifdef TQ_WITH_HTP_DECODER
+  StepResult run_step_resident(
+      QnnRuntime* runtime, KvCacheStore* cache, const std::string& step,
+      const std::vector<int32_t>& tokens, size_t position_start,
+      const std::vector<LayerGraphSpecs>& graphs, const GraphSpec& lm_graph) {
+    const size_t rows = tokens.size();
+    if (rows == 0 || rows != lm_graph.input_rows ||
+        rows > std::numeric_limits<uint32_t>::max() ||
+        position_start > std::numeric_limits<uint32_t>::max()) {
+      fail("resident decoder step has an invalid fixed-row schedule");
+    }
+    const auto found = resident_workspaces_.find(static_cast<uint32_t>(rows));
+    if (found == resident_workspaces_.end()) {
+      fail("resident decoder workspace was not prepared for this row shape");
+    }
+    const TqDecoderWorkspaceDescriptor& workspace = found->second;
+    const uint32_t rows_u32 = static_cast<uint32_t>(rows);
+    const uint32_t position_u32 = static_cast<uint32_t>(position_start);
+    if (rows_u32 > std::numeric_limits<uint32_t>::max() - position_u32) {
+      fail("resident decoder sequence length exceeds uint32");
+    }
+    const uint32_t sequence_length = position_u32 + rows_u32;
+    const std::vector<float> embedding = embedding_rows(tokens);
+    std::array<char, 512> decoder_error{};
+    if (tq_decoder_resident_htp_load_hidden(
+            rows_u32, embedding.data(), embedding.size(), decoder_error.data(),
+            decoder_error.size()) != TQ_STATUS_OK) {
+      fail("HTP resident hidden load failed: " +
+           std::string(decoder_error.data()));
+    }
+    const uint64_t qnn_before = runtime->resident_execute_count();
+    const PerformanceTimePoint step_started = PerformanceClock::now();
+    for (size_t layer = 0; layer < config_.layers; ++layer) {
+      const LayerConstants& constants = layer_constants_[layer];
+      const LayerGraphSpecs& layer_graphs = graphs[layer];
+      const uint32_t layer_u32 = static_cast<uint32_t>(layer);
+      auto require_decoder = [&](uint32_t status, const char* operation) {
+        if (status != TQ_STATUS_OK) {
+          fail(std::string("HTP resident decoder ") + operation +
+               " failed: " + decoder_error.data());
+        }
+      };
+      decoder_error.fill('\0');
+      require_decoder(tq_decoder_resident_htp_attention_norm(
+                          rows_u32, layer_u32, decoder_error.data(),
+                          decoder_error.size()),
+                      "attention RMSNorm");
+      runtime->execute_resident(layer_graphs.q, step, std::to_string(layer),
+                                "q_proj");
+      runtime->execute_resident(layer_graphs.k, step, std::to_string(layer),
+                                "k_proj");
+      runtime->execute_resident(layer_graphs.v, step, std::to_string(layer),
+                                "v_proj");
+      decoder_error.fill('\0');
+      require_decoder(tq_decoder_resident_htp_qkv_postprocess(
+                          rows_u32, layer_u32, position_u32,
+                          decoder_error.data(), decoder_error.size()),
+                      "Q/K norm, RoPE and V conversion");
+
+      const TqKvBufferDescriptor kv_buffer = cache->buffer_descriptor();
+      validate_tq_kv_buffer_descriptor(kv_buffer);
+      if (kv_buffer.allocation_identity != cache->inode() ||
+          kv_buffer.allocation_bytes != cache->bytes()) {
+        fail("resident decoder received a different KV allocation");
+      }
+      const TqTransformDescriptor key_transform =
+          tq_transform_descriptor(constants.key_rotation, constants.codebook);
+      const TqTransformDescriptor value_transform =
+          tq_transform_descriptor(constants.value_rotation, constants.codebook);
+      TqKvAppendMetrics append_metrics{};
+      std::array<char, 512> append_error{};
+      TqKvAppendInvocation append{};
+      append.kv_buffer = &kv_buffer;
+      append.k_new = TqConstTensorF32{
+          reinterpret_cast<const float*>(workspace.key.data),
+          workspace.key.element_count};
+      append.v_new = TqConstTensorF32{
+          reinterpret_cast<const float*>(workspace.value.data),
+          workspace.value.element_count};
+      append.k_transform = key_transform;
+      append.v_transform = value_transform;
+      append.layer = layer_u32;
+      append.position = position_u32;
+      append.rows = rows_u32;
+      append.kv_heads = static_cast<uint32_t>(config_.kv_heads);
+      append.head_dim = static_cast<uint32_t>(config_.head_dim);
+      append.collect_performance = 0;
+      append.metrics = &append_metrics;
+      append.error_message = append_error.data();
+      append.error_message_bytes = append_error.size();
+      const uint32_t append_status = tq_kv_append_htp(&append);
+      ++kv_append_stats_.htp_append_calls;
+      if (append_status != TQ_STATUS_OK) {
+        fail("resident decoder HTP KV append failed: " +
+             std::string(append_error.data()));
+      }
+      if (tq_kv_layer_metadata(kv_buffer)[layer].committed_tokens !=
+          position_u32) {
+        fail("resident decoder append modified committed metadata");
+      }
+
+      TqDecodeAttentionMetrics decode_metrics{};
+      std::array<char, 512> attention_error{};
+      TqDecodeAttentionInvocation attention{};
+      attention.kv_buffer = &kv_buffer;
+      attention.query = TqConstTensorF32{
+          reinterpret_cast<const float*>(workspace.query.data),
+          workspace.query.element_count};
+      attention.context = TqMutableTensorF32{
+          reinterpret_cast<float*>(workspace.attention_context.data),
+          workspace.attention_context.element_count};
+      attention.k_transform = key_transform;
+      attention.v_transform = value_transform;
+      attention.attention_mask = TqAttentionMaskDescriptor{
+          TQ_ATTENTION_MASK_CAUSAL, position_u32, rows_u32, sequence_length};
+      attention.layer = layer_u32;
+      attention.query_heads = static_cast<uint32_t>(config_.query_heads);
+      attention.kv_heads = static_cast<uint32_t>(config_.kv_heads);
+      attention.head_dim = static_cast<uint32_t>(config_.head_dim);
+      attention.collect_performance = 0;
+      attention.metrics = &decode_metrics;
+      attention.error_message = attention_error.data();
+      attention.error_message_bytes = attention_error.size();
+      const uint32_t attention_status = tq_decode_attention_htp(&attention);
+      ++kv_append_stats_.htp_attention_calls;
+      if (attention_status != TQ_STATUS_OK) {
+        fail("resident decoder HTP attention failed: " +
+             std::string(attention_error.data()));
+      }
+      if (tq_kv_layer_metadata(kv_buffer)[layer].committed_tokens !=
+          position_u32) {
+        fail("resident decoder attention modified committed metadata");
+      }
+
+      if (should_run_attention_shadow(sequence_length)) {
+        ++attention_shadow_expected_calls_;
+        record_attention_shadow_sequence(sequence_length);
+        std::vector<float> shadow_context(
+            static_cast<size_t>(workspace.attention_context.element_count), 0.0f);
+        TqDecodeAttentionMetrics shadow_metrics{};
+        std::array<char, 512> shadow_error{};
+        TqDecodeAttentionInvocation shadow = attention;
+        shadow.context = TqMutableTensorF32{shadow_context.data(),
+                                            shadow_context.size()};
+        shadow.metrics = &shadow_metrics;
+        shadow.error_message = shadow_error.data();
+        shadow.error_message_bytes = shadow_error.size();
+        if (attention_shadow_kernel()(&shadow) != TQ_STATUS_OK) {
+          fail("resident decoder attention shadow failed: " +
+               std::string(shadow_error.data()));
+        }
+        const float* candidate_begin = reinterpret_cast<const float*>(
+            workspace.attention_context.data);
+        const std::vector<float> candidate(
+            candidate_begin,
+            candidate_begin + workspace.attention_context.element_count);
+        const AttentionShadowMetrics metrics =
+            compare_attention_contexts(shadow_context, candidate);
+        ++attention_shadow_stats_.calls;
+        attention_shadow_stats_.worst_relative_rms = std::max(
+            attention_shadow_stats_.worst_relative_rms, metrics.relative_rms);
+        attention_shadow_stats_.minimum_cosine = std::min(
+            attention_shadow_stats_.minimum_cosine, metrics.cosine);
+        attention_shadow_stats_.worst_normalized_max_abs = std::max(
+            attention_shadow_stats_.worst_normalized_max_abs,
+            metrics.normalized_max_abs);
+        attention_shadow_stats_.worst_max_abs = std::max(
+            attention_shadow_stats_.worst_max_abs, metrics.max_abs);
+        std::cout << "ATTENTION_SHADOW step=" << step << " layer=" << layer
+                  << " sequence_length=" << sequence_length
+                  << " reference_algorithm="
+                  << options_.attention_shadow_reference
+                  << " relative_rms=" << metrics.relative_rms
+                  << " cosine=" << metrics.cosine
+                  << " normalized_max_abs=" << metrics.normalized_max_abs
+                  << " max_abs=" << metrics.max_abs << " pid=" << getpid()
+                  << '\n';
+        if (metrics.relative_rms > kAttentionShadowMaxRelativeRms ||
+            metrics.cosine < kAttentionShadowMinCosine ||
+            metrics.normalized_max_abs >
+                kAttentionShadowMaxNormalizedMaxAbs) {
+          fail("resident HTP attention differs from its CPU shadow");
+        }
+      }
+
+      tq_commit_application_buffer(kv_buffer, layer, sequence_length,
+                                   kv_durable_sync_);
+      if (cache->sequence(layer) != sequence_length) {
+        fail("resident decoder KV commit did not publish the sequence");
+      }
+      if (position_start != 0) {
+        uint64_t expected_prior = 0;
+        if (tq_expected_prior_vector_reads(
+                position_u32, rows_u32,
+                static_cast<uint32_t>(config_.query_heads),
+                &expected_prior) != TQ_STATUS_OK ||
+            decode_metrics.prior_key_vectors != expected_prior ||
+            decode_metrics.prior_value_vectors != expected_prior) {
+          fail("resident decoder prior-read evidence is inconsistent");
+        }
+        const uint64_t key_bytes = checked_mul_u64(
+            decode_metrics.prior_key_vectors, cache->logical_vector_bytes(),
+            "resident prior key bytes");
+        const uint64_t value_bytes = checked_mul_u64(
+            decode_metrics.prior_value_vectors, cache->logical_vector_bytes(),
+            "resident prior value bytes");
+        read_totals_.key_vectors = checked_add_u64(
+            read_totals_.key_vectors, decode_metrics.prior_key_vectors,
+            "resident total prior key reads");
+        read_totals_.value_vectors = checked_add_u64(
+            read_totals_.value_vectors, decode_metrics.prior_value_vectors,
+            "resident total prior value reads");
+        read_totals_.key_bytes = checked_add_u64(
+            read_totals_.key_bytes, key_bytes, "resident prior key bytes");
+        read_totals_.value_bytes = checked_add_u64(
+            read_totals_.value_bytes, value_bytes, "resident prior value bytes");
+        std::cout << "KV_PRIOR_READ step=" << step << " layer=" << layer
+                  << " mode=" << cache->mode()
+                  << " token_mode=" << options_.token_mode
+                  << " prior_tokens=" << position_start
+                  << " key_vectors=" << decode_metrics.prior_key_vectors
+                  << " value_vectors=" << decode_metrics.prior_value_vectors
+                  << " key_bytes=" << key_bytes << " value_bytes=" << value_bytes
+                  << " key_checksum=" << decode_metrics.prior_key_checksum
+                  << " value_checksum=" << decode_metrics.prior_value_checksum
+                  << " pid=" << getpid() << '\n';
+      }
+      std::cout << "KV_LAYER_COMMIT step=" << step << " layer=" << layer
+                << " before=" << position_start << " after=" << sequence_length
+                << " pid=" << getpid() << '\n';
+      if (options_.dump_intermediates) {
+        const float* context_begin = reinterpret_cast<const float*>(
+            workspace.attention_context.data);
+        const std::vector<float> context(
+            context_begin,
+            context_begin + workspace.attention_context.element_count);
+        const std::string path = output_dir_relative_ + "/" + step +
+                                 "_layer_" + three_digits(layer) +
+                                 "_attention_context.f32";
+        write_f32(plan_.root() + "/" + path, context);
+        std::cout << "ATTENTION_CONTEXT step=" << step << " layer=" << layer
+                  << " rows=" << rows << " query_heads=" << config_.query_heads
+                  << " head_dim=" << config_.head_dim << " finite=1 path="
+                  << path << " mode=" << cache->mode()
+                  << " attention_backend=htp pid=" << getpid() << '\n';
+      }
+
+      decoder_error.fill('\0');
+      require_decoder(tq_decoder_resident_htp_context_to_fp16(
+                          rows_u32, decoder_error.data(), decoder_error.size()),
+                      "attention context conversion");
+      runtime->execute_resident(layer_graphs.o, step, std::to_string(layer),
+                                "o_proj");
+      decoder_error.fill('\0');
+      require_decoder(tq_decoder_resident_htp_attention_residual_norm(
+                          rows_u32, layer_u32, decoder_error.data(),
+                          decoder_error.size()),
+                      "attention residual/RMSNorm");
+      runtime->execute_resident(layer_graphs.gate, step, std::to_string(layer),
+                                "gate_proj");
+      runtime->execute_resident(layer_graphs.up, step, std::to_string(layer),
+                                "up_proj");
+      decoder_error.fill('\0');
+      require_decoder(tq_decoder_resident_htp_silu_multiply(
+                          rows_u32, decoder_error.data(), decoder_error.size()),
+                      "SiLU multiply");
+      runtime->execute_resident(layer_graphs.down, step, std::to_string(layer),
+                                "down_proj");
+      decoder_error.fill('\0');
+      require_decoder(tq_decoder_resident_htp_mlp_residual(
+                          rows_u32, decoder_error.data(), decoder_error.size()),
+                      "MLP residual");
+      if (options_.dump_intermediates) {
+        const float* hidden_begin =
+            reinterpret_cast<const float*>(workspace.hidden_a.data);
+        const std::vector<float> hidden(
+            hidden_begin, hidden_begin + workspace.hidden_a.element_count);
+        if (!all_finite(hidden)) {
+          fail("resident decoder produced a non-finite hidden state");
+        }
+        const std::string path = output_dir_relative_ + "/" + step +
+                                 "_layer_" + three_digits(layer) +
+                                 "_hidden.f32";
+        write_f32(plan_.root() + "/" + path, hidden);
+        std::cout << "LAYER_HIDDEN step=" << step << " layer=" << layer
+                  << " rows=" << rows << " features=" << config_.hidden_size
+                  << " finite=1 path=" << path << " mode=" << cache->mode()
+                  << " token_mode=" << options_.token_mode
+                  << " pid=" << getpid() << '\n';
+      }
+    }
+    decoder_error.fill('\0');
+    if (tq_decoder_resident_htp_final_norm(
+            rows_u32, decoder_error.data(), decoder_error.size()) !=
+        TQ_STATUS_OK) {
+      fail("HTP resident final RMSNorm failed: " +
+           std::string(decoder_error.data()));
+    }
+    runtime->execute_resident(lm_graph, step, "lm_head", "lm_head");
+    std::vector<float> logits = runtime->recover_resident_fp16(workspace.logits);
+    const int32_t argmax = last_row_argmax(logits, rows);
+    const uint64_t expected_resident =
+        checked_mul_u64(config_.layers, kLinearsPerLayer,
+                        "resident decoder linear calls") + 1;
+    if (runtime->resident_execute_count() - qnn_before != expected_resident) {
+      fail("resident decoder linear graph count differs from the plan");
+    }
+    const uint64_t duration_ns = elapsed_ns(
+        step_started, PerformanceClock::now(), "resident decoder step");
+    const std::string relative = output_dir_relative_ + "/" + step +
+                                 "_logits.f32";
+    write_f32(plan_.root() + "/" + relative, logits);
+    std::cout << "FULL_MODEL_LOGITS step=" << step << " rows=" << rows
+              << " vocab=" << config_.vocab_size
+              << " finite=1 path=" << relative << " pid=" << getpid() << '\n';
+    std::cout << "CORRECTNESS_LOGITS step=" << step << " rows=" << rows
+              << " vocab=" << config_.vocab_size << " finite=1 argmax="
+              << argmax << " path=" << relative << " mode=" << cache->mode()
+              << " token_mode=" << options_.token_mode << " pid=" << getpid()
+              << '\n';
+    std::cout << "TOKEN_PREDICTION step=" << step << " token=" << argmax
+              << " mode=" << cache->mode()
+              << " token_mode=" << options_.token_mode << " pid=" << getpid()
+              << '\n';
+    std::cout << "PHASE5_DECODER_STEP step=" << step << " rows=" << rows
+              << " duration_ns=" << duration_ns
+              << " linear_graph_executes=" << expected_resident
+              << " decoder_glue_graph_executes="
+              << config_.layers * UINT64_C(8) + UINT64_C(1)
+              << " hidden_host_roundtrips=0 cpu_elementwise_fallbacks=0 pid="
+              << getpid() << '\n';
+    return StepResult{std::move(logits), argmax, duration_ns};
+  }
+#endif  // TQ_WITH_HTP_DECODER
+
   StepResult run_step(QnnRuntime* runtime, KvCacheStore* cache,
                       const std::string& step, const std::vector<int32_t>& tokens,
                       size_t position_start,
                       const std::vector<LayerGraphSpecs>& graphs,
     const GraphSpec& lm_graph) {
+#ifdef TQ_WITH_HTP_DECODER
+    if (options_.decoder_backend == "htp") {
+      return run_step_resident(runtime, cache, step, tokens, position_start,
+                               graphs, lm_graph);
+    }
+#endif
     const size_t rows = tokens.size();
     if (rows != lm_graph.input_rows) {
       fail("runtime step rows do not match its fixed QNN graph");
@@ -5538,6 +6383,9 @@ class FullModelRunner {
   uint64_t attention_shadow_expected_calls_ = 0;
   std::vector<uint32_t> attention_shadow_matched_sequences_;
   bool kv_durable_sync_ = true;
+#ifdef TQ_WITH_HTP_DECODER
+  std::map<uint32_t, TqDecoderWorkspaceDescriptor> resident_workspaces_;
+#endif
 };
 
 void usage() {
@@ -5552,6 +6400,8 @@ void usage() {
                "[--kv-append-adapter-dir DIR] "
                "[--attention-backend cpu|htp] "
                "[--attention-adapter-dir DIR] "
+               "[--decoder-backend cpu|htp] "
+               "[--decoder-adapter-dir DIR] "
                "[--cpu-attention-algorithm two-pass|packed-online] "
                "[--attention-shadow-reference two-pass|packed-online] "
                "[--attention-shadow-sequences 128,256,...] "
@@ -5851,7 +6701,8 @@ int main(int argc, char** argv) {
         "input-ids",     "output-dir",
         "cache-path",    "dump-intermediates", "performance",
         "kv-append-backend", "kv-append-adapter-dir", "attention-backend",
-        "attention-adapter-dir", "cpu-attention-algorithm",
+        "attention-adapter-dir", "decoder-backend", "decoder-adapter-dir",
+        "cpu-attention-algorithm",
         "attention-shadow-reference", "attention-shadow-sequences",
         "kv-store", "kv-capacity"};
     for (const auto& argument : args) {

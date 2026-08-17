@@ -78,6 +78,8 @@ FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/phase2_full_model.cpp",
     "device/tq_kv_append_htp.cpp",
     "device/tq_decode_attention_htp.cpp",
+    "device/tq_decoder_resident_htp.cpp",
+    "device/tq_decoder_resident_api.h",
     "device/turboquant_custom_op_api.h",
 )
 CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA = 1
@@ -212,7 +214,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _REMOTE_DIR_RE = re.compile(r"/data/local/tmp/[A-Za-z0-9._-]+\Z")
 _HTP_RE = re.compile(
     r"^HTP_GRAPH step=(\S+) layer=(\d+|lm_head) op=([A-Za-z0-9_]+) "
-    r"graph=([A-Za-z_][A-Za-z0-9_]*) pid=(\d+)$"
+    r"graph=([A-Za-z_][A-Za-z0-9_]*)(?: resident=[01])? pid=(\d+)$"
 )
 _KV_RE = re.compile(
     r"^KV_LAYER_COMMIT step=(\S+) layer=(\d+) before=(\d+) after=(\d+) pid=(\d+)$"
@@ -2678,6 +2680,7 @@ def optional_attention_stage_files() -> set[str]:
 
     return {
         "kv_attention/phase4_attention_build_receipt.json",
+        "kv_attention/phase5_decoder_build_receipt.json",
         "kv_attention/libOpPkgExample_arm.so",
         "kv_attention/libOpPkgExample_v81skel.so",
         "kv_attention/libqnn_tqattn_fp16_decode.so",
@@ -2686,6 +2689,9 @@ def optional_attention_stage_files() -> set[str]:
         "kv_attention/libqnn_tqattn_tq4_decode.so",
         "kv_attention/libqnn_tqattn_tq4_prefill_r16.so",
         "kv_attention/libqnn_tqattn_tq4_prefill_r128.so",
+        "kv_attention/libqnn_tqdecoder_decode.so",
+        "kv_attention/libqnn_tqdecoder_prefill_r16.so",
+        "kv_attention/libqnn_tqdecoder_prefill_r128.so",
     }
 
 

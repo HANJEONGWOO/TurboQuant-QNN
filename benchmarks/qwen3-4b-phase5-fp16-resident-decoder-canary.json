@@ -1,0 +1,58 @@
+{
+  "evidence": {
+    "candidate_logits": {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder.canary_chunk1/chunk_000_logits.f32",
+      "sha256": "45479cf05ca5df5fcd629025fba95b8dd4ef779b26ee2de123c27611b6a59a40"
+    },
+    "candidate_metrics": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_phase5_metrics.chunk_canary_1.fp16.htp_attention.htp_decoder.canary_chunk1.json",
+      "sha256": "10c0fe92be7d61afce5ecb07e0efd53cc6b4292bc51bf86ae450a2f4a9287795"
+    },
+    "manifest": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/manifest.json",
+      "sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+    },
+    "reference_logits": {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.canary_chunk1/chunk_000_logits.f32",
+      "sha256": "05f6208298e61b77437ff67df863324d8be7f6bce6047e15521eaee36fad4deb"
+    },
+    "reference_metrics": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_phase5_metrics.chunk_canary_1.fp16.htp_attention.canary_chunk1.json",
+      "sha256": "df5a1ce7bdf1fbce8c28c3d69cab3de2052b2d9c3bb42551e0dc636a0fc07c93"
+    }
+  },
+  "gates": {
+    "max_normalized_absolute_error": 0.04,
+    "max_relative_rms": 0.03,
+    "min_argmax_rate": 1.0,
+    "min_cosine": 0.9995
+  },
+  "isolation": {
+    "attention_backend": "htp",
+    "candidate_decoder_backend": "htp",
+    "kv_append_backend": "htp",
+    "kv_policy": "fp16",
+    "kv_store": "rpcmem",
+    "layers": 36,
+    "reference_decoder_backend": "cpu",
+    "rows": 128
+  },
+  "ppl_eligible": false,
+  "results": {
+    "argmax_matches": 128,
+    "argmax_rate": 1.0,
+    "argmax_rows": 128,
+    "minimum_row_cosine": 0.9999790322783144,
+    "minimum_row_cosine_row": 38,
+    "raw_max_abs": 0.078125,
+    "worst_row_normalized_max_abs": 0.002615062761506276,
+    "worst_row_normalized_max_abs_row": 38,
+    "worst_row_relative_rms": 0.007425841253359536,
+    "worst_row_relative_rms_row": 38
+  },
+  "schema_version": 1,
+  "scope": "qwen3_4b_phase5_decoder_backend_canary",
+  "status": "PASS"
+}

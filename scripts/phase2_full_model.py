@@ -134,6 +134,7 @@ W16_BUILDER = (
 RUNNER_SOURCE = ROOT / "device" / "phase2_full_model.cpp"
 HTP_APPEND_SOURCE = ROOT / "device" / "tq_kv_append_htp.cpp"
 HTP_ATTENTION_SOURCE = ROOT / "device" / "tq_decode_attention_htp.cpp"
+HTP_DECODER_SOURCE = ROOT / "device" / "tq_decoder_resident_htp.cpp"
 QNN_OPTIONS = {
     "weight_bits": 8,
     "activation_bits": 16,
@@ -1828,6 +1829,10 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
         raise FileNotFoundError(
             f"HTP decode-attention adapter missing: {HTP_ATTENTION_SOURCE}"
         )
+    if not HTP_DECODER_SOURCE.exists():
+        raise FileNotFoundError(
+            f"HTP resident-decoder adapter missing: {HTP_DECODER_SOURCE}"
+        )
     subprocess.run(
         [
             str(compiler),
@@ -1840,11 +1845,13 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
             "-static-libstdc++",
             "-DTQ_WITH_HTP_APPEND",
             "-DTQ_WITH_HTP_ATTENTION",
+            "-DTQ_WITH_HTP_DECODER",
             "-I",
             str(sdk_root / "include" / "QNN"),
             str(RUNNER_SOURCE),
             str(HTP_APPEND_SOURCE),
             str(HTP_ATTENTION_SOURCE),
+            str(HTP_DECODER_SOURCE),
             "-ldl",
             "-o",
             str(output),
@@ -1872,6 +1879,7 @@ def _attention_output_tag(
     attention_shadow_reference: str = "two-pass",
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
+    decoder_backend: str = "cpu",
 ) -> str:
     if kv_mode not in ("fp16", "tq4-lm-wht"):
         raise ValueError(f"unsupported chunk PPL KV mode: {kv_mode}")
@@ -1893,6 +1901,12 @@ def _attention_output_tag(
         raise ValueError("attention shadow sequences require the HTP backend")
     if kv_append_backend not in ("cpu", "htp"):
         raise ValueError(f"unsupported KV append backend: {kv_append_backend}")
+    if decoder_backend not in ("cpu", "htp"):
+        raise ValueError(f"unsupported decoder backend: {decoder_backend}")
+    if decoder_backend == "htp" and (
+        kv_append_backend != "htp" or attention_backend != "htp"
+    ):
+        raise ValueError("HTP decoder requires HTP append and HTP attention")
     if attention_backend == "htp":
         tag = f"{kv_mode}.htp_attention"
     elif cpu_attention_algorithm == "packed-online":
@@ -1917,6 +1931,8 @@ def _attention_output_tag(
         sequence_tag = "-".join(str(value) for value in attention_shadow_sequences)
         reference_tag = attention_shadow_reference.replace("-", "_")
         tag += f".shadow_{reference_tag}.s{sequence_tag}"
+    if decoder_backend == "htp":
+        tag += ".htp_decoder"
     return tag
 
 
@@ -1946,6 +1962,7 @@ def _chunk_runtime_names(
     attention_shadow_reference: str = "two-pass",
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
+    decoder_backend: str = "cpu",
 ) -> tuple[str, str, str]:
     tag = _attention_output_tag(
         kv_mode,
@@ -1955,6 +1972,7 @@ def _chunk_runtime_names(
         attention_shadow_reference,
         attention_shadow_sequences,
         kv_append_backend,
+        decoder_backend,
     )
     return tag, f"outputs_{tag}", f"tq_cache_{tag}.bin"
 
@@ -1967,6 +1985,7 @@ def _non_chunk_runtime_names(
     attention_shadow_reference: str = "two-pass",
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
+    decoder_backend: str = "cpu",
 ) -> tuple[str, str, str]:
     """Mirror the non-chunk shell paths without changing legacy CPU names."""
 
@@ -1978,6 +1997,7 @@ def _non_chunk_runtime_names(
         attention_shadow_reference,
         attention_shadow_sequences,
         kv_append_backend,
+        decoder_backend,
     )
     phase4_like = (
         kv_store == "rpcmem"
@@ -1987,7 +2007,11 @@ def _non_chunk_runtime_names(
     )
     if kv_append_backend == "cpu" and phase4_like:
         return tag, f"outputs_{tag}", f"tq_cache_{tag}.bin"
-    if attention_backend == "htp" and not attention_shadow_sequences:
+    if (
+        attention_backend == "htp"
+        and decoder_backend == "cpu"
+        and not attention_shadow_sequences
+    ):
         return tag, "outputs_htp_attention", "tq_cache_htp_attention.bin"
     if (
         attention_backend == "cpu"
@@ -2037,6 +2061,8 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'case "$ATTENTION_SHADOW_REFERENCE" in two-pass|packed-online) ;; *) echo "invalid attention shadow reference" >&2; exit 64 ;; esac',
                 'ATTENTION_SHADOW_SEQUENCES="${11:-none}"',
                 'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
+                'DECODER_BACKEND="${12:-cpu}"',
+                'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
                 'BACKEND_ARGS=""',
                 'if [ "$KV_APPEND_BACKEND" = htp ]; then '
                 'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
@@ -2063,6 +2089,12 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'SEQUENCE_TAG="$(echo "$ATTENTION_SHADOW_SEQUENCES" | tr , -)"; '
                 'OUTPUT_TAG="${OUTPUT_TAG}.shadow_${REFERENCE_TAG}.s${SEQUENCE_TAG}"; '
                 'SHADOW_ARGS="--attention-shadow-sequences $ATTENTION_SHADOW_SEQUENCES"; fi',
+                'DECODER_ARGS=""',
+                'if [ "$DECODER_BACKEND" = htp ]; then '
+                'if [ "$KV_APPEND_BACKEND" != htp ] || [ "$ATTENTION_BACKEND" != htp ] || [ "$KV_STORE" != rpcmem ]; then '
+                'echo "HTP decoder requires HTP append, HTP attention and rpcmem" >&2; exit 64; fi; '
+                'DECODER_ARGS="--decoder-backend htp --decoder-adapter-dir $ROOT/kv_attention"; '
+                'OUTPUT_TAG="${OUTPUT_TAG}.htp_decoder"; fi',
                 'CANARY_ARGS=""',
                 'if [ "$CHUNK_LIMIT" = 1 ]; then '
                 'OUTPUT_TAG="${OUTPUT_TAG}.canary_chunk1"; '
@@ -2078,7 +2110,7 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 '--performance "$PERFORMANCE" --kv-capacity "$KV_CAPACITY" '
                 '--cpu-attention-algorithm "$CPU_ATTENTION_ALGORITHM" '
                 '--attention-shadow-reference "$ATTENTION_SHADOW_REFERENCE" '
-                '$SHADOW_ARGS $CANARY_ARGS $BACKEND_ARGS $ATTENTION_ARGS',
+                '$SHADOW_ARGS $CANARY_ARGS $BACKEND_ARGS $ATTENTION_ARGS $DECODER_ARGS',
                 "",
             )
         )
@@ -2112,6 +2144,8 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'case "$ATTENTION_SHADOW_REFERENCE" in two-pass|packed-online) ;; *) echo "invalid attention shadow reference" >&2; exit 64 ;; esac',
             'ATTENTION_SHADOW_SEQUENCES="${11:-none}"',
             'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
+            'DECODER_BACKEND="${12:-cpu}"',
+            'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
             'BACKEND_ARGS=""',
             'if [ "$KV_APPEND_BACKEND" = htp ]; then '
             'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
@@ -2146,6 +2180,13 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'OUTPUT_TAG="${OUTPUT_TAG}.shadow_${REFERENCE_TAG}.s${SEQUENCE_TAG}"; '
             'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"; '
             'SHADOW_ARGS="--attention-shadow-sequences $ATTENTION_SHADOW_SEQUENCES"; fi',
+            'DECODER_ARGS=""',
+            'if [ "$DECODER_BACKEND" = htp ]; then '
+            'if [ "$KV_APPEND_BACKEND" != htp ] || [ "$ATTENTION_BACKEND" != htp ] || [ "$KV_STORE" != rpcmem ]; then '
+            'echo "HTP decoder requires HTP append, HTP attention and rpcmem" >&2; exit 64; fi; '
+            'DECODER_ARGS="--decoder-backend htp --decoder-adapter-dir $ROOT/kv_attention"; '
+            'OUTPUT_TAG="${OUTPUT_TAG}.htp_decoder"; '
+            'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"; fi',
             'rm -rf "$ROOT/$OUTPUT_DIR"',
             'rm -f "$ROOT/$CACHE_PATH"',
             'DECODE_ARGS=""',
@@ -2157,7 +2198,7 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             '--kv-capacity "$KV_CAPACITY" '
             '--cpu-attention-algorithm "$CPU_ATTENTION_ALGORITHM" '
             '--attention-shadow-reference "$ATTENTION_SHADOW_REFERENCE" '
-            '$SHADOW_ARGS $DECODE_ARGS $BACKEND_ARGS $ATTENTION_ARGS',
+            '$SHADOW_ARGS $DECODE_ARGS $BACKEND_ARGS $ATTENTION_ARGS $DECODER_ARGS',
             "",
         )
     )
@@ -2447,6 +2488,80 @@ def _validate_attention_build_receipt(
             "staged Phase-4 attention bytes differ from their build receipt: "
             f"changed={sorted(changed)}"
         )
+    return receipt
+
+
+def _validate_decoder_build_receipt(
+    stage_dir: Path,
+    manifest: Mapping[str, object],
+    attention_receipt: Mapping[str, object],
+) -> dict[str, object]:
+    """Bind Phase-5 glue/adapter sources to the unified package bytes."""
+
+    relative = "kv_attention/phase5_decoder_build_receipt.json"
+    path = stage_dir / relative
+    if not path.is_file():
+        raise FileNotFoundError(
+            "HTP resident decoder stage has no Phase-5 build receipt"
+        )
+    try:
+        receipt = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError("Phase-5 decoder build receipt is unreadable") from error
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("schema_version") != 1
+        or receipt.get("status") != "BUILD_VERIFIED_NOT_HARDWARE_VALIDATED"
+    ):
+        raise RuntimeError("Phase-5 decoder build receipt schema/status is invalid")
+    parent_path = stage_dir / "kv_attention/phase4_attention_build_receipt.json"
+    if receipt.get("phase4_parent_receipt_sha256") != sha256_file(parent_path):
+        raise RuntimeError("Phase-5 receipt does not bind the staged unified package")
+    model = manifest["model"]
+    geometry = receipt.get("geometry")
+    expected_extension = {
+        "hidden_size": int(model["hidden_size"]),
+        "intermediate_size": int(model["intermediate_size"]),
+        "vocab_size": int(model["vocab_size"]),
+    }
+    if not isinstance(geometry, dict):
+        raise RuntimeError("Phase-5 receipt has no geometry")
+    for key, value in attention_receipt["geometry"].items():
+        if geometry.get(key) != value:
+            raise RuntimeError(f"Phase-5 receipt geometry differs at {key}")
+    for key, value in expected_extension.items():
+        if geometry.get(key) != value:
+            raise RuntimeError(f"Phase-5 receipt model geometry differs at {key}")
+    expected_sources = {
+        "device/tq_decoder_resident_op.cpp": ROOT / "device/tq_decoder_resident_op.cpp",
+        "device/tq_htp_decoder_resident_model.cpp": ROOT / "device/tq_htp_decoder_resident_model.cpp",
+        "device/tq_decoder_resident_htp.cpp": ROOT / "device/tq_decoder_resident_htp.cpp",
+        "device/tq_decoder_resident_api.h": ROOT / "device/tq_decoder_resident_api.h",
+    }
+    source_sha = receipt.get("source_sha256")
+    if not isinstance(source_sha, dict) or set(source_sha) != set(expected_sources):
+        raise RuntimeError("Phase-5 receipt source inventory is incomplete")
+    changed_sources = [
+        name
+        for name, source in expected_sources.items()
+        if source_sha.get(name) != sha256_file(source)
+    ]
+    if changed_sources:
+        raise RuntimeError(
+            f"Phase-5 decoder sources changed after adapter build: {changed_sources}"
+        )
+    if receipt.get("artifact_sha256") != attention_receipt.get("artifact_sha256"):
+        raise RuntimeError("Phase-5 and Phase-4 receipts bind different package bytes")
+    expected_contract = {
+        "linear_transport": "fp16",
+        "workspace": "single_rpcmem_allocation_per_row_shape",
+        "hidden_host_roundtrips": 0,
+        "cpu_elementwise_fallbacks": 0,
+        "invocation_mem_registrations": 0,
+        "glue_graph_executes_per_layer": 8,
+    }
+    if receipt.get("contract") != expected_contract:
+        raise RuntimeError("Phase-5 decoder build contract differs")
     return receipt
 
 
@@ -2787,6 +2902,158 @@ def _parse_attention_backend_summary(
     return result
 
 
+_DECODER_SUMMARY_RE = re.compile(
+    r"^DECODER_BACKEND_SUMMARY backend=(cpu|htp) "
+    r"sessions_created=(\d+) workspaces_created=(\d+) graph_executes=(\d+) "
+    r"linear_graph_executes=(\d+) persistent_mem_registrations=(\d+) "
+    r"linear_mem_registrations=(\d+) invocation_mem_registrations=(\d+) "
+    r"host_hidden_loads=(\d+) host_hidden_load_bytes=(\d+) "
+    r"host_intermediate_copies=(\d+) cpu_elementwise_fallbacks=(\d+) "
+    r"rejected_calls=(\d+) hidden_allocation=(host|rpcmem) "
+    r"host_fallback=0 pid=(\d+)$",
+    re.MULTILINE,
+)
+
+_DECODER_STEP_RE = re.compile(
+    r"^PHASE5_DECODER_STEP step=(\S+) rows=(\d+) duration_ns=(\d+) "
+    r"linear_graph_executes=(\d+) decoder_glue_graph_executes=(\d+) "
+    r"hidden_host_roundtrips=0 cpu_elementwise_fallbacks=0 pid=(\d+)$",
+    re.MULTILINE,
+)
+
+
+def _parse_decoder_backend_summary(
+    log: str,
+    *,
+    expected_backend: str,
+    execution: Mapping[str, object],
+    manifest: Mapping[str, object],
+) -> dict[str, object]:
+    """Independently verify the Phase-5 resident decoder schedule."""
+
+    matches = _DECODER_SUMMARY_RE.findall(log)
+    if len(matches) != 1:
+        raise RuntimeError("device log must carry exactly one decoder backend summary")
+    (
+        backend,
+        sessions,
+        workspaces,
+        graph_executes,
+        linear_executes,
+        persistent_regs,
+        linear_regs,
+        invocation_regs,
+        hidden_loads,
+        hidden_load_bytes,
+        intermediate_copies,
+        cpu_fallbacks,
+        rejected,
+        hidden_allocation,
+        pid,
+    ) = matches[0]
+    result = {
+        "backend": backend,
+        "sessions_created": int(sessions),
+        "workspaces_created": int(workspaces),
+        "graph_executes": int(graph_executes),
+        "linear_graph_executes": int(linear_executes),
+        "persistent_mem_registrations": int(persistent_regs),
+        "linear_mem_registrations": int(linear_regs),
+        "invocation_mem_registrations": int(invocation_regs),
+        "host_hidden_loads": int(hidden_loads),
+        "host_hidden_load_bytes": int(hidden_load_bytes),
+        "host_intermediate_copies": int(intermediate_copies),
+        "cpu_elementwise_fallbacks": int(cpu_fallbacks),
+        "rejected_calls": int(rejected),
+        "hidden_allocation": hidden_allocation,
+        "host_fallback": False,
+        "pid": int(pid),
+    }
+    if backend != expected_backend:
+        raise RuntimeError(
+            f"device ran decoder backend {backend!r}, expected {expected_backend!r}"
+        )
+    layers = int(manifest["model"]["num_hidden_layers"])
+    commits = int(execution["kv_commits"])
+    if layers <= 0 or commits % layers:
+        raise RuntimeError("decoder schedule is not layer-aligned")
+    steps = commits // layers
+    if backend == "cpu":
+        expected = {
+            "sessions_created": 0,
+            "workspaces_created": 0,
+            "graph_executes": 0,
+            "linear_graph_executes": 0,
+            "persistent_mem_registrations": 0,
+            "linear_mem_registrations": 0,
+            "invocation_mem_registrations": 0,
+            "host_hidden_loads": 0,
+            "host_hidden_load_bytes": 0,
+            "host_intermediate_copies": 0,
+            "cpu_elementwise_fallbacks": 0,
+            "rejected_calls": 0,
+            "hidden_allocation": "host",
+        }
+        detail = _DECODER_STEP_RE.findall(log)
+        if detail:
+            raise RuntimeError("CPU decoder log contains resident decoder step markers")
+    else:
+        expected_workspaces = (
+            1
+            if manifest_execution_profile(manifest) == EXECUTION_PROFILE_CHUNK_PPL_128
+            or steps == 1
+            else 2
+        )
+        expected_linear = int(execution["htp_calls"])
+        expected = {
+            "sessions_created": 1,
+            "workspaces_created": expected_workspaces,
+            "graph_executes": commits * 8 + steps,
+            "linear_graph_executes": expected_linear,
+            "invocation_mem_registrations": 0,
+            "host_hidden_loads": steps,
+            "host_intermediate_copies": 0,
+            "cpu_elementwise_fallbacks": 0,
+            "rejected_calls": 0,
+            "hidden_allocation": "rpcmem",
+        }
+        detail = _DECODER_STEP_RE.findall(log)
+        if len(detail) != steps:
+            raise RuntimeError(
+                f"resident decoder step marker count differs: {len(detail)} != {steps}"
+            )
+        expected_linear_per_step = layers * 7 + 1
+        expected_glue_per_step = layers * 8 + 1
+        seen_steps: set[str] = set()
+        for step, rows, duration, linears, glue, detail_pid in detail:
+            if (
+                step in seen_steps
+                or int(rows) <= 0
+                or int(duration) <= 0
+                or int(linears) != expected_linear_per_step
+                or int(glue) != expected_glue_per_step
+                or int(detail_pid) != int(pid)
+            ):
+                raise RuntimeError("resident decoder step evidence is inconsistent")
+            seen_steps.add(step)
+        if result["persistent_mem_registrations"] <= 0:
+            raise RuntimeError("resident decoder has no persistent HTP registrations")
+        if result["linear_mem_registrations"] <= 0:
+            raise RuntimeError("resident linear graphs have no persistent registrations")
+        if result["host_hidden_load_bytes"] <= 0:
+            raise RuntimeError("resident decoder did not bind its host seed transfer")
+    mismatched = {
+        key: (result[key], value)
+        for key, value in expected.items()
+        if result[key] != value
+    }
+    if mismatched:
+        raise RuntimeError(
+            f"decoder backend counters differ from the executed schedule: {mismatched}"
+        )
+    return result
+
+
 _ATTENTION_NUMERICS_RE = re.compile(
     r"^ATTENTION_NUMERICS backend=(cpu|htp) "
     r"algorithm=(two-pass|packed-online) "
@@ -3016,6 +3283,9 @@ def run_device(args: argparse.Namespace) -> None:
                 f"in the stage; missing={missing_attention} "
                 "(stage with --attention-adapter-dir)"
             )
+    decoder_backend = str(getattr(args, "decoder_backend", "cpu"))
+    if decoder_backend not in ("cpu", "htp"):
+        raise ValueError("--decoder-backend must be cpu or htp")
     cpu_attention_algorithm = str(
         getattr(args, "cpu_attention_algorithm", "two-pass")
     )
@@ -3040,11 +3310,23 @@ def run_device(args: argparse.Namespace) -> None:
     kv_store = str(getattr(args, "kv_store", "auto"))
     if kv_store not in ("auto", "file", "rpcmem"):
         raise ValueError("--kv-store must be auto, file or rpcmem")
+    if decoder_backend == "htp" and (
+        kv_append_backend != "htp"
+        or attention_backend != "htp"
+        or kv_store != "rpcmem"
+    ):
+        raise ValueError(
+            "--decoder-backend htp requires HTP append, HTP attention and rpcmem"
+        )
     dump_intermediates = bool(getattr(args, "dump_intermediates", False))
     performance = bool(getattr(args, "performance", False))
     if performance and attention_shadow_sequences:
         raise ValueError(
             "--performance is incompatible with --attention-shadow-sequences"
+        )
+    if performance and decoder_backend == "htp":
+        raise ValueError(
+            "Phase-5 resident decoder performance receipts are not yet enabled"
         )
     decode_steps = getattr(args, "decode_steps", None)
     chunk_limit = getattr(args, "chunk_limit", None)
@@ -3078,6 +3360,13 @@ def run_device(args: argparse.Namespace) -> None:
             performance=performance,
             kv_capacity=kv_capacity,
         )
+    decoder_build_receipt = None
+    if decoder_backend == "htp":
+        if attention_build_receipt is None:
+            raise AssertionError("HTP decoder requires the unified attention receipt")
+        decoder_build_receipt = _validate_decoder_build_receipt(
+            stage_dir, manifest, attention_build_receipt
+        )
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
         if performance:
             raise ValueError(
@@ -3092,6 +3381,7 @@ def run_device(args: argparse.Namespace) -> None:
             attention_shadow_reference,
             attention_shadow_sequences,
             kv_append_backend,
+            decoder_backend,
         )
         if chunk_limit is not None:
             output_tag = f"{output_tag}.canary_chunk1"
@@ -3115,6 +3405,7 @@ def run_device(args: argparse.Namespace) -> None:
                     if attention_shadow_sequences
                     else "none"
                 ),
+                decoder_backend,
             )
         )
         if chunk_limit is None:
@@ -3132,6 +3423,7 @@ def run_device(args: argparse.Namespace) -> None:
             attention_shadow_reference,
             attention_shadow_sequences,
             kv_append_backend,
+            decoder_backend,
         )
         # Instrumented profiling deliberately suppresses logits and the final
         # KV snapshot.  Keep its raw log/metrics identity separate from the
@@ -3157,6 +3449,7 @@ def run_device(args: argparse.Namespace) -> None:
                     if attention_shadow_sequences
                     else "none"
                 ),
+                decoder_backend,
             )
         )
         log_name = f"device_run.{output_tag}.log"
@@ -3229,6 +3522,12 @@ def run_device(args: argparse.Namespace) -> None:
     attention_summary = _parse_attention_backend_summary(
         log, expected_backend=attention_backend, execution=execution
     )
+    decoder_summary = _parse_decoder_backend_summary(
+        log,
+        expected_backend=decoder_backend,
+        execution=execution,
+        manifest=manifest,
+    )
     attention_numerics = _parse_attention_numerics(
         log,
         expected_backend=attention_backend,
@@ -3266,6 +3565,7 @@ def run_device(args: argparse.Namespace) -> None:
         "decode_steps_override": decode_steps,
         "kv_append_backend": kv_append_summary,
         "attention_backend": attention_summary,
+        "decoder_backend": decoder_summary,
         "attention_numerics": attention_numerics,
         "attention_shadow": attention_shadow,
         "device_execution": execution,
@@ -3316,6 +3616,14 @@ def run_device(args: argparse.Namespace) -> None:
                 "profile_instrumented"
             ],
             "geometry": attention_build_receipt["geometry"],
+        }
+    if decoder_build_receipt is not None:
+        receipt_path = stage_dir / "kv_attention/phase5_decoder_build_receipt.json"
+        metrics["provenance"]["phase5_decoder_build_receipt"] = {
+            "path": receipt_path.relative_to(stage_dir).as_posix(),
+            "sha256": sha256_file(receipt_path),
+            "geometry": decoder_build_receipt["geometry"],
+            "contract": decoder_build_receipt["contract"],
         }
     _atomic_json(artifact_dir / metrics_name, metrics)
     print(
@@ -3422,8 +3730,8 @@ def parse_args() -> argparse.Namespace:
         "--attention-adapter-dir",
         type=Path,
         default=None,
-        help="model-specific HTP fused-attention package/models; staged under "
-        "kv_attention/ for --attention-backend htp runs",
+        help="model-specific unified HTP attention/decoder package and models; "
+        "staged under kv_attention/ for Phase-4/5 HTP runs",
     )
     stage.add_argument("--force", action="store_true")
     stage.set_defaults(func=stage_artifacts)
@@ -3443,6 +3751,15 @@ def parse_args() -> argparse.Namespace:
         choices=("cpu", "htp"),
         default="cpu",
         help="which backend executes fused decode attention",
+    )
+    run.add_argument(
+        "--decoder-backend",
+        choices=("cpu", "htp"),
+        default="cpu",
+        help=(
+            "execute repeated decoder RMSNorm/RoPE/residual/SiLU and all "
+            "linear graphs from one HTP-accessible resident workspace"
+        ),
     )
     run.add_argument(
         "--cpu-attention-algorithm",

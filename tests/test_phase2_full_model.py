@@ -213,6 +213,8 @@ def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path:
         "device/phase2_full_model.cpp",
         "device/tq_kv_append_htp.cpp",
         "device/tq_decode_attention_htp.cpp",
+        "device/tq_decoder_resident_htp.cpp",
+        "device/tq_decoder_resident_api.h",
         "device/turboquant_custom_op_api.h",
     )
     assert FULL_MODEL_NATIVE_SOURCE_FILES == expected_files

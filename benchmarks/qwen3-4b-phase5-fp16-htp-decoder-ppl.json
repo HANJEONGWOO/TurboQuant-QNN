@@ -1,0 +1,270 @@
+{
+  "attention_backend": "htp",
+  "attention_shadow_reference": "packed-online",
+  "attention_shadow_sequences": [],
+  "cpu_attention_algorithm": "packed-online",
+  "decoder_backend": "htp",
+  "evaluation": {
+    "chunk_count": 8,
+    "chunk_size": 128,
+    "input_ids": {
+      "dtype": "INT32_LE",
+      "file_sha256": "b1af16fd91c27adfca1c06649fb460219caee55b9475195ff91e318cfb06e778",
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/input_ids.i32",
+      "shape": [
+        1,
+        1024
+      ],
+      "token_ids_sha256": "ae46131c472fb934ac92ae915653e701d96b69bdae8d6ac298a012dbb292b00f"
+    },
+    "input_tokens": 1024,
+    "scored_rows": [
+      128,
+      128,
+      128,
+      128,
+      128,
+      128,
+      128,
+      127
+    ],
+    "target_count": 1023
+  },
+  "execution_environment": "S26",
+  "kv_append_backend": "htp",
+  "kv_store": "rpcmem",
+  "linear_path": "HTP all_fp16_v1",
+  "logits": [
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_000_logits.f32",
+      "scored_rows": 128,
+      "sha256": "45479cf05ca5df5fcd629025fba95b8dd4ef779b26ee2de123c27611b6a59a40",
+      "shape": [
+        128,
+        151936
+      ]
+    },
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_001_logits.f32",
+      "scored_rows": 128,
+      "sha256": "5dae0416094891d9aaa603bee86697d5e093399f765173218f55567d3660ee16",
+      "shape": [
+        128,
+        151936
+      ]
+    },
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_002_logits.f32",
+      "scored_rows": 128,
+      "sha256": "8fba1dba39ed7c8cc4f4e0809e0a496cf56325a936441df7e0ae6bdf65fdfb8c",
+      "shape": [
+        128,
+        151936
+      ]
+    },
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_003_logits.f32",
+      "scored_rows": 128,
+      "sha256": "3ebf536dbf353581c0fa0d42ea367dff68666de582241f8aaf81837b01759e8d",
+      "shape": [
+        128,
+        151936
+      ]
+    },
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_004_logits.f32",
+      "scored_rows": 128,
+      "sha256": "a14c1e677d511ad982ce86641721378bc1d6e39c420a72912bd26c45f90ef13f",
+      "shape": [
+        128,
+        151936
+      ]
+    },
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_005_logits.f32",
+      "scored_rows": 128,
+      "sha256": "ebc8e6b21c36cb4ef7a3bf2b65c24adfa8320cfa1bc26ab69d537e8545b61759",
+      "shape": [
+        128,
+        151936
+      ]
+    },
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_006_logits.f32",
+      "scored_rows": 128,
+      "sha256": "d2adef3fc43cd11c73e360ae755b19916c2a3ad4a597b25485d85e34abb242b9",
+      "shape": [
+        128,
+        151936
+      ]
+    },
+    {
+      "bytes": 77791232,
+      "path": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128-outputs-fp16.htp_attention.htp_decoder/chunk_007_logits.f32",
+      "scored_rows": 127,
+      "sha256": "b8a5f58d6d6fc15d00595d47e3b80c204279eb0e43fc50637f66e7f5de505118",
+      "shape": [
+        128,
+        151936
+      ]
+    }
+  ],
+  "policy": "fp16",
+  "provenance": {
+    "attention_backend_summary": {
+      "adapter_graph_executes": 288,
+      "adapter_input_copies": 576,
+      "adapter_input_copy_bytes": 603983232,
+      "adapter_output_copies": 288,
+      "adapter_output_copy_bytes": 603979776,
+      "adapter_persistent_mem_registrations": 77,
+      "adapter_plane_reregistrations": 0,
+      "adapter_rejected_calls": 0,
+      "adapter_sessions_created": 1,
+      "backend": "htp",
+      "cpu_attention_calls": 0,
+      "dense_kv_materialization_bytes": 0,
+      "dispatch": "one_layer_all_heads",
+      "host_fallback": false,
+      "htp_attention_calls": 288,
+      "kv_output_staging_copies": 0
+    },
+    "attention_numerics": {
+      "algorithm": "packed-online",
+      "backend": "htp",
+      "cpu_control_algorithm": "packed-online",
+      "shadow_reference": "packed-online"
+    },
+    "attention_shadow": {
+      "calls": 0,
+      "coverage": {
+        "actual_calls": 0,
+        "expected_calls": 0,
+        "matched_sequences": [],
+        "mode": "disabled",
+        "reference_algorithm": "packed-online",
+        "requested_sequences": []
+      },
+      "enabled": false,
+      "max_normalized_max_abs_gate": 5e-05,
+      "max_relative_rms_gate": 0.0002,
+      "min_cosine_gate": 0.999999,
+      "minimum_cosine": 1.0,
+      "worst_max_abs": 0.0,
+      "worst_normalized_max_abs": 0.0,
+      "worst_relative_rms": 0.0
+    },
+    "decoder_backend_summary": {
+      "backend": "htp",
+      "cpu_elementwise_fallbacks": 0,
+      "graph_executes": 2312,
+      "hidden_allocation": "rpcmem",
+      "host_fallback": false,
+      "host_hidden_load_bytes": 10485760,
+      "host_hidden_loads": 8,
+      "host_intermediate_copies": 0,
+      "invocation_mem_registrations": 0,
+      "linear_graph_executes": 2024,
+      "linear_mem_registrations": 101,
+      "persistent_mem_registrations": 166,
+      "pid": 27906,
+      "rejected_calls": 0,
+      "sessions_created": 1,
+      "workspaces_created": 1
+    },
+    "device_identity": {
+      "product_model": "SM-S948N",
+      "soc_model": "SM8850"
+    },
+    "phase5_manifest_file_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284",
+    "phase5_manifest_sha256": "acf543905edcfe6bb0258084764a3d290247ed6a14e9b6b2603e6b3f3773f16b",
+    "python_version": "3.12.3",
+    "run_metrics": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_phase5_metrics.chunk_ppl_128.fp16.htp_attention.htp_decoder.json",
+      "sha256": "fa0c1b743424bc27e4c77c9f075691307a22e06235525fa3e893ee927a34312f"
+    },
+    "runner_log": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_run.chunk_ppl_128.fp16.htp_attention.htp_decoder.log",
+      "sha256": "be34ea09947ed9e43f02ee52be9a0f2b0aeb3af973d1d174ca286fefcae06e9d"
+    },
+    "scorer_source_sha256": "de4b37fa7ee21a5f19b4567aa431c54df3ba393c905d769c19122924b95bc33c",
+    "torch_version": "2.13.0+cu126",
+    "verified_device_execution": {
+      "a16_saturation": {
+        "input_high": 0,
+        "input_low": 0,
+        "output_high": 0,
+        "output_low": 0
+      },
+      "chunk_ppl": {
+        "chunk_size": 128,
+        "chunks": 8,
+        "input_tokens": 1024,
+        "kv_mode": "fp16",
+        "profile": "chunk_ppl_128",
+        "scored_rows": [
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          127
+        ],
+        "target_count": 1023
+      },
+      "contexts": 10,
+      "execution_evidence": "granular_markers",
+      "file_backed_context_mmaps": 10,
+      "graphs_resident": 253,
+      "host_fallback": false,
+      "htp_calls": 2024,
+      "htp_graph_markers": 2024,
+      "kv_commit_markers": 288,
+      "kv_commits": 288,
+      "logits_steps": [
+        "chunk_000",
+        "chunk_001",
+        "chunk_002",
+        "chunk_003",
+        "chunk_004",
+        "chunk_005",
+        "chunk_006",
+        "chunk_007"
+      ],
+      "performance": false,
+      "persistent_context_configs": 10,
+      "pid": 27906
+    }
+  },
+  "result": {
+    "perplexity": 9.95981956814709,
+    "scored_rows": [
+      128,
+      128,
+      128,
+      128,
+      128,
+      128,
+      128,
+      127
+    ],
+    "summed_nll_fp32": 2351.425811767578,
+    "target_count": 1023,
+    "vocab_size": 151936
+  },
+  "schema_version": 1,
+  "scope": "qwen3_4b_all_fp16_chunk128_teacher_ppl",
+  "timing": {
+    "device_execution_seconds": null,
+    "scoring_seconds": 0.40677943799528293
+  }
+}

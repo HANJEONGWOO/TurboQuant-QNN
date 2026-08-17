@@ -396,6 +396,7 @@ def _device_evidence(
     attention_shadow_reference: str = "two-pass",
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
+    decoder_backend: str = "cpu",
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     evidence_tag = chunk_ppl._device_evidence_tag(
@@ -406,6 +407,7 @@ def _device_evidence(
         attention_shadow_reference,
         attention_shadow_sequences,
         kv_append_backend,
+        decoder_backend,
     )
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -434,6 +436,76 @@ def _device_evidence(
         + " ".join(f"{key}={value}" for key, value in attention_numerics.items())
         + f" pid={pid}"
     ]
+    layers = int(manifest["model"]["num_hidden_layers"])
+    hidden_size = int(manifest["model"].get("hidden_size", 2560))
+    steps = 8
+    commits = layers * steps
+    if decoder_backend == "cpu":
+        decoder_summary = {
+            "backend": "cpu",
+            "sessions_created": 0,
+            "workspaces_created": 0,
+            "graph_executes": 0,
+            "linear_graph_executes": 0,
+            "persistent_mem_registrations": 0,
+            "linear_mem_registrations": 0,
+            "invocation_mem_registrations": 0,
+            "host_hidden_loads": 0,
+            "host_hidden_load_bytes": 0,
+            "host_intermediate_copies": 0,
+            "cpu_elementwise_fallbacks": 0,
+            "rejected_calls": 0,
+            "hidden_allocation": "host",
+            "host_fallback": False,
+            "pid": pid,
+        }
+    else:
+        linears_per_step = layers * 7 + 1
+        glue_per_step = layers * 8 + 1
+        decoder_summary = {
+            "backend": "htp",
+            "sessions_created": 1,
+            "workspaces_created": 1,
+            "graph_executes": commits * 8 + steps,
+            "linear_graph_executes": linears_per_step * steps,
+            "persistent_mem_registrations": 166,
+            "linear_mem_registrations": 101,
+            "invocation_mem_registrations": 0,
+            "host_hidden_loads": steps,
+            "host_hidden_load_bytes": steps * 128 * hidden_size * 4,
+            "host_intermediate_copies": 0,
+            "cpu_elementwise_fallbacks": 0,
+            "rejected_calls": 0,
+            "hidden_allocation": "rpcmem",
+            "host_fallback": False,
+            "pid": pid,
+        }
+        marker_lines.extend(
+            "PHASE5_DECODER_STEP "
+            f"step=chunk_{index:03d} rows=128 duration_ns=1 "
+            f"linear_graph_executes={linears_per_step} "
+            f"decoder_glue_graph_executes={glue_per_step} "
+            f"hidden_host_roundtrips=0 cpu_elementwise_fallbacks=0 pid={pid}"
+            for index in range(steps)
+        )
+    marker_lines.append(
+        "DECODER_BACKEND_SUMMARY "
+        f"backend={decoder_summary['backend']} "
+        f"sessions_created={decoder_summary['sessions_created']} "
+        f"workspaces_created={decoder_summary['workspaces_created']} "
+        f"graph_executes={decoder_summary['graph_executes']} "
+        f"linear_graph_executes={decoder_summary['linear_graph_executes']} "
+        f"persistent_mem_registrations={decoder_summary['persistent_mem_registrations']} "
+        f"linear_mem_registrations={decoder_summary['linear_mem_registrations']} "
+        f"invocation_mem_registrations={decoder_summary['invocation_mem_registrations']} "
+        f"host_hidden_loads={decoder_summary['host_hidden_loads']} "
+        f"host_hidden_load_bytes={decoder_summary['host_hidden_load_bytes']} "
+        f"host_intermediate_copies={decoder_summary['host_intermediate_copies']} "
+        f"cpu_elementwise_fallbacks={decoder_summary['cpu_elementwise_fallbacks']} "
+        f"rejected_calls={decoder_summary['rejected_calls']} "
+        f"hidden_allocation={decoder_summary['hidden_allocation']} "
+        f"host_fallback=0 pid={pid}"
+    )
     attention_shadow = None
     if attention_backend == "htp":
         expected_shadow_calls = EXPECTED_NUM_LAYERS * len(attention_shadow_sequences)
@@ -492,6 +564,7 @@ def _device_evidence(
                     kv_append_backend, attention_backend
                 ),
                 "attention_backend": _attention_backend_summary(attention_backend),
+                "decoder_backend": decoder_summary,
                 "attention_numerics": attention_numerics,
                 "attention_shadow": attention_shadow,
                 "device_execution": execution,
@@ -755,6 +828,54 @@ def test_device_evidence_rejects_attention_backend_mismatch(
             run_metrics=run_metrics,
             attention_backend="htp",
             kv_append_backend="htp",
+        )
+
+
+def test_phase5_device_evidence_binds_resident_decoder_backend(
+    tmp_path, monkeypatch
+) -> None:
+    manifest = _chunk_manifest()
+    evidence = _device_evidence(
+        tmp_path,
+        manifest,
+        attention_backend="htp",
+        kv_store="rpcmem",
+        kv_append_backend="htp",
+        decoder_backend="htp",
+    )
+    logits_dir, runner_log, run_metrics, execution, manifest_path = evidence
+    monkeypatch.setattr(
+        chunk_ppl, "verify_device_log", lambda *_args, **_kwargs: execution
+    )
+    chunk_ppl._verify_device_evidence(
+        manifest,
+        manifest_path=manifest_path,
+        policy="fp16",
+        logits_dir=logits_dir,
+        runner_log=runner_log,
+        run_metrics=run_metrics,
+        attention_backend="htp",
+        kv_store="rpcmem",
+        kv_append_backend="htp",
+        decoder_backend="htp",
+    )
+    assert logits_dir.name.endswith("outputs-fp16.htp_attention.htp_decoder")
+
+    forged = json.loads(run_metrics.read_text())
+    forged["decoder_backend"]["host_intermediate_copies"] = 1
+    run_metrics.write_text(json.dumps(forged))
+    with pytest.raises(RuntimeError, match="decoder backend evidence differs"):
+        chunk_ppl._verify_device_evidence(
+            manifest,
+            manifest_path=manifest_path,
+            policy="fp16",
+            logits_dir=logits_dir,
+            runner_log=runner_log,
+            run_metrics=run_metrics,
+            attention_backend="htp",
+            kv_store="rpcmem",
+            kv_append_backend="htp",
+            decoder_backend="htp",
         )
 
 
