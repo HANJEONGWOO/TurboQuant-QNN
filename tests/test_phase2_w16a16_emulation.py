@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from turboquant_qnn.phase2.w16a16_emulation import (
+from turboquant_qnn.runtime.w16a16_emulation import (
     A16_QMAX,
     W16_QMAX,
     W16_QMIN,

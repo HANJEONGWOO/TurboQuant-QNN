@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-import scripts.phase2_full_model as phase2
-import scripts.phase5_compare_decoder as phase5_compare
+import scripts.runtime.full_model as phase2
+import scripts.validation.compare_decoder as phase5_compare
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +43,7 @@ def test_phase5_model_contains_all_repeated_decoder_glue_ops() -> None:
 
 
 def test_phase5_runner_keeps_hidden_resident_and_orders_teardown() -> None:
-    source = (ROOT / "device/phase2_full_model.cpp").read_text()
+    source = (ROOT / "device/runtime/turboquant_full_model.cpp").read_text()
     assert 'std::string decoder_backend = "cpu"' in source
     assert "StepResult run_step_resident(" in source
     resident = source[source.index("StepResult run_step_resident(") :]

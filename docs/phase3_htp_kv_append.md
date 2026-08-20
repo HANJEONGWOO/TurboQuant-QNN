@@ -70,7 +70,7 @@ performance evidence):
 `benchmarks/qwen3-1.7b-phase3-kv-append-final.json`. The earlier
 `benchmarks/phase3_htp_feasibility_receipt.json` is retained only as the
 historical 3A/3B checkpoint. Reproduce the adapter gate with
-`scripts/phase3_kv_append_adapter.sh all`.
+`scripts/validation/kv_append_adapter.sh all`.
 
 ---
 
@@ -157,7 +157,7 @@ The one non-trivial numeric step is the fp16 conversion. The built-in
 `Cast(fp32→fp16)` op on the HTP over a 7672-value stress set (round-to-even
 ties, fp16 denormals, negatives, near/over fp16-max) is **byte-identical to the
 CPU `float_to_half` for all 7669 in-range values**
-(`device/tq_htp_cast_fp16_model.cpp`, `scripts/phase3_fp16_rounding_parity.py`;
+(`device/tq_htp_cast_fp16_model.cpp`, `scripts/validation/fp16_rounding_parity.py`;
 qnn-net-run widens the fp16 output to fp32 losslessly, so the compare runs in
 fp32 space). The only divergence is `|x|>65504`, where raw Cast yields `±inf`
 while the CPU clamps to `±65504` — so `TqKvAppendFp16` must apply the `±65504`
@@ -178,7 +178,7 @@ IEEE-fp16 tensor to integers (an early build did exactly this — every
 non-integer channel was wrong; caught by the parity harness).
 
 The reference is the **actual production kernel** `tq_kv_append_cpu`, linked in
-from `device/phase2_full_model.cpp` built with `-DTQ_KV_APPEND_NO_MAIN
+from `device/runtime/turboquant_full_model.cpp` built with `-DTQ_KV_APPEND_NO_MAIN
 -DTQ_KV_APPEND_TEST_SUPPORT` (a guarded test factory builds the cache via the
 production `MappedFp16KvCache` — no re-implemented reference, no drift). The
 harness (`device/tq_htp_kv_append_probe.cpp`) appends the same K/V two ways —
@@ -188,7 +188,7 @@ place** via a `QnnMemHtp` shared-buffer memhandle at
 (`QnnMemHtp_Descriptor_t.sharedBufferConfig.offset`, `QNN_MEM_TYPE_CUSTOM`) — and
 byte-compares the whole allocation.
 
-Verified on S26 (`scripts/phase3_kv_append_fp16.sh all`, fail-closed — asserts
+Verified on S26 (`scripts/validation/kv_append_fp16.sh all`, fail-closed — asserts
 exit code, `mismatches=0`, `memcmp=0`, guard `corrupted=0`, and execute count;
 logs preserved under the stage `evidence/`):
 
@@ -237,7 +237,7 @@ outputs (`packed` ufixed8, `norm` fp16); the harness
 FP16-norm slot in place via two `QnnMemHtp` offset memhandles, and compares the
 whole allocation against the **real** `tq_kv_append_cpu` (encoding
 `TQ_KV_ENCODING_TURBOQUANT4`, cache built by the production `MappedKvCache`
-factory). Reproduce: `scripts/phase3_kv_append_tq4.sh all`.
+factory). Reproduce: `scripts/validation/kv_append_tq4.sh all`.
 
 Verified on S26 (fail-closed script, exit 0) — every config
 `mismatches=0, memcmp=0` over the whole 135552-byte allocation (packed **and**
@@ -315,7 +315,7 @@ persistent per-slot handles would mean ~458k live registrations over a
 position input — a separate change, not claimed here. No QNN handle, memhandle,
 fd or pointer is ever stored in the KV header.
 
-Verified on S26 (`scripts/phase3_kv_append_adapter.sh all`, exit 0):
+Verified on S26 (`scripts/validation/kv_append_adapter.sh all`, exit 0):
 
 - **15 positive** cases — fp16 and tq4, decode M=1 and prefill M=16, categories
   random/zero/impulse, layer 0/1, position 0/5/63 and the capacity boundary,
@@ -438,7 +438,7 @@ artifact is not required for the baseline switch.
 ### Previous measured result (real S26, Qwen3-1.7B, 1024 tokens, `chunk_size=128`)
 
 Counters, identical for both KV policies and enforced fail-closed by the runner
-*and* re-derived independently by `scripts/phase2_full_model.py`:
+*and* re-derived independently by `scripts/turboquant_full_model.py`:
 
 | counter | value |
 | --- | ---: |
@@ -451,7 +451,7 @@ Counters, identical for both KV policies and enforced fail-closed by the runner
 | `adapter_sessions_created` | 1 |
 | `host_fallback` | false |
 
-28-layer CPU↔HTP byte parity (`scripts/phase3d_compare_kv.py`, no tolerance).
+28-layer CPU↔HTP byte parity (`scripts/validation/compare_kv.py`, no tolerance).
 Note what the two sides actually are: the CPU-append run uses the **file-backed**
 KV store and the HTP-append run uses the **rpcmem/ION** one, because the adapter
 requires an rpcmem fd. So this compares *append backend + KV backing together*,

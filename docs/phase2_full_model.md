@@ -107,7 +107,7 @@ export PYTHONPATH="$PWD/src"
 ## 1. 전체 모델 export와 선택적 QNN A16 calibration 수집
 
 ```bash
-python scripts/phase2_full_model.py export
+python scripts/turboquant_full_model.py export
 ```
 
 기본 `all_fp16_v1` export는 BF16 모델을 한 번만 적재하여 embedding과 선택한
@@ -138,17 +138,17 @@ structured A16 Phase 5 manifest schema 4의 최상위와 calibration provenance 
 ## 2. 정밀도 profile 파생과 DLC 빌드
 
 ```bash
-python scripts/phase2_full_model.py build
+python scripts/turboquant_full_model.py build
 ```
 
 기본 export artifact는 calibration-free `all_fp16_v1`입니다. A16 양자화 비교는
 별도 artifact에 profile을 명시하여 생성합니다.
 
 ```bash
-python scripts/phase2_full_model.py export \
+python scripts/turboquant_full_model.py export \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
   --linear-profile all_w16a16_per_row_v1
-python scripts/phase2_full_model.py build \
+python scripts/turboquant_full_model.py build \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81
 ```
 
@@ -179,7 +179,7 @@ capture를 합친 export 구간은 약 1시간 54분이었습니다. FP16은 act
 ## 3. SM8850 offline context 구성
 
 ```bash
-python scripts/phase2_full_model.py context \
+python scripts/turboquant_full_model.py context \
   --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81
 ```
 
@@ -195,7 +195,7 @@ python scripts/phase2_full_model.py context \
 Windows `adb.exe`가 읽을 수 있는 `/mnt/c` 아래에 stage를 만듭니다.
 
 ```bash
-python scripts/phase2_full_model.py stage \
+python scripts/turboquant_full_model.py stage \
   --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
   --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-fp16-v81
@@ -222,7 +222,7 @@ native runner가 이 값을 요구하므로 예전 plan을 새 binary와 수동 
 ```bash
 /mnt/c/adb/adb.exe devices
 
-python scripts/phase2_full_model.py run \
+python scripts/turboquant_full_model.py run \
   --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
   --adb /mnt/c/adb/adb.exe \
@@ -232,7 +232,7 @@ python scripts/phase2_full_model.py run \
 대용량 context/embedding push가 중단된 경우에는 다음처럼 재개합니다.
 
 ```bash
-python scripts/phase2_full_model.py run \
+python scripts/turboquant_full_model.py run \
   --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
   --adb /mnt/c/adb/adb.exe \

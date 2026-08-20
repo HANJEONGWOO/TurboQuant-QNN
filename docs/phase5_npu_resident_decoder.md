@@ -120,7 +120,7 @@ stream에서 낮아진 PPL이 수치 drift의 일반적인 유익성을 보장�
 Adapter/package를 current stage plan에 맞춰 빌드합니다.
 
 ```bash
-PYTHONPATH=.:src venv/bin/python scripts/phase4_full_model.py build-adapter \
+PYTHONPATH=.:src venv/bin/python scripts/turboquant_adapter.py build-adapter \
   --plan /mnt/d/TurboQuant-QNN/stages/qwen3-4b-phase5-decoder-chunk128/full_model.plan \
   --output-dir /mnt/d/TurboQuant-QNN/stages/phase5-decoder-4b-current \
   --kv-capacity active --force
@@ -135,13 +135,13 @@ COMMON="--artifact-dir .phase2_full_model/qwen3-4b-all-fp16-chunk128-v81 \
 --adb /mnt/c/adb/adb.exe --kv-append-backend htp --attention-backend htp \
 --kv-store rpcmem --kv-capacity active --chunk-limit 1 --resume-remote"
 
-PYTHONPATH=.:src venv/bin/python scripts/phase2_full_model.py run \
-  $COMMON --kv-mode fp16 --decoder-backend cpu
-PYTHONPATH=.:src venv/bin/python scripts/phase2_full_model.py run \
-  $COMMON --kv-mode fp16 --decoder-backend htp
+PYTHONPATH=.:src venv/bin/python scripts/turboquant_full_model.py run \
+  --runtime-profile cpu-decoder-reference $COMMON --kv-mode fp16
+PYTHONPATH=.:src venv/bin/python scripts/turboquant_full_model.py run \
+  --runtime-profile htp-resident $COMMON --kv-mode fp16
 ```
 
-`scripts/phase5_compare_decoder.py`가 metrics, manifest/stage/build receipt, logits SHA와
+`scripts/turboquant_compare.py`가 metrics, manifest/stage/build receipt, logits SHA와
 decoder/append/attention counter를 교차검증한 뒤 row-level 수치 gate를 계산합니다.
 
 ## 남은 acceptance

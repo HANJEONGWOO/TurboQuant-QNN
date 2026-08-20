@@ -11,7 +11,7 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/phase4_tq4_divergence.py"
+SCRIPT = ROOT / "scripts/validation/tq4_divergence.py"
 
 
 def _sha256(path: Path) -> str:

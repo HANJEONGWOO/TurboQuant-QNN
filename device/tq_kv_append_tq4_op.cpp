@@ -2,7 +2,8 @@
 // TqKvAppendTq4 -- Phase-3C HTP custom op: the tq4-lm-wht KV packing kernel.
 //
 // Byte-exact counterpart of the CPU tq_store_vector_cpu tq4 path
-// (device/phase2_full_model.cpp, TQ_KV_ENCODING_TURBOQUANT4), reproducing the
+// (device/runtime/turboquant_full_model.cpp,
+// TQ_KV_ENCODING_TURBOQUANT4), reproducing the
 // EXACT FP32 arithmetic order so packed indices + FP16 norm are bit-identical:
 //
 //   1. non-finite check on every channel (fail closed)

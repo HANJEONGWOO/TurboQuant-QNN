@@ -49,7 +49,7 @@
 #include <string>
 #include <vector>
 
-// The implementation lives in phase2_full_model.cpp.  CPU and HTP attention
+// The implementation lives in runtime/turboquant_full_model.cpp. CPU and HTP attention
 // therefore use exactly one descriptor/geometry/mask/transform validator.
 extern "C" uint32_t tq_decode_attention_validate(
     const TqDecodeAttentionInvocation* invocation);

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_phase4_foundation_script_is_fail_closed_and_reproducible():
-    script = ROOT / "scripts" / "phase4_attention_foundation.sh"
+    script = ROOT / "scripts" / "validation" / "attention_foundation.sh"
     subprocess.run(["bash", "-n", str(script)], check=True)
     source = script.read_text()
     assert "set -euo pipefail" in source
@@ -118,7 +118,7 @@ def test_packed_online_cpu_oracle_matches_two_pass_reference(tmp_path: Path):
             str(qnn_include),
             "-I",
             str(ROOT / "device"),
-            str(ROOT / "device" / "phase2_full_model.cpp"),
+            str(ROOT / "device" / "runtime" / "turboquant_full_model.cpp"),
             str(ROOT / "tests" / "cpp" / "phase4_attention_contract_probe.cpp"),
             "-ldl",
             "-o",

@@ -130,16 +130,16 @@ committed token 수를 저장합니다. 각 append는 다음 순서를 강제합
 source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
-python scripts/phase2_device_layer.py export --local-files-only
+python experiments/history/phase2/scripts/device_layer.py export --local-files-only
 ```
 
 다른 공식 대상 모델은 다음처럼 선택합니다.
 
 ```bash
-python scripts/phase2_device_layer.py export --model Qwen/Qwen3-4B \
+python experiments/history/phase2/scripts/device_layer.py export --model Qwen/Qwen3-4B \
   --artifact-dir .phase2_device_layer/qwen3-4b-layer0 --local-files-only
 
-python scripts/phase2_device_layer.py export --model Qwen/Qwen3-8B \
+python experiments/history/phase2/scripts/device_layer.py export --model Qwen/Qwen3-8B \
   --artifact-dir .phase2_device_layer/qwen3-8b-layer0 --local-files-only
 ```
 
@@ -149,7 +149,7 @@ prefill `M=16`과 decode `M=1`은 shape가 다르므로, 현재 correctness 경�
 linear에 대해 각각 하나씩 총 14개 DLC를 만듭니다.
 
 ```bash
-python scripts/phase2_device_layer.py build
+python experiments/history/phase2/scripts/device_layer.py build
 ```
 
 `_dlc_builder.py`는 calibration을 `[samples,M,K]`로 받아 input-list에 여러 개의
@@ -160,7 +160,7 @@ held-out 표본을 기록합니다. 평가 activation으로 self-calibration하�
 이 단계는 실기기 증거가 아니라 배포 전 오류를 잡는 x86 HTP 검증입니다.
 
 ```bash
-python scripts/phase2_device_layer.py run-host
+python experiments/history/phase2/scripts/device_layer.py run-host
 ```
 
 Qwen3-1.7B layer 0의 현재 관측값은 다음과 같습니다.
@@ -179,12 +179,12 @@ Qwen3-1.7B layer 0의 현재 관측값은 다음과 같습니다.
 Windows `adb.exe`가 접근할 수 있도록 `/mnt/c` 아래에 생성합니다.
 
 ```bash
-python scripts/phase2_device_layer.py stage \
+python experiments/history/phase2/scripts/device_layer.py stage \
   --stage-dir /mnt/c/qnn-layer-stage
 ```
 
 Android NDK는 `$ANDROID_NDK_ROOT` 또는 `--ndk-root`로 찾습니다. 이 단계에서
-`device/phase2_cpu_layer.cpp`를 ARM64 Android 실행 파일로 빌드하고 QAIRT V81
+`experiments/history/phase2/device/cpu_layer.cpp`를 ARM64 Android 실행 파일로 빌드하고 QAIRT V81
 runtime, DLC, 입력 및 static TurboQuant metadata를 모읍니다.
 
 `build`는 14개 DLC의 input과 output 양쪽에 대해 실제 native/unquantized dtype,
@@ -205,7 +205,7 @@ runtime 전체의 SHA-256을 `stage_provenance.json`에 묶습니다. `run`은 �
 그다음 배포·실행·pull·비교를 한 번에 수행합니다.
 
 ```bash
-python scripts/phase2_device_layer.py run \
+python experiments/history/phase2/scripts/device_layer.py run \
   --stage-dir /mnt/c/qnn-layer-stage \
   --adb /mnt/c/adb/adb.exe
 ```

@@ -15,9 +15,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from turboquant_qnn.phase2.qnn_env import QnnEnv, version_key
-from turboquant_qnn.phase2.qnn_executor import QnnLinearExecutor, _safe
-from scripts.phase2_qnn_check import (
+from turboquant_qnn.runtime.qnn_env import QnnEnv, version_key
+from turboquant_qnn.runtime.qnn_executor import QnnLinearExecutor, _safe
+from experiments.history.phase2.scripts.qnn_check import (
     CALIBRATION_DOCUMENTS,
     EVALUATION_DOCUMENTS,
     HeldOutCalibrationExecutor,
@@ -68,7 +68,7 @@ def test_discover_picks_the_highest_version(tmp_path, monkeypatch):
     for name in ("2.9.0.123", "2.48.0.260626", "2.10.0.5"):
         (home / "qairt" / name / "bin" / "x86_64-linux-clang").mkdir(parents=True)
         (home / "qairt" / name / "lib" / "x86_64-linux-clang").mkdir(parents=True)
-    monkeypatch.setattr("turboquant_qnn.phase2.qnn_env.Path.home", lambda: home)
+    monkeypatch.setattr("turboquant_qnn.runtime.qnn_env.Path.home", lambda: home)
     monkeypatch.delenv("QNN_SDK_ROOT", raising=False)
     assert QnnEnv.discover().sdk_root.name == "2.48.0.260626"
 

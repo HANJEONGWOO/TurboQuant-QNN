@@ -7,15 +7,15 @@ transformers = pytest.importorskip("transformers")
 
 from transformers import AutoModelForCausalLM, Qwen3Config
 
-from turboquant_qnn.phase2 import (
+from turboquant_qnn.runtime import (
     HybridRouter,
     SharedKVLayout,
     TorchExecutor,
     hybrid_forward,
     reference_logits,
 )
-from turboquant_qnn.phase2.layout_probe import verify_head_order
-from turboquant_qnn.phase2.routing import DEFAULT_TARGETS
+from turboquant_qnn.runtime.layout_probe import verify_head_order
+from turboquant_qnn.runtime.routing import DEFAULT_TARGETS
 
 
 def _tiny_model(seed: int = 0):

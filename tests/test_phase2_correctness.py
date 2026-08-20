@@ -10,9 +10,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-import turboquant_qnn.phase2.correctness as correctness
-import scripts.phase2_correctness as correctness_script
-from turboquant_qnn.phase2.correctness import (
+import turboquant_qnn.runtime.correctness as correctness
+import experiments.history.phase2.scripts.correctness as correctness_script
+from turboquant_qnn.runtime.correctness import (
     DEFAULT_THRESHOLDS,
     MAX_RELATIVE_RMS,
     MIN_COSINE,
@@ -41,7 +41,7 @@ from turboquant_qnn.phase2.correctness import (
     verify_descriptor,
     verify_device_case_log,
 )
-from turboquant_qnn.phase2.full_model import (
+from turboquant_qnn.runtime.full_model import (
     ACTIVATION_RANGE_GUARD,
     CALIBRATION_POLICIES,
     DEFAULT_CALIBRATION_DECODE_STEPS,

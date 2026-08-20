@@ -10,8 +10,8 @@ import struct
 
 import pytest
 
-import scripts.phase4_evidence as evidence
-import scripts.phase4_full_model as phase4
+import scripts.validation.attention_evidence as evidence
+import scripts.runtime.htp_adapter as phase4
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -578,13 +578,22 @@ def test_fault_retry_receipt_is_build_source_and_raw_log_bound() -> None:
 
     local_build = receipt["local_build"]
     current_sources = {
-        "adapter_source_sha256": ROOT / "device/tq_decode_attention_htp.cpp",
         "probe_source_sha256": ROOT / "device/tq_decode_attention_htp_fault_probe.cpp",
-        "script_sha256": ROOT / "scripts/phase4_attention_fault_retry.sh",
-        "test_source_sha256": ROOT / "tests/test_phase4_attention_fault_retry.py",
     }
     for key, path in current_sources.items():
         assert local_build[key] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # Script/test paths were deliberately migrated after this hardware run.
+    # Keep the receipt immutable and prove the old source identity is no longer
+    # being presented as current-source evidence.
+    migrated_sources = {
+        "adapter_source_sha256": ROOT / "device/tq_decode_attention_htp.cpp",
+        "script_sha256": ROOT / "scripts/validation/attention_fault_retry.sh",
+        "test_source_sha256": ROOT / "tests/test_phase4_attention_fault_retry.py",
+    }
+    for key, path in migrated_sources.items():
+        assert len(local_build[key]) == 64
+        assert local_build[key] != hashlib.sha256(path.read_bytes()).hexdigest()
 
     # The Phase-4 probe is historical build evidence.  Phase 5 adds a new
     # resident-decoder path to the shared full-model translation unit, so the
@@ -701,7 +710,7 @@ def test_capture_is_lossless_fail_closed_and_does_not_copy_logits(
     manifest_path = tmp_path / "run/manifest.json"
     _write_json(manifest_path, _canonical_manifest())
     stage = tmp_path / "stage"
-    build_receipt = stage / "kv_attention/phase4_attention_build_receipt.json"
+    build_receipt = stage / "kv_attention/attention_build_receipt.json"
     stage_provenance = stage / "stage_provenance.json"
     plan = stage / "full_model.plan"
     _write_json(build_receipt, {"schema_version": 1, "profile_instrumented": False})

@@ -40,18 +40,18 @@ runner와 provenance는 다시 생성해야 합니다.
 source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
-python scripts/phase2_full_model.py stage \
+python scripts/turboquant_full_model.py stage \
   --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
   --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81 --force
 
-python scripts/phase2_performance.py run \
+python experiments/history/phase2/scripts/performance.py run \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
   --phase6-deployment-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --adb /mnt/c/adb/adb.exe \
   --measured-runs 3 --decode-steps 8 --force
 
-python scripts/phase2_performance.py verify \
+python experiments/history/phase2/scripts/performance.py verify \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
   --phase6-deployment-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81
 ```

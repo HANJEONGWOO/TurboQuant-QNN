@@ -2,7 +2,7 @@
 // TqKvAppendFp16 -- Phase-3B HTP custom op: the FP16 KV packing kernel.
 //
 // Byte-exact counterpart of the CPU FP16 store in tq_store_vector_cpu
-// (device/phase2_full_model.cpp, TQ_KV_ENCODING_FLOAT16):
+// (device/runtime/turboquant_full_model.cpp, TQ_KV_ENCODING_FLOAT16):
 //     out[i] = float_to_half( clamp(in[i], +/-65504) )
 // No transform, no metadata -- the FP16 encoding is a bounded fp16 store.
 //

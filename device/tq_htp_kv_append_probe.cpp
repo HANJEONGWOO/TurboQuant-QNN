@@ -2,7 +2,8 @@
 // Phase-3B parity harness: full-buffer CPU vs HTP byte parity for FP16 KV append.
 //
 // The CPU reference is the ACTUAL production kernel tq_kv_append_cpu, linked in
-// from device/phase2_full_model.cpp (compiled with -DTQ_KV_APPEND_NO_MAIN
+// from device/runtime/turboquant_full_model.cpp (compiled with
+// -DTQ_KV_APPEND_NO_MAIN
 // -DTQ_KV_APPEND_TEST_SUPPORT). The KV cache is built by the production
 // MappedFp16KvCache via tq_test_make_fp16_cache -- so header/geometry/validation
 // are byte-identical to the deployed path (no re-implementation, no drift).
@@ -46,7 +47,7 @@
 #include <string>
 #include <vector>
 
-// ---- linked from phase2_full_model.cpp (test-support build) ----
+// ---- linked from turboquant_full_model.cpp (test-support build) ----
 extern "C" void* tq_test_make_fp16_cache(const char* path, uint32_t layers,
     uint32_t heads, uint32_t head_dim, uint32_t max_tokens, const char* abi_hex,
     TqKvBufferDescriptor* out_desc);

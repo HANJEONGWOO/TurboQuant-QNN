@@ -9,10 +9,10 @@ pytest.importorskip("transformers")
 
 from transformers import AutoModelForCausalLM, Qwen3Config
 
-import turboquant_qnn.phase2.attention as attention_module
+import turboquant_qnn.runtime.attention as attention_module
 from turboquant_qnn.hf_cache import TurboQuantCache, TurboQuantCacheLayer, cache_policy
-from turboquant_qnn.phase2 import TorchExecutor, hybrid_forward, reference_logits
-from turboquant_qnn.phase2.attention import (
+from turboquant_qnn.runtime import TorchExecutor, hybrid_forward, reference_logits
+from turboquant_qnn.runtime.attention import (
     CURRENT_PACKED,
     CustomAttentionRouter,
     _repeat_kv,

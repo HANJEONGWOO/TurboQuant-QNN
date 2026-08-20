@@ -146,7 +146,7 @@ interop을 복구할 수 없을 때만 사용합니다.
 
 측정 대상은 **실제 Qwen3-1.7B layer 0 `q_proj`**(2048→2048)이며, calibration은
 평가 입력과 **다른 프롬프트**에서 뽑아 held-out으로 분리했습니다
-(`scripts/phase2_export_demo_linear.py --from-model`).
+(`experiments/history/phase2/scripts/export_demo_linear.py --from-model`).
 
 | 실행 위치 | W8A16 결과 |
 | --- | --- |

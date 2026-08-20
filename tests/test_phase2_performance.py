@@ -10,11 +10,11 @@ from types import ModuleType
 
 import pytest
 
-from turboquant_qnn.phase2.deployment_correctness import (
+from turboquant_qnn.runtime.deployment_correctness import (
     DEPLOYMENT_QUALIFICATION_SCOPE,
     validate_deployment_qualification,
 )
-from turboquant_qnn.phase2.performance import (
+from turboquant_qnn.runtime.performance import (
     PHASE7_ATTENTION_CALLS_PER_STEP,
     PHASE7_ATTENTION_BACKENDS,
     PHASE7_HTP_CALLS_PER_STEP,
@@ -340,7 +340,14 @@ def _qualification(passed: bool = False) -> dict[str, object]:
 
 
 def _orchestrator() -> ModuleType:
-    path = Path(__file__).resolve().parents[1] / "scripts" / "phase2_performance.py"
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "experiments"
+        / "history"
+        / "phase2"
+        / "scripts"
+        / "performance.py"
+    )
     spec = importlib.util.spec_from_file_location("phase2_performance_test", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -788,7 +795,7 @@ def test_orchestrator_index_rejects_legacy_field_and_schema(
     assert module.PHASE7_INDEX_SCHEMA == 2
     assert module.PHASE7_TELEMETRY_SCHEMA == 1
     assert (
-        "src/turboquant_qnn/phase2/deployment_correctness.py"
+        "src/turboquant_qnn/runtime/deployment_correctness.py"
         in module._source_hashes()
     )
     index = {

@@ -194,20 +194,20 @@ fallback은 발생하지 않았습니다. authoritative 판정과 모든 하위 
 - production adapter: `device/tq_decode_attention_htp.cpp`
 - FP16/TQ4 fused V81 op: `device/tq_decode_attention_fused_op.cpp`
 - all-head QNN graph: `device/tq_htp_decode_attention_model.cpp`
-- full-model dispatch: `device/phase2_full_model.cpp`
-- build, same-policy comparison과 profile parser: `scripts/phase4_full_model.py`
+- full-model dispatch: `device/runtime/turboquant_full_model.cpp`
+- build, same-policy comparison과 profile parser: `scripts/turboquant_adapter.py`
 
 foundation probe 재현은 다음 명령을 사용합니다.
 
 ```bash
-bash scripts/phase4_attention_foundation.sh all
+bash scripts/validation/attention_foundation.sh all
 ```
 
 production adapter build, comparison과 profile receipt 생성 인자는 다음 도움말에서
 확인할 수 있습니다.
 
 ```bash
-python scripts/phase4_full_model.py build-adapter --help
-python scripts/phase4_full_model.py compare --help
-python scripts/phase4_full_model.py parse-profile --help
+python scripts/turboquant_adapter.py build-adapter --help
+python scripts/turboquant_adapter.py compare --help
+python scripts/turboquant_adapter.py parse-profile --help
 ```

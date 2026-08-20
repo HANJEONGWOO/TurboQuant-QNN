@@ -11,9 +11,9 @@ import pytest
 import torch
 import numpy as np
 
-import scripts.phase2_full_model as full_model_script
-import turboquant_qnn.phase2.full_model as full_model_contract
-from turboquant_qnn.phase2.full_model import (
+import scripts.runtime.full_model as full_model_script
+import turboquant_qnn.runtime.full_model as full_model_contract
+from turboquant_qnn.runtime.full_model import (
     ACTIVATION_RANGE_GUARD,
     CALIBRATION_POLICIES,
     CHUNK_PPL_CALIBRATION_SOURCE_FILES,
@@ -210,7 +210,7 @@ def _hash(character: str) -> str:
 
 def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path: Path):
     expected_files = (
-        "device/phase2_full_model.cpp",
+        "device/runtime/turboquant_full_model.cpp",
         "device/tq_kv_append_htp.cpp",
         "device/tq_decode_attention_htp.cpp",
         "device/tq_decoder_resident_htp.cpp",
@@ -270,7 +270,7 @@ def test_chunk_ppl_calibration_source_identity_binds_every_dependency(
 
 
 def test_full_model_persistent_contexts_are_file_backed_and_release_clean_pages():
-    source = (Path(__file__).parents[1] / "device" / "phase2_full_model.cpp").read_text()
+    source = (Path(__file__).parents[1] / "device" / "runtime" / "turboquant_full_model.cpp").read_text()
     assert "mmap(nullptr, bytes_, PROT_READ, MAP_PRIVATE" in source
     assert "QNN_CONTEXT_CONFIG_PERSISTENT_BINARY" in source
     assert "context.resident.discard_clean_pages();" in source
@@ -2103,7 +2103,7 @@ def test_bounded_chunk_canary_output_inventory_is_exact(tmp_path, monkeypatch):
     cache_path = output_dir / "tq_cache_fp16.canary_chunk1.bin"
     cache_path.write_bytes(b"cache")
     monkeypatch.setattr(
-        "turboquant_qnn.phase2.correctness.inspect_fp16_device_kv_cache",
+        "turboquant_qnn.runtime.correctness.inspect_fp16_device_kv_cache",
         lambda *_args, **_kwargs: {"sequence_lengths": [128] * layers},
     )
 
@@ -2344,7 +2344,7 @@ def test_minimal_stage_rejects_build_and_host_evaluation_payloads():
             "contexts/decoder_00.SM8850.bin",
             "static/embedding.bf16",
             "input_ids.i32",
-            "phase2_full_model",
+            "turboquant_full_model",
         )
     )
     for path in (
@@ -2358,7 +2358,7 @@ def test_minimal_stage_rejects_build_and_host_evaluation_payloads():
             assert_minimal_stage((path,))
     assert_minimal_stage(expected_stage_files(), require_complete=True)
     with pytest.raises(ValueError, match="incomplete"):
-        assert_minimal_stage(("phase2_full_model",), require_complete=True)
+        assert_minimal_stage(("turboquant_full_model",), require_complete=True)
 
 
 def test_manifest_rejects_unpinned_schedule_split_and_context_membership():

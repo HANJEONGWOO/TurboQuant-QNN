@@ -135,6 +135,6 @@ length만 scalar input으로 바꿉니다. decode 경로의 plane 재등록은 �
 Phase 4의 현재 구현·검증 범위와 같은-policy correctness/압축-quality 판정 분리는
 [Phase 4 HTP fused Attention](phase4_htp_attention.md)에 기록합니다.
 
-`device/phase2_cpu_layer.cpp`는 기존 exact-current 수치 비교를 보존하는 legacy
+`experiments/history/phase2/device/cpu_layer.cpp`는 기존 exact-current 수치 비교를 보존하는 legacy
 단일-layer 하네스입니다. 최종 교체 가능한 API의 기준 구현은 model geometry에 따라
-28/36 layer를 구성하는 `device/phase2_full_model.cpp`입니다.
+28/36 layer를 구성하는 `device/runtime/turboquant_full_model.cpp`입니다.

@@ -103,7 +103,7 @@ probe geometry는 2 layer, Query/KV head 4/2, head dimension 128, capacity 64입
 재현 명령:
 
 ```bash
-bash scripts/phase4_attention_foundation.sh all
+bash scripts/validation/attention_foundation.sh all
 ```
 
 정밀한 source/artifact/evidence SHA와 수치는
@@ -115,7 +115,7 @@ bash scripts/phase4_attention_foundation.sh all
 - 공개 ABI와 versioned descriptor:
   `device/turboquant_custom_op_api.h`
 - direct-packed online CPU oracle와 descriptor validator:
-  `device/phase2_full_model.cpp`
+  `device/runtime/turboquant_full_model.cpp`
 - V81 FP16/TQ4 fused attention op:
   `device/tq_decode_attention_fused_op.cpp`
 - one-node/all-head QNN graph:
@@ -123,7 +123,7 @@ bash scripts/phase4_attention_foundation.sh all
 - persistent-plane hardware probe:
   `device/tq_htp_decode_attention_probe.cpp`
 - build/deploy/fail-closed 검증:
-  `scripts/phase4_attention_foundation.sh`
+  `scripts/validation/attention_foundation.sh`
 
 ## foundation 이후 상태
 

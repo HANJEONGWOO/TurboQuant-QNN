@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTER = ROOT / "device" / "tq_decode_attention_htp.cpp"
 PROBE = ROOT / "device" / "tq_decode_attention_htp_fault_probe.cpp"
-SCRIPT = ROOT / "scripts" / "phase4_attention_fault_retry.sh"
+SCRIPT = ROOT / "scripts" / "validation" / "attention_fault_retry.sh"
 
 
 def test_fault_hook_is_compile_guarded_and_after_real_execute() -> None:

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from scripts.phase2_device_layer import (
+from experiments.history.phase2.scripts.device_layer import (
     LINEAR_NAMES,
     _expected_transfer_summary,
     _new_device_kv_interface,
@@ -19,8 +19,8 @@ from scripts.phase2_device_layer import (
 )
 from turboquant_qnn.config import preset
 from turboquant_qnn.hf_cache import TurboQuantCacheLayer
-from turboquant_qnn.phase2 import DeviceKVLayout, SharedKVLayout, _dlc_builder, inspect_device_kv_cache
-from turboquant_qnn.phase2.attention import turboquant_attention
+from turboquant_qnn.runtime import DeviceKVLayout, SharedKVLayout, _dlc_builder, inspect_device_kv_cache
+from turboquant_qnn.runtime.attention import turboquant_attention
 from turboquant_qnn.quantizer import PackedQuantizedTensor, TurboQuantizer
 
 
@@ -382,7 +382,14 @@ def cpu_runner(tmp_path_factory):
             "-Wall",
             "-Wextra",
             "-Werror",
-            str(ROOT / "device" / "phase2_cpu_layer.cpp"),
+            str(
+                ROOT
+                / "experiments"
+                / "history"
+                / "phase2"
+                / "device"
+                / "cpu_layer.cpp"
+            ),
             "-o",
             str(output),
         ],

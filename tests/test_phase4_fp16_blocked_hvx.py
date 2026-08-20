@@ -259,8 +259,8 @@ def test_kernel_and_build_keep_hvx_oracle_and_profile_race_fail_closed() -> None
     assert "num_slices == 0 || slice >= num_slices" in tq4
     assert kernel.count(".multithreaded = TQ_ATTN_PROFILE ? false : true") == 2
 
-    builder = (ROOT / "scripts/phase4_full_model.py").read_text()
-    foundation = (ROOT / "scripts/phase4_attention_foundation.sh").read_text()
+    builder = (ROOT / "scripts/runtime/htp_adapter.py").read_text()
+    foundation = (ROOT / "scripts/validation/attention_foundation.sh").read_text()
     for source in (builder, foundation):
         assert "-mhvx-qfloat" in source
         assert "-mhvx-ieee-fp" in source

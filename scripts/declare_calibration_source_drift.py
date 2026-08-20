@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from turboquant_qnn.phase2.full_model import (  # noqa: E402
+from turboquant_qnn.runtime.full_model import (  # noqa: E402
     CHUNK_PPL_CALIBRATION_SOURCE_FILES,
     chunk_ppl_calibration_source_fingerprint,
     validate_chunk_ppl_calibration_sources,

@@ -2,7 +2,8 @@
 // Phase-3C parity harness: full-buffer CPU vs HTP byte parity for tq4-lm-wht.
 //
 // Reference is the ACTUAL production kernel tq_kv_append_cpu (encoding
-// TQ_KV_ENCODING_TURBOQUANT4), linked from device/phase2_full_model.cpp built
+// TQ_KV_ENCODING_TURBOQUANT4), linked from
+// device/runtime/turboquant_full_model.cpp built
 // with -DTQ_KV_APPEND_NO_MAIN -DTQ_KV_APPEND_TEST_SUPPORT; the cache is built by
 // the production MappedKvCache via tq_test_make_tq4_cache (no re-implemented
 // reference). For a chosen (rows=M, layer, position, category) it appends the

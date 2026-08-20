@@ -98,11 +98,11 @@ bit-exact하다는 뜻이 아닙니다.
 source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
-python scripts/phase2_full_model.py build \
+python scripts/turboquant_full_model.py build \
   --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81
-python scripts/phase2_full_model.py context \
+python scripts/turboquant_full_model.py context \
   --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81
-python scripts/phase2_full_model.py stage \
+python scripts/turboquant_full_model.py stage \
   --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
   --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81
@@ -119,7 +119,7 @@ Phase 5 artifact를 변경했다면 이전 reference나 device output을 재사�
 ## 1. 독립 BF16 quality diagnostic 생성
 
 ```bash
-python scripts/phase2_correctness.py reference \
+python experiments/history/phase2/scripts/correctness.py reference \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --threads 8 --force
@@ -150,13 +150,13 @@ Phase 5 all-W16A16 artifact와 위 BF16 평가 입력이 있으면 다음 독립
 생성합니다.
 
 ```bash
-python scripts/phase2_w16a16_reference.py generate \
+python experiments/history/phase2/scripts/w16a16_reference.py generate \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81 \
   --threads 8 --force
 
-python scripts/phase2_w16a16_reference.py verify \
+python experiments/history/phase2/scripts/w16a16_reference.py verify \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81
@@ -193,7 +193,7 @@ diagnostic을 기록하며, 의도적으로 device 비교를 생략할 때는
 ```bash
 /mnt/c/adb/adb.exe devices
 
-python scripts/phase2_correctness.py run \
+python experiments/history/phase2/scripts/correctness.py run \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
@@ -226,18 +226,18 @@ prefill의 마지막-row argmax를 시작으로 직전 예측 token을 다음 M=
 deployment 조건으로 재검증하려면 다음 명령을 사용합니다.
 
 ```bash
-python scripts/phase2_w16a16_reference.py verify \
+python experiments/history/phase2/scripts/w16a16_reference.py verify \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81
 
-python scripts/phase2_deployment_correctness.py evaluate \
+python experiments/history/phase2/scripts/deployment_correctness.py evaluate \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --deployment-oracle-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81
 
-python scripts/phase2_deployment_correctness.py verify \
+python experiments/history/phase2/scripts/deployment_correctness.py verify \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --deployment-oracle-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81 \
@@ -256,12 +256,12 @@ argmax 및 greedy feedback의 pass를 처음부터 계산합니다. BF16 비교�
 override를 함께 지정해야 합니다. 실제 option 이름은 `--help`에서도 확인할 수 있습니다.
 
 ```bash
-python scripts/phase2_correctness.py reference \
+python experiments/history/phase2/scripts/correctness.py reference \
   --phase5-artifact-dir /path/to/phase5 \
   --artifact-dir /path/to/phase6 \
   --force
 
-python scripts/phase2_deployment_correctness.py evaluate \
+python experiments/history/phase2/scripts/deployment_correctness.py evaluate \
   --phase5-artifact-dir /path/to/phase5 \
   --phase6-artifact-dir /path/to/phase6 \
   --deployment-oracle-dir /path/to/host-w16a16-oracle \

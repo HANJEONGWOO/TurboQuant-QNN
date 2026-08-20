@@ -10,7 +10,7 @@
 #            converter expects; newer onnx breaks it with
 #            "module 'onnx' has no attribute 'version'".
 #   project  activate the repository venv -- required for the model-level
-#            scripts (phase2_qnn_check.py, phase2_benchmark.py, --from-model),
+#            historical host scripts and --from-model export helpers,
 #            which need torch + transformers. DLC building still shells out to
 #            ~/qnn-venv on its own, so this stays consistent.
 #   none     only export the SDK variables, leave the current interpreter alone.

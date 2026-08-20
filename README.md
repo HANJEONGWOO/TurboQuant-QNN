@@ -1,5 +1,39 @@
 # TurboQuant QNN
 
+## 현재 canonical runtime
+
+최신 제품 경로는 **Qwen3-4B Phase-5 HTP-resident decoder**입니다. 새 실행과
+도구 자동화에서는 Phase 번호가 붙은 과거 진입점 대신 다음 이름을 사용합니다.
+
+| 역할 | canonical 진입점 |
+| --- | --- |
+| export/build/context/stage/run | `scripts/turboquant_full_model.py` |
+| unified HTP adapter build/profile | `scripts/turboquant_adapter.py` |
+| WikiText PPL scoring | `scripts/turboquant_ppl.py` |
+| CPU decoder↔HTP resident 비교 | `scripts/turboquant_compare.py` |
+
+`run`의 기본 profile은 `htp-resident`이며 HTP linear, HTP KV append, HTP packed
+attention, HTP decoder glue, rpcmem/active cache를 한 번에 선택합니다. 비교 기준선은
+`--runtime-profile cpu-decoder-reference`로 선택합니다. 이 기준선도 linear·append·
+attention은 HTP이고 decoder glue/hidden recurrence만 CPU입니다.
+
+```bash
+python scripts/turboquant_full_model.py profiles
+
+PYTHONPATH=.:src venv/bin/python scripts/turboquant_full_model.py run \
+  --runtime-profile htp-resident \
+  --artifact-dir .phase2_full_model/qwen3-4b-all-fp16-chunk128-v81 \
+  --stage-dir /path/to/stage --remote-dir /data/local/tmp/turboquant \
+  --kv-mode fp16 --resume-remote
+```
+
+통합 native 구현은
+[`device/runtime/turboquant_full_model.cpp`](device/runtime/turboquant_full_model.cpp),
+Python 구현은 `src/turboquant_qnn/runtime/`, 검증 도구는
+`scripts/validation/`에 있습니다. 과거 milestone 전용 구현은
+`experiments/history/`로 분리했습니다. 상세 소유권은
+[Current runtime guide](docs/current_runtime.md)에 정리했습니다.
+
 이 저장소는 정확성을 우선하는 CPU reference 구현부터 시작하여 TurboQuant를
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU
 reference cache를 연결합니다. Phase 2에는 QNN graph/offline context와 S26 native
@@ -1074,31 +1108,31 @@ Phase 3에서 append를 HTP로 교체했고, Phase 4에서 attention도 HTP로 �
 source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
-python scripts/phase2_full_model.py export  # 기본: all_fp16_v1, calibration 없음
-python scripts/phase2_full_model.py build
-python scripts/phase2_full_model.py context
-python scripts/phase2_full_model.py stage \
+python scripts/turboquant_full_model.py export  # 기본: all_fp16_v1, calibration 없음
+python scripts/turboquant_full_model.py build
+python scripts/turboquant_full_model.py context
+python scripts/turboquant_full_model.py stage \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
   --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-fp16-v81
-python scripts/phase2_full_model.py run \
+python scripts/turboquant_full_model.py run \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-fp16-v81 \
   --adb /mnt/c/adb/adb.exe \
   --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-fp16-v81 \
   --resume-remote
 
 # A16 양자화 비교가 필요할 때만 calibration profile을 명시합니다.
-python scripts/phase2_full_model.py export \
+python scripts/turboquant_full_model.py export \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
   --linear-profile all_w16a16_per_row_v1
-python scripts/phase2_full_model.py build \
+python scripts/turboquant_full_model.py build \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81
-python scripts/phase2_full_model.py context \
+python scripts/turboquant_full_model.py context \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81
-python scripts/phase2_full_model.py stage \
+python scripts/turboquant_full_model.py stage \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-w16a16-v81 \
   --remote-dir /data/local/tmp/turboquant-qwen3-4b-all-w16a16-v81
-python scripts/phase2_full_model.py run \
+python scripts/turboquant_full_model.py run \
   --artifact-dir .phase2_full_model/qwen3-4b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/qwen3-4b-all-w16a16-v81 \
   --adb /mnt/c/adb/adb.exe \
@@ -1458,11 +1492,11 @@ W8→mixed→all-W16일 수 있지만, 결과 해석 순서와는 반대일 수 
 source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
-python scripts/phase2_correctness.py reference \
+python experiments/history/phase2/scripts/correctness.py reference \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --threads 8 --force
-python scripts/phase2_correctness.py run \
+python experiments/history/phase2/scripts/correctness.py run \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
@@ -1487,23 +1521,23 @@ W16 scale/hash, prefill/decode별 A16 scale·offset과 per-row absmax transport�
 같은 artifact에 저장되는 BF16↔W16A16 비교는 model-quality 진단입니다.
 
 ```bash
-python scripts/phase2_w16a16_reference.py generate \
+python experiments/history/phase2/scripts/w16a16_reference.py generate \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81 \
   --threads 8 --force
-python scripts/phase2_w16a16_reference.py verify \
+python experiments/history/phase2/scripts/w16a16_reference.py verify \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --artifact-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81
 
-python scripts/phase2_deployment_correctness.py evaluate \
+python experiments/history/phase2/scripts/deployment_correctness.py evaluate \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --deployment-oracle-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81
 
-python scripts/phase2_deployment_correctness.py verify \
+python experiments/history/phase2/scripts/deployment_correctness.py verify \
   --phase5-artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --phase6-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --deployment-oracle-dir .phase2_host_w16a16/qwen3-1.7b-all-w16a16-v81 \
@@ -1603,16 +1637,16 @@ decode TPOT/token/s, CPU TurboQuant cache-only attention, HTP projection/MLP, �
 source venv/bin/activate
 export PYTHONPATH="$PWD/src"
 
-python scripts/phase2_full_model.py stage \
+python scripts/turboquant_full_model.py stage \
   --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-v81 \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
   --remote-dir /data/local/tmp/turboquant-phase2-all-w16a16-v81 --force
-python scripts/phase2_performance.py run \
+python experiments/history/phase2/scripts/performance.py run \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
   --phase6-deployment-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81 \
   --adb /mnt/c/adb/adb.exe \
   --measured-runs 3 --decode-steps 8 --force
-python scripts/phase2_performance.py verify \
+python experiments/history/phase2/scripts/performance.py verify \
   --stage-dir /mnt/d/TurboQuant-QNN/stages/tq-full-model-stage-all-w16a16-v81 \
   --phase6-deployment-artifact-dir .phase2_correctness/qwen3-1.7b-all-w16a16-v81
 ```
@@ -1643,7 +1677,7 @@ W16A16 deployment gate가 실패한 상태이므로 결과는 `accuracy_qualifie
 >   ```bash
 >   source ~/git/TurboQuant-QNN/scripts/qnn_env.sh project
 >   cd ~/git/TurboQuant-QNN
->   python scripts/phase2_qnn_check.py --model Qwen/Qwen3-1.7B --local-files-only \
+>   python experiments/history/phase2/scripts/qnn_check.py --model Qwen/Qwen3-1.7B --local-files-only \
 >     --weight-bits 8 --max-tokens 16 --decode-steps 2 --custom-attention
 >   ```
 >   `qnn_env.sh project`가 필요한 이유: 모델 스크립트는 transformers가 있는
@@ -1688,7 +1722,7 @@ adb.exe devices
 
 ```bash
 mkdir -p ~/qnn-work && cd ~/qnn-work
-python ~/git/TurboQuant-QNN/scripts/phase2_export_demo_linear.py --out-dir .
+python ~/git/TurboQuant-QNN/experiments/history/phase2/scripts/export_demo_linear.py --out-dir .
 ```
 
 생성물: `model.onnx`, `x.raw`(테스트 입력), `calib.raw`(보정 입력),
@@ -1700,7 +1734,7 @@ python ~/git/TurboQuant-QNN/scripts/phase2_export_demo_linear.py --out-dir .
 > 분리합니다):
 >
 > ```bash
-> python ~/git/TurboQuant-QNN/scripts/phase2_export_demo_linear.py --out-dir . \
+> python ~/git/TurboQuant-QNN/experiments/history/phase2/scripts/export_demo_linear.py --out-dir . \
 >   --from-model Qwen/Qwen3-1.7B --local-files-only --layer 0 --proj q_proj
 > ```
 

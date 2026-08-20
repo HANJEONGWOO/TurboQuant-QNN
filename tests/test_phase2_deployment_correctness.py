@@ -4,7 +4,7 @@ import copy
 
 import pytest
 
-from turboquant_qnn.phase2.correctness import (
+from turboquant_qnn.runtime.correctness import (
     DEFAULT_THRESHOLDS,
     PHASE6_METRICS_SCHEMA,
     PHASE6_MODES,
@@ -15,13 +15,13 @@ from turboquant_qnn.phase2.correctness import (
     phase6_kv_attention_contract,
     phase6_steps,
 )
-from turboquant_qnn.phase2.deployment_correctness import (
+from turboquant_qnn.runtime.deployment_correctness import (
     DEPLOYMENT_QUALIFICATION_SCOPE,
     build_deployment_qualification,
     host_activation_saturation_is_zero,
     validate_deployment_qualification,
 )
-from turboquant_qnn.phase2.w16a16_emulation import (
+from turboquant_qnn.runtime.w16a16_emulation import (
     HOST_W16A16_METRICS_SCHEMA,
     HOST_W16A16_METRICS_SCOPE,
 )

@@ -9,9 +9,9 @@ import pytest
 import torch
 import torch.nn.functional as functional
 
-import scripts.phase2_chunk128_ppl as chunk_ppl
-import scripts.phase2_full_model as full_model_script
-from turboquant_qnn.phase2.full_model import (
+import scripts.validation.chunk128_ppl as chunk_ppl
+import scripts.runtime.full_model as full_model_script
+from turboquant_qnn.runtime.full_model import (
     DEFAULT_MODEL,
     DEFAULT_MODEL_REVISION,
     EXPECTED_NUM_LAYERS,
@@ -20,7 +20,7 @@ from turboquant_qnn.phase2.full_model import (
     WEIGHT_PROFILE_ALL_W16A16,
     weight_quantization_contract,
 )
-from turboquant_qnn.phase2.w16a16_emulation import (
+from turboquant_qnn.runtime.w16a16_emulation import (
     AffineEncoding,
     LinearGraphEncoding,
     LinearSpec,

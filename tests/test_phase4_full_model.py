@@ -11,21 +11,21 @@ from types import ModuleType
 import numpy as np
 import pytest
 
-import scripts.phase2_full_model as phase2_script
-import scripts.phase4_full_model as phase4_script
+import scripts.runtime.full_model as phase2_script
+import scripts.runtime.htp_adapter as phase4_script
 
-from turboquant_qnn.phase2.full_model import (
+from turboquant_qnn.runtime.full_model import (
     optional_attention_stage_files,
     optional_stage_files,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/phase4_full_model.py"
+SCRIPT = ROOT / "scripts/runtime/htp_adapter.py"
 
 
 def test_phase4_runner_has_independent_attention_dispatch_contract() -> None:
-    source = (ROOT / "device/phase2_full_model.cpp").read_text()
+    source = (ROOT / "device/runtime/turboquant_full_model.cpp").read_text()
     assert 'std::string attention_backend = "cpu"' in source
     assert '"--attention-backend htp requires --attention-adapter-dir"' in source
     assert "tq_decode_attention_htp_prepare" in source
@@ -159,7 +159,7 @@ def test_chunk_ppl_compare_requires_exact_htp_append_for_both_arms() -> None:
 
 
 def test_joint_htp_append_attention_shares_one_custom_op_runtime() -> None:
-    runner = (ROOT / "device/phase2_full_model.cpp").read_text()
+    runner = (ROOT / "device/runtime/turboquant_full_model.cpp").read_text()
     append = (ROOT / "device/tq_kv_append_htp.cpp").read_text()
     attention = (ROOT / "device/tq_decode_attention_htp.cpp").read_text()
     header = (ROOT / "device/turboquant_custom_op_api.h").read_text()
@@ -242,7 +242,7 @@ def test_tq4_profile_k_decode_bucket_includes_sign_and_norm_reconstruction() -> 
     close_qk_bucket = tq4.index("tq_add_ticks(&profile[3], stage_started);")
     assert apply_sign_and_norm < close_k_decode_bucket < qk_dot < close_qk_bucket
     adapter = (ROOT / "device/tq_decode_attention_htp.cpp").read_text()
-    runner = (ROOT / "device/phase2_full_model.cpp").read_text()
+    runner = (ROOT / "device/runtime/turboquant_full_model.cpp").read_text()
     assert "call_profile[8] < component_ticks" in adapter
     assert "profile[8] < component_ticks" in runner
 
@@ -277,7 +277,7 @@ def test_attention_stage_is_complete_or_absent_and_separate_from_append() -> Non
     assert attention.isdisjoint(append - {"libOpPkgExample_v81skel.so"})
     assert "kv_attention/libqnn_tqattn_fp16_decode.so" in attention
     assert "kv_attention/libqnn_tqattn_tq4_prefill_r128.so" in attention
-    assert "kv_attention/phase4_attention_build_receipt.json" in attention
+    assert "kv_attention/attention_build_receipt.json" in attention
 
 
 def _attention_receipt_stage(
@@ -314,7 +314,7 @@ def _attention_receipt_stage(
         },
         "artifact_sha256": artifacts,
     }
-    receipt_path = root / "kv_attention/phase4_attention_build_receipt.json"
+    receipt_path = root / "kv_attention/attention_build_receipt.json"
     receipt_path.write_text(json.dumps(receipt))
     return receipt
 
@@ -879,9 +879,9 @@ def _profile_fixture(
     stage_value = {
         "schema_version": 1,
         "files": {
-            "phase2_full_model": "1" * 64,
+            "turboquant_full_model": "1" * 64,
             "run_device.sh": "2" * 64,
-            "kv_attention/phase4_attention_build_receipt.json": "3" * 64,
+            "kv_attention/attention_build_receipt.json": "3" * 64,
             "kv_attention/libOpPkgExample_arm.so": "4" * 64,
             "kv_attention/libOpPkgExample_v81skel.so": "5" * 64,
             f"kv_attention/libqnn_tqattn_{policy_label}_decode.so": "6" * 64,
@@ -1038,7 +1038,11 @@ def test_profile_parser_requires_tq4_per_layer_slice_registration_count(
             '"adapter_persistent_mem_registrations": 124',
             '"adapter_persistent_mem_registrations": 123',
         ),
-        ("stage", '"phase2_full_model": "111', '"phase2_full_model": "011'),
+        (
+            "stage",
+            '"turboquant_full_model": "111',
+            '"turboquant_full_model": "011',
+        ),
     ),
 )
 def test_profile_parser_fails_closed_on_evidence_or_reconciliation_drift(

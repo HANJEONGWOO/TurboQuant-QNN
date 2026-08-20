@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "turboquant-qnn"
 version = "0.1.0"
-description = "CPU reference implementation for a Qualcomm-oriented TurboQuant KV cache"
+description = "HTP-resident TurboQuant runtime with CPU reference validation for Qualcomm QNN"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.4",
-    # phase2.qnn_executor imports numpy directly rather than relying on torch's copy.
+    # runtime.qnn_executor imports numpy directly rather than relying on torch's copy.
     "numpy>=1.24",
 ]
 

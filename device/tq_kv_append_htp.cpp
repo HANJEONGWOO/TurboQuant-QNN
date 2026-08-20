@@ -9,7 +9,8 @@
 // QnnMemHtp shared-buffer memhandles at the CURRENT_PACKED slot offsets.
 //
 // Contract:
-//   * Validation is delegated to tq_kv_append_validate() in phase2_full_model.cpp,
+//   * Validation is delegated to tq_kv_append_validate() in
+//     runtime/turboquant_full_model.cpp,
 //     which runs EXACTLY the checks tq_kv_append_cpu runs (descriptor, geometry,
 //     element counts, collect_performance, committed position, capacity
 //     overflow, TQ4 transform pointers/signs_count/codebook). One contract, no
@@ -60,7 +61,7 @@
 //     QnnDevice_free -> QnnBackend_free -> QnnLog_free -> dlclose backend.
 //
 // Not thread-safe: the registry is process-local and assumes the single-threaded
-// decode loop of phase2_full_model.
+// decode loop of turboquant_full_model.
 // =============================================================================
 #include "QnnInterface.h"
 #include "QnnBackend.h"
@@ -86,7 +87,7 @@
 #include <new>
 #include <string>
 
-// Shared validation entry point (phase2_full_model.cpp) -- the same checks the
+// Shared validation entry point (runtime/turboquant_full_model.cpp) -- the same checks the
 // CPU kernel performs before it writes anything.
 extern "C" uint32_t tq_kv_append_validate(const TqKvAppendInvocation* invocation);
 

@@ -7,8 +7,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from turboquant_qnn.phase2 import QnnEnv, QnnLinearExecutor
-from turboquant_qnn.phase2.qnn_executor import _safe
+from turboquant_qnn.runtime import QnnEnv, QnnLinearExecutor
+from turboquant_qnn.runtime.qnn_executor import _safe
 
 # The QNN path shells out to the QAIRT toolchain (build + qnn-net-run), which is
 # slow and environment-specific, so it is opt-in.  Set TQ_RUN_QNN=1 to enable.
