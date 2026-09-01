@@ -2063,6 +2063,8 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
                 'DECODER_BACKEND="${12:-cpu}"',
                 'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
+                'EXECUTION_PLAN="${13:-head-layer}"',
+                'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|layer-fused) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
                 'BACKEND_ARGS=""',
                 'if [ "$KV_APPEND_BACKEND" = htp ]; then '
                 'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
@@ -2099,6 +2101,9 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'if [ "$CHUNK_LIMIT" = 1 ]; then '
                 'OUTPUT_TAG="${OUTPUT_TAG}.canary_chunk1"; '
                 'CANARY_ARGS="--chunk-limit 1"; fi',
+                'if [ "$EXECUTION_PLAN" != head-layer ]; then '
+                'PLAN_TAG="$(echo "$EXECUTION_PLAN" | tr - _)"; '
+                'OUTPUT_TAG="${OUTPUT_TAG}.plan_${PLAN_TAG}"; fi',
                 'OUTPUT_DIR="outputs_${OUTPUT_TAG}"',
                 'CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"',
                 'rm -rf "$ROOT/$OUTPUT_DIR"',
@@ -2110,6 +2115,7 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 '--performance "$PERFORMANCE" --kv-capacity "$KV_CAPACITY" '
                 '--cpu-attention-algorithm "$CPU_ATTENTION_ALGORITHM" '
                 '--attention-shadow-reference "$ATTENTION_SHADOW_REFERENCE" '
+                '--decoder-execution-plan "$EXECUTION_PLAN" '
                 '$SHADOW_ARGS $CANARY_ARGS $BACKEND_ARGS $ATTENTION_ARGS $DECODER_ARGS',
                 "",
             )
@@ -2146,6 +2152,8 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
             'DECODER_BACKEND="${12:-cpu}"',
             'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
+            'EXECUTION_PLAN="${13:-head-layer}"',
+            'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|layer-fused) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
             'BACKEND_ARGS=""',
             'if [ "$KV_APPEND_BACKEND" = htp ]; then '
             'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
@@ -2187,6 +2195,10 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'DECODER_ARGS="--decoder-backend htp --decoder-adapter-dir $ROOT/kv_attention"; '
             'OUTPUT_TAG="${OUTPUT_TAG}.htp_decoder"; '
             'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"; fi',
+            'if [ "$EXECUTION_PLAN" != head-layer ]; then '
+            'PLAN_TAG="$(echo "$EXECUTION_PLAN" | tr - _)"; '
+            'OUTPUT_TAG="${OUTPUT_TAG}.plan_${PLAN_TAG}"; '
+            'OUTPUT_DIR="outputs_${OUTPUT_TAG}"; CACHE_PATH="tq_cache_${OUTPUT_TAG}.bin"; fi',
             'rm -rf "$ROOT/$OUTPUT_DIR"',
             'rm -f "$ROOT/$CACHE_PATH"',
             'DECODE_ARGS=""',
@@ -2198,6 +2210,7 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             '--kv-capacity "$KV_CAPACITY" '
             '--cpu-attention-algorithm "$CPU_ATTENTION_ALGORITHM" '
             '--attention-shadow-reference "$ATTENTION_SHADOW_REFERENCE" '
+            '--decoder-execution-plan "$EXECUTION_PLAN" '
             '$SHADOW_ARGS $DECODE_ARGS $BACKEND_ARGS $ATTENTION_ARGS $DECODER_ARGS',
             "",
         )
@@ -2714,6 +2727,62 @@ def _push_stage_files(
         pushed += len(relative_paths)
 
 
+_EXECUTION_PLAN_RE = re.compile(
+    r"^TQ_EXECUTION_PLAN name=(head-head|head-layer|layer-head|layer-layer|layer-fused) "
+    r"kv_encode_granularity=(head|layer) attention_granularity=(head|layer) "
+    r"kv_encode_executes_per_layer=(\d+) "
+    r"(?:kv_encode_op_scope=(single-head|all-head) kv_encode_ops_per_graph=(\d+) )?"
+    r"attention_executes_per_layer=(\d+) "
+    r"(?:fusion=(none|encode-append-attention) )?"
+    r"pid=(\d+)$",
+    re.MULTILINE,
+)
+
+
+def _parse_execution_plan(
+    log: str, requested: str, manifest: Mapping[str, object]
+) -> dict[str, object]:
+    matches = _EXECUTION_PLAN_RE.findall(log)
+    if len(matches) != 1:
+        raise RuntimeError("device log must carry exactly one execution-plan marker")
+    (name, append_granularity, attention_granularity, append_executes,
+     append_op_scope, append_ops_per_graph, attention_executes, fusion,
+     _pid) = matches[0]
+    kv_heads = int(manifest["model"]["num_key_value_heads"])
+    query_heads = int(manifest["model"]["num_attention_heads"])
+    expected = {
+        "name": requested,
+        "kv_encode_granularity": "layer" if requested.startswith("layer-") else "head",
+        "attention_granularity": "head" if requested.endswith("-head") else "layer",
+        "kv_encode_executes_per_layer": 1 if requested.startswith("layer-") else kv_heads * 2,
+        "kv_encode_op_scope": "all-head" if requested.startswith("layer-") else "single-head",
+        "kv_encode_ops_per_graph": 1,
+        "attention_executes_per_layer": query_heads if requested.endswith("-head") else 1,
+        "fusion": "encode-append-attention" if requested == "layer-fused" else "none",
+    }
+    actual: dict[str, object] = {
+        "name": name,
+        "kv_encode_granularity": append_granularity,
+        "attention_granularity": attention_granularity,
+        "kv_encode_executes_per_layer": int(append_executes),
+        "kv_encode_op_scope": append_op_scope or (
+            "all-head" if requested.startswith("layer-") else "single-head"
+        ),
+        "kv_encode_ops_per_graph": (
+            int(append_ops_per_graph) if append_ops_per_graph else 1
+        ),
+        "attention_executes_per_layer": int(attention_executes),
+        # Logs captured before layer-fused was introduced have no fusion
+        # field. Treat that historical spelling as the separate-op plan.
+        "fusion": fusion or "none",
+    }
+    if actual != expected:
+        raise RuntimeError(
+            f"device execution-plan marker differs from request: actual={actual} expected={expected}"
+        )
+    return actual
+
+
 _KV_APPEND_SUMMARY_RE = re.compile(
     r"^KV_APPEND_BACKEND_SUMMARY backend=(cpu|htp) htp_append_calls=(\d+) "
     r"cpu_append_calls=(\d+) cpu_attention_calls=(\d+) "
@@ -2722,6 +2791,7 @@ _KV_APPEND_SUMMARY_RE = re.compile(
     r"adapter_input_copy_bytes=(\d+) kv_output_staging_copies=(\d+) "
     r"adapter_sessions_created=(\d+) adapter_persistent_mem_registrations=(\d+) "
     r"adapter_transient_mem_registrations=(\d+) adapter_rejected_calls=(\d+) "
+    r"(?:granularity=(head|layer|fused|cpu) executes_per_logical_call=(\d+) )?"
     r"host_fallback=0 pid=(\d+)$",
     re.MULTILINE,
 )
@@ -2733,6 +2803,7 @@ def _parse_kv_append_backend_summary(
     expected_backend: str,
     execution: Mapping[str, object],
     manifest: Mapping[str, object],
+    execution_plan: str = "head-layer",
 ) -> dict[str, object]:
     """Fail closed on the runner's KV append backend evidence line.
 
@@ -2748,7 +2819,7 @@ def _parse_kv_append_backend_summary(
     (backend, htp_calls, cpu_calls, cpu_attention_calls, htp_attention_calls,
      executes, input_copies,
      input_copy_bytes, staging, sessions, persistent_regs, transient_regs,
-     rejected, _pid) = matches[0]
+     rejected, granularity, executes_per_call, _pid) = matches[0]
     summary = {
         "backend": backend,
         "htp_append_calls": int(htp_calls),
@@ -2763,6 +2834,17 @@ def _parse_kv_append_backend_summary(
         "adapter_persistent_mem_registrations": int(persistent_regs),
         "adapter_transient_mem_registrations": int(transient_regs),
         "adapter_rejected_calls": int(rejected),
+        "granularity": granularity or (
+            "cpu" if backend == "cpu" else
+            ("fused" if execution_plan == "layer-fused" else
+             ("layer" if execution_plan.startswith("layer-") else "head"))
+        ),
+        "executes_per_logical_call": int(executes_per_call) if executes_per_call else (
+            0 if backend == "cpu" else
+            (0 if execution_plan == "layer-fused" else
+             1 if execution_plan.startswith("layer-") else
+             int(manifest["model"]["num_key_value_heads"]) * 2)
+        ),
         "host_fallback": False,
     }
     if backend != expected_backend:
@@ -2771,14 +2853,20 @@ def _parse_kv_append_backend_summary(
         )
     appends = int(execution["kv_commits"])
     kv_heads = int(manifest["model"]["num_key_value_heads"])
+    layer_append = execution_plan.startswith("layer-")
+    fused = execution_plan == "layer-fused"
     if backend == "htp":
         expected = {
             "htp_append_calls": appends,
             "cpu_append_calls": 0,
-            "adapter_graph_executes": appends * kv_heads * 2,
+            "adapter_graph_executes": (
+                0 if fused else appends * (1 if layer_append else kv_heads * 2)
+            ),
             "kv_output_staging_copies": 0,
             "adapter_sessions_created": 1,
             "adapter_rejected_calls": 0,
+            "granularity": "fused" if fused else ("layer" if layer_append else "head"),
+            "executes_per_logical_call": 0 if fused else (1 if layer_append else kv_heads * 2),
         }
     else:
         expected = {
@@ -2788,6 +2876,8 @@ def _parse_kv_append_backend_summary(
             "kv_output_staging_copies": 0,
             "adapter_sessions_created": 0,
             "adapter_rejected_calls": 0,
+            "granularity": "cpu",
+            "executes_per_logical_call": 0,
         }
     mismatched = {
         key: (summary[key], value)
@@ -2814,6 +2904,7 @@ _ATTENTION_SUMMARY_RE = re.compile(
     r"adapter_output_copy_bytes=(\d+) kv_output_staging_copies=(\d+) "
     r"adapter_sessions_created=(\d+) adapter_persistent_mem_registrations=(\d+) "
     r"adapter_plane_reregistrations=(\d+) adapter_rejected_calls=(\d+) "
+    r"(?:granularity=(head|layer|fused|cpu) executes_per_logical_call=(\d+) )?"
     r"dispatch=(\S+) dense_kv_materialization_bytes=(\d+) "
     r"host_fallback=0 pid=(\d+)$",
     re.MULTILINE,
@@ -2821,7 +2912,9 @@ _ATTENTION_SUMMARY_RE = re.compile(
 
 
 def _parse_attention_backend_summary(
-    log: str, *, expected_backend: str, execution: Mapping[str, object]
+    log: str, *, expected_backend: str, execution: Mapping[str, object],
+    manifest: Mapping[str, object] | None = None,
+    execution_plan: str = "head-layer",
 ) -> dict[str, object]:
     """Independently prove CPU or one-layer/all-head HTP attention dispatch."""
 
@@ -2830,7 +2923,8 @@ def _parse_attention_backend_summary(
         raise RuntimeError("device log must carry exactly one attention backend summary")
     (backend, htp_calls, cpu_calls, executes, input_copies, input_bytes,
      output_copies, output_bytes, staging, sessions, persistent_regs,
-     transient_regs, rejected, dispatch, dense_bytes, _pid) = matches[0]
+     transient_regs, rejected, granularity, executes_per_call, dispatch,
+     dense_bytes, _pid) = matches[0]
     result = {
         "backend": backend,
         "htp_attention_calls": int(htp_calls),
@@ -2845,6 +2939,16 @@ def _parse_attention_backend_summary(
         "adapter_persistent_mem_registrations": int(persistent_regs),
         "adapter_plane_reregistrations": int(transient_regs),
         "adapter_rejected_calls": int(rejected),
+        "granularity": granularity or (
+            "cpu" if backend == "cpu" else
+            ("fused" if execution_plan == "layer-fused" else
+             ("head" if execution_plan.endswith("-head") else "layer"))
+        ),
+        "executes_per_logical_call": int(executes_per_call) if executes_per_call else (
+            0 if backend == "cpu" else
+            ((int(manifest["model"]["num_attention_heads"]) if manifest else 1)
+             if execution_plan.endswith("-head") else 1)
+        ),
         "dispatch": dispatch,
         "dense_kv_materialization_bytes": int(dense_bytes),
         "host_fallback": False,
@@ -2854,15 +2958,32 @@ def _parse_attention_backend_summary(
             f"device ran attention backend {backend!r}, expected {expected_backend!r}"
         )
     calls = int(execution["kv_commits"])
+    head_attention = execution_plan.endswith("-head")
+    fused = execution_plan == "layer-fused"
+    query_heads = (
+        int(manifest["model"]["num_attention_heads"])
+        if manifest is not None
+        else 1
+    )
+    attention_executes_per_call = query_heads if head_attention else 1
     expected = {
         "htp_attention_calls": calls if backend == "htp" else 0,
         "cpu_attention_calls": calls if backend == "cpu" else 0,
-        "adapter_graph_executes": calls if backend == "htp" else 0,
+        "adapter_graph_executes": (
+            calls * attention_executes_per_call if backend == "htp" else 0
+        ),
         "kv_output_staging_copies": 0,
         "adapter_sessions_created": 1 if backend == "htp" else 0,
         "adapter_plane_reregistrations": 0,
         "adapter_rejected_calls": 0,
         "dense_kv_materialization_bytes": 0,
+        "granularity": (
+            ("fused" if fused else ("head" if head_attention else "layer"))
+            if backend == "htp" else "cpu"
+        ),
+        "executes_per_logical_call": (
+            attention_executes_per_call if backend == "htp" else 0
+        ),
     }
     mismatched = {
         key: (result[key], value)
@@ -2876,11 +2997,13 @@ def _parse_attention_backend_summary(
             or result["adapter_output_copies"] != calls
             or result["adapter_output_copy_bytes"] <= 0
             or result["adapter_persistent_mem_registrations"] == 0
-            or result["dispatch"] != "one_layer_all_heads"
+            or result["dispatch"]
+            != ("one_layer_fused_encode_append_attention" if fused else
+                ("one_query_head" if head_attention else "one_layer_all_heads"))
         ):
             mismatched["htp_contract"] = (
                 "invalid",
-                "one-execute persistent-plane with explicit query/context copies",
+                "selected-granularity persistent-plane attention contract",
             )
     else:
         cpu_zero_fields = (
@@ -3286,6 +3409,25 @@ def run_device(args: argparse.Namespace) -> None:
     decoder_backend = str(getattr(args, "decoder_backend", "cpu"))
     if decoder_backend not in ("cpu", "htp"):
         raise ValueError("--decoder-backend must be cpu or htp")
+    decoder_execution_plan = str(
+        getattr(args, "decoder_execution_plan", "head-layer")
+    )
+    if decoder_execution_plan not in (
+        "head-head",
+        "head-layer",
+        "layer-head",
+        "layer-layer",
+        "layer-fused",
+    ):
+        raise ValueError("invalid --decoder-execution-plan")
+    if decoder_execution_plan == "layer-fused" and kv_mode != "tq4-lm-wht":
+        raise ValueError("layer-fused execution currently requires tq4-lm-wht")
+    if decoder_execution_plan != "head-layer" and (
+        kv_append_backend != "htp" or attention_backend != "htp"
+    ):
+        raise ValueError(
+            "non-default --decoder-execution-plan requires HTP append and attention"
+        )
     cpu_attention_algorithm = str(
         getattr(args, "cpu_attention_algorithm", "two-pass")
     )
@@ -3387,6 +3529,10 @@ def run_device(args: argparse.Namespace) -> None:
             output_tag = f"{output_tag}.canary_chunk1"
             remote_output_dir = f"outputs_{output_tag}"
             remote_cache_name = f"tq_cache_{output_tag}.bin"
+        if decoder_execution_plan != "head-layer":
+            output_tag = f"{output_tag}.plan_{decoder_execution_plan.replace('-', '_')}"
+            remote_output_dir = f"outputs_{output_tag}"
+            remote_cache_name = f"tq_cache_{output_tag}.bin"
         script_argument = " " + " ".join(
             shlex.quote(value)
             for value in (
@@ -3406,6 +3552,7 @@ def run_device(args: argparse.Namespace) -> None:
                     else "none"
                 ),
                 decoder_backend,
+                decoder_execution_plan,
             )
         )
         if chunk_limit is None:
@@ -3431,6 +3578,10 @@ def run_device(args: argparse.Namespace) -> None:
         # evidence bound by a CPU-vs-HTP comparison receipt.
         if performance:
             output_tag = f"{output_tag}.profile"
+        if decoder_execution_plan != "head-layer":
+            output_tag = f"{output_tag}.plan_{decoder_execution_plan.replace('-', '_')}"
+            remote_output_dir = f"outputs_{output_tag}"
+            remote_cache_name = f"tq_cache_{output_tag}.bin"
         script_argument = " " + " ".join(
             shlex.quote(value)
             for value in (
@@ -3450,6 +3601,7 @@ def run_device(args: argparse.Namespace) -> None:
                     else "none"
                 ),
                 decoder_backend,
+                decoder_execution_plan,
             )
         )
         log_name = f"device_run.{output_tag}.log"
@@ -3477,6 +3629,9 @@ def run_device(args: argparse.Namespace) -> None:
             else None
         ),
         chunk_limit=chunk_limit,
+    )
+    execution_plan_evidence = _parse_execution_plan(
+        log, decoder_execution_plan, manifest
     )
     pulled = None
     if performance:
@@ -3517,10 +3672,12 @@ def run_device(args: argparse.Namespace) -> None:
             chunk_limit=chunk_limit,
         )
     kv_append_summary = _parse_kv_append_backend_summary(
-        log, expected_backend=kv_append_backend, execution=execution, manifest=manifest
+        log, expected_backend=kv_append_backend, execution=execution,
+        manifest=manifest, execution_plan=decoder_execution_plan
     )
     attention_summary = _parse_attention_backend_summary(
-        log, expected_backend=attention_backend, execution=execution
+        log, expected_backend=attention_backend, execution=execution,
+        manifest=manifest, execution_plan=decoder_execution_plan
     )
     decoder_summary = _parse_decoder_backend_summary(
         log,
@@ -3566,6 +3723,7 @@ def run_device(args: argparse.Namespace) -> None:
         "kv_append_backend": kv_append_summary,
         "attention_backend": attention_summary,
         "decoder_backend": decoder_summary,
+        "decoder_execution_plan": execution_plan_evidence,
         "attention_numerics": attention_numerics,
         "attention_shadow": attention_shadow,
         "device_execution": execution,
@@ -3760,6 +3918,12 @@ def parse_args() -> argparse.Namespace:
             "execute repeated decoder RMSNorm/RoPE/residual/SiLU and all "
             "linear graphs from one HTP-accessible resident workspace"
         ),
+    )
+    run.add_argument(
+        "--decoder-execution-plan",
+        choices=("head-head", "head-layer", "layer-head", "layer-layer", "layer-fused"),
+        default="head-layer",
+        help="KV encode-and-append / attention graph dispatch granularity",
     )
     run.add_argument(
         "--cpu-attention-algorithm",

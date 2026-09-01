@@ -1,0 +1,151 @@
+{
+  "schema_version": 2,
+  "benchmark_id": "qwen3-4b-s26-tq4-allhead-encode-append-dispatch-ablation-20260821",
+  "status": "PASS",
+  "captured_at": "2026-08-21",
+  "extended_at": "2026-08-31",
+  "source": {
+    "git_head": "882c6da6fd9615eb638edf76a98ba73786428afc",
+    "worktree_committed": false,
+    "native_source_set_sha256": "819b3ec43bdaef6a5db87d04ae80e64cd3fd41724e11ea31b4ccf618947bce7f",
+    "runner_sha256": "38d9f0689c41d16dce503eb6ece491e5208f7981a32b6d60895e4bf54b1b5596",
+    "stage_provenance_sha256": "c0f059905a19c1fe126c0b960a96915de517910b8c26a574907c5b0f8477aa17",
+    "allhead_tq4_prefill_r128_model_sha256": "525b4960e7ffc198d1288a46fada4b1ddcae202565b9555d54e25a83f087952f",
+    "head_tq4_prefill_r128_model_sha256": "c72fcde3cf4e17b921ccf061d0b080430eb267a3128b8832a79b091e6648692e",
+    "tq4_attention_prefill_r128_model_sha256": "e96cd9122d1c0b07bab9f7d68598783995fcbe0a183bf765913bfee7b414e896",
+    "layer_fused_single_run": {
+      "runner_sha256": "f054d708b9c9d1b2cc305eca7752b11461496c86d29a0cd59207e37aec81a4c0",
+      "stage_provenance_sha256": "95a39a20f3cc93ef45f52fbe5ae82f76e4884caf1dd9c8f3418ab2e02a635ad8",
+      "fused_tq4_prefill_r128_model_sha256": "6ca3540ceb141222a908bb09446e7277c6ef40afeb0a618f564db1fd7a8b8cb9",
+      "v81_package_sha256": "0df27776d25a8fb999c1184301918d86ff34c02e3875d6dcd0f172a8b5da1835"
+    }
+  },
+  "target": {
+    "device": "Samsung SM-S948N",
+    "device_code": "m3q",
+    "soc_platform": "canoe",
+    "android": "16"
+  },
+  "workload": {
+    "model": "Qwen3-4B",
+    "kv_policy": "tq4-lm-wht",
+    "token_mode": "teacher",
+    "rows": 128,
+    "layers": 36,
+    "query_heads": 32,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "kv_backing": "rpcmem",
+    "decoder_backend": "htp-resident",
+    "trial_policy": {
+      "head-head_through_layer-layer": "3 independent process runs; median",
+      "layer-fused": "1 independent process run; no aggregation"
+    }
+  },
+  "timing_contract": {
+    "decoder_step": "PHASE5_DECODER_STEP duration_ns",
+    "pure_htp_graph_execute": "separate plans: KV_APPEND_BACKEND_TIMING.execute_ns + ATTENTION_BACKEND_TIMING.execute_ns; layer-fused: ATTENTION_BACKEND_TIMING.execute_ns",
+    "pure_htp_scope": "TurboQuant KV Encode-and-Append plus packed Attention only",
+    "canary_cpu_shadow": "mandatory 36-layer correctness oracle; included in decoder_step but excluded from pure_htp_graph_execute"
+  },
+  "plans": {
+    "head-head": {
+      "kv_encode_granularity": "head",
+      "attention_granularity": "head",
+      "kv_encode_ops_per_graph": 1,
+      "kv_encode_graph_executes": 576,
+      "attention_graph_executes": 1152,
+      "trials": [
+        {"decoder_step_s": 189.928523209, "kv_encode_execute_s": 4.981027229, "attention_execute_s": 111.101547667, "pure_htp_graph_execute_s": 116.082574896},
+        {"decoder_step_s": 187.195674148, "kv_encode_execute_s": 4.839288647, "attention_execute_s": 110.996350220, "pure_htp_graph_execute_s": 115.835638867},
+        {"decoder_step_s": 189.001066543, "kv_encode_execute_s": 4.897267799, "attention_execute_s": 111.203618412, "pure_htp_graph_execute_s": 116.100886211}
+      ],
+      "median": {"decoder_step_s": 189.001066543, "pure_htp_graph_execute_s": 116.082574896},
+      "range": {"decoder_step_s": [187.195674148, 189.928523209], "pure_htp_graph_execute_s": [115.835638867, 116.100886211]},
+      "reduction_vs_head_head_pct": {"decoder_step": 0.0, "pure_htp_graph_execute": 0.0}
+    },
+    "head-layer": {
+      "kv_encode_granularity": "head",
+      "attention_granularity": "layer",
+      "kv_encode_ops_per_graph": 1,
+      "kv_encode_graph_executes": 576,
+      "attention_graph_executes": 36,
+      "trials": [
+        {"decoder_step_s": 84.164931479, "kv_encode_execute_s": 4.919926964, "attention_execute_s": 9.333375678, "pure_htp_graph_execute_s": 14.253302642},
+        {"decoder_step_s": 84.528842155, "kv_encode_execute_s": 4.817729782, "attention_execute_s": 9.344454164, "pure_htp_graph_execute_s": 14.162183946},
+        {"decoder_step_s": 83.514252468, "kv_encode_execute_s": 4.875981477, "attention_execute_s": 9.348841770, "pure_htp_graph_execute_s": 14.224823247}
+      ],
+      "median": {"decoder_step_s": 84.164931479, "pure_htp_graph_execute_s": 14.224823247},
+      "range": {"decoder_step_s": [83.514252468, 84.528842155], "pure_htp_graph_execute_s": [14.162183946, 14.253302642]},
+      "reduction_vs_head_head_pct": {"decoder_step": 55.468542, "pure_htp_graph_execute": 87.745944}
+    },
+    "layer-head": {
+      "kv_encode_granularity": "layer",
+      "attention_granularity": "head",
+      "kv_encode_ops_per_graph": 1,
+      "kv_encode_graph_executes": 36,
+      "attention_graph_executes": 1152,
+      "trials": [
+        {"decoder_step_s": 183.264203419, "kv_encode_execute_s": 1.182455154, "attention_execute_s": 111.066060217, "pure_htp_graph_execute_s": 112.248515371},
+        {"decoder_step_s": 184.005342065, "kv_encode_execute_s": 1.214827662, "attention_execute_s": 111.612903404, "pure_htp_graph_execute_s": 112.827731066},
+        {"decoder_step_s": 182.945284409, "kv_encode_execute_s": 1.193868590, "attention_execute_s": 111.421642471, "pure_htp_graph_execute_s": 112.615511061}
+      ],
+      "median": {"decoder_step_s": 183.264203419, "pure_htp_graph_execute_s": 112.615511061},
+      "range": {"decoder_step_s": [182.945284409, 184.005342065], "pure_htp_graph_execute_s": [112.248515371, 112.827731066]},
+      "reduction_vs_head_head_pct": {"decoder_step": 3.035360, "pure_htp_graph_execute": 2.986722}
+    },
+    "layer-layer": {
+      "kv_encode_granularity": "layer",
+      "attention_granularity": "layer",
+      "kv_encode_ops_per_graph": 1,
+      "kv_encode_graph_executes": 36,
+      "attention_graph_executes": 36,
+      "trials": [
+        {"decoder_step_s": 80.154565022, "kv_encode_execute_s": 1.188633539, "attention_execute_s": 9.313024165, "pure_htp_graph_execute_s": 10.501657704},
+        {"decoder_step_s": 82.210117573, "kv_encode_execute_s": 1.196360938, "attention_execute_s": 9.374049996, "pure_htp_graph_execute_s": 10.570410934},
+        {"decoder_step_s": 79.814559970, "kv_encode_execute_s": 1.199009839, "attention_execute_s": 9.427303123, "pure_htp_graph_execute_s": 10.626312962}
+      ],
+      "median": {"decoder_step_s": 80.154565022, "pure_htp_graph_execute_s": 10.570410934},
+      "range": {"decoder_step_s": [79.814559970, 82.210117573], "pure_htp_graph_execute_s": [10.501657704, 10.626312962]},
+      "reduction_vs_head_head_pct": {"decoder_step": 57.590417, "pure_htp_graph_execute": 90.894059}
+    },
+    "layer-fused": {
+      "kv_encode_granularity": "layer",
+      "attention_granularity": "layer",
+      "fusion": "encode-append-attention",
+      "fused_ops_per_graph": 1,
+      "fused_graph_executes": 36,
+      "separate_kv_encode_graph_executes": 0,
+      "attention_adapter_graph_executes": 36,
+      "trials": [
+        {"decoder_step_s": 76.698395075, "kv_encode_execute_s": 0.0, "attention_execute_s": 10.479891717, "fused_execute_s": 10.479891717, "pure_htp_graph_execute_s": 10.479891717}
+      ],
+      "single_run": {"decoder_step_s": 76.698395075, "pure_htp_graph_execute_s": 10.479891717},
+      "reduction_vs_head_head_pct": {"decoder_step": 59.419068, "pure_htp_graph_execute": 90.972037},
+      "reduction_vs_layer_layer_pct": {"decoder_step": 4.311882, "pure_htp_graph_execute": 0.856345}
+    }
+  },
+  "correctness": {
+    "all_13_runs_passed": true,
+    "cpu_fallback_calls": 0,
+    "cpu_attention_shadow_calls_per_run": 36,
+    "argmax_all_runs": 419,
+    "logits_byte_exact_across_plans": true,
+    "logits_sha256": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8",
+    "kv_cache_byte_exact_across_plans": true,
+    "kv_cache_sha256": "2031dd357c87fcd87e1451d6a9a0445198947438935434cb434a82468dafddf6"
+  },
+  "raw_evidence": {
+    "directory": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-allhead-execution-plan-results-20260821",
+    "raw_log_checksums_file_sha256": "5e46c6620916c50633947e3268d5a2507ea30b63448dd0f585e9ec93dc811e21",
+    "remote_output_checksums_file_sha256": "f901a9a63bfa27616fab130dda52e2ae206284e54d43b86e4c8d660cc4a2f56d",
+    "device_identity_file_sha256": "32304ac3ff32a418008e461f73262bb4eed49f689d2c245304f4025359d89de7",
+    "layer_fused_single_run": {
+      "log": ".phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_run.chunk_canary_1.tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_layer_fused.log",
+      "log_sha256": "30d06e8ba9be89b3fcc0e34bc33e846fa70e475d5aa3dbc0c917e830e8499376",
+      "metrics": ".phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_phase5_metrics.chunk_canary_1.tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_layer_fused.json",
+      "metrics_sha256": "af11f89a130028e222f6cd71d11a8615553dd238ed0dd9efd58065c0147deccb",
+      "output_directory": "/mnt/d/TurboQuant-QNN/stages/qwen3-4b-layer-fused-chunk128-outputs-tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_layer_fused"
+    }
+  }
+}

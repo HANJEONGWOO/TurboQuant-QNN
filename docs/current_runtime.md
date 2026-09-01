@@ -45,6 +45,46 @@ Backend-by-backend combinations remain available through explicit flags on the
 canonical command. Earlier milestone harnesses live under
 `experiments/history/`.
 
+## Encode/attention dispatch ablation
+
+`--decoder-execution-plan` selects the encode/attention graph boundaries. The
+first four plans vary the two granularities independently; `layer-fused`
+executes both operations inside one graph and one custom op per layer:
+
+| plan | TurboQuant KV Encode-and-Append | packed Attention |
+|---|---:|---:|
+| `head-head` | 2 × KV-head graph executes/layer | Query-head graph executes/layer |
+| `head-layer` | 2 × KV-head graph executes/layer | 1 all-head graph execute/layer |
+| `layer-head` | 1 all-head op/graph execute/layer | Query-head graph executes/layer |
+| `layer-layer` | 1 all-head op/graph execute/layer | 1 all-head graph execute/layer |
+| `layer-fused` | joint fused TQ4 graph/op per layer | same joint fused graph/op |
+
+All five cases are runtime-selectable without rebuilding the runner:
+
+```text
+--decoder-execution-plan head-head
+--decoder-execution-plan head-layer
+--decoder-execution-plan layer-head
+--decoder-execution-plan layer-layer
+--decoder-execution-plan layer-fused
+```
+
+`layer-fused` currently targets `--kv-mode tq4-lm-wht`; selecting it with
+FP16 or without both HTP append and HTP attention fails closed.
+
+`head-layer` is the compatibility default. “Attention head” always means a
+Query head (32 for Qwen3-4B), while encode-and-append uses KV heads (8, with
+separate K and V graphs). Layer-wise append is one all-head custom op that
+encodes K and V and writes their complete CURRENT_PACKED layer planes directly.
+`layer-fused` calls that encoder and direct-packed online-softmax attention
+inside one QHPI kernel, without a dense KV materialization or an intermediate
+graph dispatch. All five plans retain CURRENT_PACKED, the same
+application-owned allocation, no CPU fallback, and the same logical commit
+boundary. Each run emits `TQ_EXECUTION_PLAN` plus independently checked
+per-backend execute counters, and non-default output names include the plan.
+The current Qwen3-4B TQ4 S26 measurements and interpretation are recorded in
+[`qwen3-4b-tq4-dispatch-ablation-report.md`](qwen3-4b-tq4-dispatch-ablation-report.md).
+
 ## Active source map
 
 ```text
@@ -52,6 +92,10 @@ device/runtime/turboquant_full_model.cpp  integrated runner implementation
 device/tq_kv_append_htp.cpp               HTP CURRENT_PACKED append adapter
 device/tq_decode_attention_htp.cpp        HTP packed-attention adapter
 device/tq_decode_attention_fused_op.cpp   fused attention custom op
+device/tq_kv_encode_append_allhead_op.cpp       one-op all-head encode/append kernel
+device/tq_htp_kv_encode_append_allhead_model.cpp  one-node layer append graph
+device/tq_encode_append_attention_fused_op.cpp    fused TQ4 encode/append/attention op
+device/tq_htp_encode_append_attention_model.cpp  one-node fused layer graph
 device/tq_decoder_resident_htp.cpp        resident decoder adapter/workspace
 device/tq_decoder_resident_op.cpp         resident decoder custom ops
 device/tq_htp_decoder_resident_model.cpp  decoder glue graph models

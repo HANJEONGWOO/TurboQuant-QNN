@@ -1369,6 +1369,11 @@ extern "C" uint32_t tq_kv_append_htp_configure(const char*, const char*,
                                                const char*);
 extern "C" uint32_t tq_kv_append_htp_prepare(uint64_t, uint32_t, uint32_t,
                                              uint32_t, char*, uint64_t);
+extern "C" uint32_t tq_kv_append_htp_set_granularity(uint32_t);
+extern "C" uint32_t tq_kv_append_htp_configure_layer_models(
+    const char*, const char*, const char*, const char*);
+extern "C" uint32_t tq_kv_append_htp_prepare_layer(
+    uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, char*, uint64_t);
 extern "C" uint32_t tq_kv_append_htp_borrow_runtime(
     uint64_t, const void**, void**, void**, char*, uint64_t);
 extern "C" uint32_t tq_kv_append_htp_release_runtime(
@@ -3749,6 +3754,9 @@ struct RunnerOptions {
   // schedule.  "plan" preserves historical Phase-2/3 TQ4 allocation sizes;
   // "active" uses only tokens that this run can address.
   std::string kv_capacity = "plan";
+  // Orthogonal graph-dispatch ablation.  The historical implementation is
+  // head-wise encode-and-append plus layer-wise all-head attention.
+  std::string decoder_execution_plan = "head-layer";
 };
 
 size_t parse_size_option(const std::string& text, const std::string& name) {
@@ -3858,6 +3866,8 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (args.count("kv-store") != 0) result.kv_store = args.at("kv-store");
   if (args.count("kv-capacity") != 0)
     result.kv_capacity = args.at("kv-capacity");
+  if (args.count("decoder-execution-plan") != 0)
+    result.decoder_execution_plan = args.at("decoder-execution-plan");
   if (result.kv_mode != "fp16" && result.kv_mode != "tq4-lm-wht") {
     fail("--kv-mode must be fp16 or tq4-lm-wht");
   }
@@ -3884,6 +3894,25 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   }
   if (result.kv_capacity != "plan" && result.kv_capacity != "active") {
     fail("--kv-capacity must be plan or active");
+  }
+  if (result.decoder_execution_plan != "head-head" &&
+      result.decoder_execution_plan != "head-layer" &&
+      result.decoder_execution_plan != "layer-head" &&
+      result.decoder_execution_plan != "layer-layer" &&
+      result.decoder_execution_plan != "layer-fused") {
+    fail("--decoder-execution-plan must be head-head, head-layer, "
+         "layer-head, layer-layer or layer-fused");
+  }
+  if (result.decoder_execution_plan == "layer-fused" &&
+      result.kv_mode != "tq4-lm-wht") {
+    fail("--decoder-execution-plan layer-fused currently requires "
+         "--kv-mode tq4-lm-wht");
+  }
+  if (result.decoder_execution_plan != "head-layer" &&
+      (result.kv_append_backend != "htp" ||
+       result.attention_backend != "htp")) {
+    fail("non-default --decoder-execution-plan requires HTP append and HTP "
+         "attention");
   }
   if (result.kv_append_backend == "htp" && result.kv_append_adapter_dir.empty()) {
     fail("--kv-append-backend htp requires --kv-append-adapter-dir");
@@ -4340,6 +4369,30 @@ class FullModelRunner {
     // shuts attention/append down before releasing rpcmem.
     std::unique_ptr<KvCacheStore> cache = make_cache();
     kv_durable_sync_ = cache->durable_sync();
+    // Historical evidence spelling retained for receipt compatibility:
+    // dispatch=one_layer_all_heads.  The runtime marker below generalizes it.
+    const bool layer_append =
+        options_.decoder_execution_plan.rfind("layer-", 0) == 0;
+    const bool fused_ea_attention =
+        options_.decoder_execution_plan == "layer-fused";
+    const bool head_attention =
+        options_.decoder_execution_plan.size() >= 5 &&
+        options_.decoder_execution_plan.compare(
+            options_.decoder_execution_plan.size() - 5, 5, "-head") == 0;
+    std::cout << "TQ_EXECUTION_PLAN name="
+              << options_.decoder_execution_plan
+              << " kv_encode_granularity=" << (layer_append ? "layer" : "head")
+              << " attention_granularity=" << (head_attention ? "head" : "layer")
+              << " kv_encode_executes_per_layer="
+              << (layer_append ? 1 : config_.kv_heads * 2)
+              << " kv_encode_op_scope="
+              << (layer_append ? "all-head" : "single-head")
+              << " kv_encode_ops_per_graph=1"
+              << " attention_executes_per_layer="
+              << (head_attention ? config_.query_heads : 1)
+              << " fusion="
+              << (fused_ea_attention ? "encode-append-attention" : "none")
+              << " pid=" << getpid() << '\n';
 #ifdef TQ_WITH_HTP_APPEND
     HtpAppendAdapterGuard adapter_guard;
     if (options_.kv_append_backend == "htp") {
@@ -4387,6 +4440,30 @@ class FullModelRunner {
               tq4_prefill.c_str()) != TQ_STATUS_OK) {
         fail("HTP KV append adapter configuration failed");
       }
+      if (layer_append) {
+        const std::string& layer_dir = options_.attention_adapter_dir;
+        const std::string layer_fp16_decode =
+            layer_dir + "/libqnn_tqea_layer_fp16_decode.so";
+        const std::string layer_fp16_prefill =
+            layer_dir + "/libqnn_tqea_layer_fp16_prefill_r" + prefill_rows +
+            ".so";
+        const std::string layer_tq4_decode =
+            layer_dir + "/libqnn_tqea_layer_tq4_decode.so";
+        const std::string layer_tq4_prefill =
+            layer_dir + "/libqnn_tqea_layer_tq4_prefill_r" + prefill_rows +
+            ".so";
+        if (tq_kv_append_htp_configure_layer_models(
+                layer_fp16_decode.c_str(), layer_fp16_prefill.c_str(),
+                layer_tq4_decode.c_str(), layer_tq4_prefill.c_str()) !=
+            TQ_STATUS_OK) {
+          fail("HTP layer KV append model configuration failed");
+        }
+      }
+      if (tq_kv_append_htp_set_granularity(
+              layer_append ? TQ_EXECUTION_GRANULARITY_LAYER
+                           : TQ_EXECUTION_GRANULARITY_HEAD) != TQ_STATUS_OK) {
+        fail("HTP KV append granularity configuration failed");
+      }
       adapter_guard.active = true;
       tq_kv_append_htp_reset_counters();
       std::cout << "KV_APPEND_ADAPTER_READY backend=htp adapter_dir="
@@ -4420,12 +4497,19 @@ class FullModelRunner {
         fail("HTP attention adapter configuration failed: " +
              std::string(configure_error.data()));
       }
+      if (tq_decode_attention_htp_set_granularity(
+              head_attention ? TQ_EXECUTION_GRANULARITY_HEAD
+                             : TQ_EXECUTION_GRANULARITY_LAYER) != TQ_STATUS_OK) {
+        fail("HTP attention granularity configuration failed");
+      }
       attention_adapter_guard.active = true;
       tq_decode_attention_htp_reset_counters();
       std::cout << "ATTENTION_ADAPTER_READY backend=htp adapter_dir="
                 << adapter_dir << " v81_package=libOpPkgExample_v81skel.so"
                 << " runtime=owned"
-                << " dispatch=one_layer_all_heads kv_access=direct_packed_tiles"
+                << " dispatch="
+                << (head_attention ? "one_query_head" : "one_layer_all_heads")
+                << " kv_access=direct_packed_tiles"
                 << " softmax=online pid=" << getpid() << '\n';
     }
 #endif  // TQ_WITH_HTP_ATTENTION
@@ -4459,11 +4543,18 @@ class FullModelRunner {
       for (const size_t rows : prepare_rows) {
         if (rows == 0) fail("HTP KV append preparation got an empty row shape");
         std::array<char, 512> prepare_error{};
-        const uint32_t prepare_status = tq_kv_append_htp_prepare(
-            prepare_buffer.allocation_identity, prepare_buffer.encoding,
-            static_cast<uint32_t>(rows),
-            static_cast<uint32_t>(config_.head_dim), prepare_error.data(),
-            prepare_error.size());
+        const uint32_t prepare_status = layer_append
+            ? tq_kv_append_htp_prepare_layer(
+                  prepare_buffer.allocation_identity, prepare_buffer.encoding,
+                  static_cast<uint32_t>(rows),
+                  static_cast<uint32_t>(config_.kv_heads),
+                  static_cast<uint32_t>(config_.head_dim),
+                  prepare_error.data(), prepare_error.size())
+            : tq_kv_append_htp_prepare(
+                  prepare_buffer.allocation_identity, prepare_buffer.encoding,
+                  static_cast<uint32_t>(rows),
+                  static_cast<uint32_t>(config_.head_dim),
+                  prepare_error.data(), prepare_error.size());
         if (prepare_status != TQ_STATUS_OK) {
           fail("HTP KV append adapter preparation failed (rows=" +
                std::to_string(rows) + "): " + std::string(prepare_error.data()));
@@ -4518,6 +4609,24 @@ class FullModelRunner {
           fail("shared HTP attention adapter configuration failed: " +
                std::string(configure_error.data()));
         }
+        if (fused_ea_attention) {
+          const std::string fused_tq4_decode =
+              attention_dir + "/libqnn_tqea_attention_tq4_decode.so";
+          const std::string fused_tq4_prefill =
+              attention_dir + "/libqnn_tqea_attention_tq4_prefill_r" +
+              prefill_rows + ".so";
+          if (tq_decode_attention_htp_configure_fused_tq4(
+                  fused_tq4_decode.c_str(), fused_tq4_prefill.c_str()) !=
+              TQ_STATUS_OK) {
+            fail("shared fused Encode-Append-Attention model "
+                 "configuration failed");
+          }
+        }
+        if (tq_decode_attention_htp_set_granularity(
+                head_attention ? TQ_EXECUTION_GRANULARITY_HEAD
+                               : TQ_EXECUTION_GRANULARITY_LAYER) != TQ_STATUS_OK) {
+          fail("shared HTP attention granularity configuration failed");
+        }
         // configure_shared() adopted the lease and releases it only after all
         // attention contexts/memhandles are destroyed during shutdown.
         runtime_lease_guard.active = false;
@@ -4527,7 +4636,11 @@ class FullModelRunner {
                   << attention_dir
                   << " v81_package=libOpPkgExample_v81skel.so"
                   << " runtime=shared_append"
-                  << " dispatch=one_layer_all_heads"
+                  << " dispatch="
+                  << (fused_ea_attention
+                          ? "one_layer_fused_encode_append_attention"
+                          : head_attention ? "one_query_head"
+                                           : "one_layer_all_heads")
                   << " kv_access=direct_packed_tiles softmax=online pid="
                   << getpid() << '\n';
       }
@@ -4947,12 +5060,21 @@ class FullModelRunner {
                                 &adapter_staging, &adapter_persistent_regs,
                                 &adapter_transient_regs, &adapter_rejected);
       tq_kv_append_htp_sessions(&adapter_sessions);
+      const uint64_t append_executes_per_call =
+          fused_ea_attention
+              ? UINT64_C(0)
+              : layer_append
+              ? UINT64_C(1)
+              : checked_mul_u64(static_cast<uint64_t>(config_.kv_heads),
+                                UINT64_C(2),
+                                "adapter executes per append");
+      const uint64_t adapter_append_calls_expected =
+          fused_ea_attention ? UINT64_C(0)
+                             : kv_append_stats_.htp_append_calls;
       const uint64_t expected_executes_htp = checked_mul_u64(
-          kv_append_stats_.htp_append_calls,
-          checked_mul_u64(static_cast<uint64_t>(config_.kv_heads), UINT64_C(2),
-                          "adapter executes per append"),
+          adapter_append_calls_expected, append_executes_per_call,
           "expected adapter graph executes");
-      if (adapter_calls != kv_append_stats_.htp_append_calls ||
+      if (adapter_calls != adapter_append_calls_expected ||
           adapter_executes != expected_executes_htp || adapter_staging != 0 ||
           adapter_rejected != 0 || adapter_sessions != 1) {
         fail("HTP KV append adapter counters do not match the executed schedule");
@@ -4976,6 +5098,10 @@ class FullModelRunner {
                 << " adapter_transient_mem_registrations="
                 << adapter_transient_regs
                 << " adapter_rejected_calls=" << adapter_rejected
+                << " granularity="
+                << (fused_ea_attention ? "fused" :
+                    layer_append ? "layer" : "head")
+                << " executes_per_logical_call=" << append_executes_per_call
                 << " host_fallback=0 pid=" << getpid() << '\n';
       std::cout << "KV_APPEND_BACKEND_TIMING backend=htp"
                 << " execute_ns=" << adapter_execute_ns
@@ -4998,6 +5124,7 @@ class FullModelRunner {
                 << " adapter_persistent_mem_registrations=0"
                 << " adapter_transient_mem_registrations=0"
                 << " adapter_rejected_calls=0"
+                << " granularity=cpu executes_per_logical_call=0"
                 << " host_fallback=0 pid=" << getpid() << '\n';
     }
     if (options_.attention_backend == "htp") {
@@ -5018,8 +5145,14 @@ class FullModelRunner {
           &adapter_persistent_regs, &adapter_transient_regs,
           &adapter_rejected);
       tq_decode_attention_htp_sessions(&adapter_sessions);
+      const uint64_t attention_executes_per_call =
+          head_attention ? static_cast<uint64_t>(config_.query_heads)
+                         : UINT64_C(1);
+      const uint64_t expected_attention_executes = checked_mul_u64(
+          kv_append_stats_.htp_attention_calls, attention_executes_per_call,
+          "expected attention graph executes");
       if (adapter_calls != kv_append_stats_.htp_attention_calls ||
-          adapter_executes != kv_append_stats_.htp_attention_calls ||
+          adapter_executes != expected_attention_executes ||
           adapter_output_copies != kv_append_stats_.htp_attention_calls ||
           adapter_input_copies < kv_append_stats_.htp_attention_calls ||
           adapter_input_copy_bytes == 0 || adapter_output_copy_bytes == 0 ||
@@ -5068,7 +5201,16 @@ class FullModelRunner {
                 << " adapter_plane_reregistrations="
                 << adapter_transient_regs
                 << " adapter_rejected_calls=" << adapter_rejected
-                << " dispatch=one_layer_all_heads"
+                << " granularity="
+                << (fused_ea_attention ? "fused" :
+                    head_attention ? "head" : "layer")
+                << " executes_per_logical_call="
+                << attention_executes_per_call
+                << " dispatch="
+                << (fused_ea_attention
+                        ? "one_layer_fused_encode_append_attention"
+                        : head_attention ? "one_query_head"
+                                         : "one_layer_all_heads")
                 << " dense_kv_materialization_bytes=0"
                 << " host_fallback=0 pid=" << getpid() << '\n';
       std::cout << "ATTENTION_NUMERICS backend=htp algorithm=packed-online"
@@ -5195,6 +5337,7 @@ class FullModelRunner {
                 << " adapter_persistent_mem_registrations=0"
                 << " adapter_plane_reregistrations=0"
                 << " adapter_rejected_calls=0"
+                << " granularity=cpu executes_per_logical_call=0"
                 << " dispatch=cpu_reference dense_kv_materialization_bytes=0"
                 << " host_fallback=0 pid=" << getpid() << '\n';
       std::cout << "ATTENTION_NUMERICS backend=cpu algorithm="
@@ -5623,17 +5766,9 @@ class FullModelRunner {
       append.metrics = &append_metrics;
       append.error_message = append_error.data();
       append.error_message_bytes = append_error.size();
-      const uint32_t append_status = tq_kv_append_htp(&append);
-      ++kv_append_stats_.htp_append_calls;
-      if (append_status != TQ_STATUS_OK) {
-        fail("resident decoder HTP KV append failed: " +
-             std::string(append_error.data()));
-      }
-      if (tq_kv_layer_metadata(kv_buffer)[layer].committed_tokens !=
-          position_u32) {
-        fail("resident decoder append modified committed metadata");
-      }
-
+      uint32_t append_status = options_.decoder_execution_plan == "layer-fused"
+                                   ? TQ_STATUS_OK
+                                   : TQ_STATUS_EXECUTION_ERROR;
       TqDecodeAttentionMetrics decode_metrics{};
       std::array<char, 512> attention_error{};
       TqDecodeAttentionInvocation attention{};
@@ -5656,11 +5791,28 @@ class FullModelRunner {
       attention.metrics = &decode_metrics;
       attention.error_message = attention_error.data();
       attention.error_message_bytes = attention_error.size();
-      const uint32_t attention_status = tq_decode_attention_htp(&attention);
+      uint32_t attention_status = TQ_STATUS_EXECUTION_ERROR;
+      if (options_.decoder_execution_plan == "layer-fused") {
+        attention_status = tq_encode_append_attention_htp(&append, &attention);
+        ++kv_append_stats_.htp_append_calls;
+      } else {
+        append_status = tq_kv_append_htp(&append);
+        ++kv_append_stats_.htp_append_calls;
+        if (append_status != TQ_STATUS_OK) {
+          fail("resident decoder HTP KV append failed: " +
+               std::string(append_error.data()));
+        }
+        if (tq_kv_layer_metadata(kv_buffer)[layer].committed_tokens !=
+            position_u32) {
+          fail("resident decoder append modified committed metadata");
+        }
+        attention_status = tq_decode_attention_htp(&attention);
+      }
       ++kv_append_stats_.htp_attention_calls;
       if (attention_status != TQ_STATUS_OK) {
-        fail("resident decoder HTP attention failed: " +
-             std::string(attention_error.data()));
+        fail("resident decoder HTP Encode-Append/Attention failed: " +
+             std::string(attention_error.data()) + " " +
+             std::string(append_error.data()));
       }
       if (tq_kv_layer_metadata(kv_buffer)[layer].committed_tokens !=
           position_u32) {
@@ -5977,8 +6129,13 @@ class FullModelRunner {
       append_invocation.metrics = &append_metrics;
       append_invocation.error_message = append_error.data();
       append_invocation.error_message_bytes = append_error.size();
-      uint32_t append_status = TQ_STATUS_EXECUTION_ERROR;
-      if (options_.kv_append_backend == "htp") {
+      uint32_t append_status = options_.decoder_execution_plan == "layer-fused"
+                                   ? TQ_STATUS_OK
+                                   : TQ_STATUS_EXECUTION_ERROR;
+      if (options_.decoder_execution_plan == "layer-fused") {
+        // The single fused call is issued after the matching attention
+        // invocation has been assembled below.
+      } else if (options_.kv_append_backend == "htp") {
 #ifdef TQ_WITH_HTP_APPEND
         append_status = tq_kv_append_htp(&append_invocation);
         ++kv_append_stats_.htp_append_calls;
@@ -6026,7 +6183,13 @@ class FullModelRunner {
       uint32_t attention_status = TQ_STATUS_EXECUTION_ERROR;
       if (options_.attention_backend == "htp") {
 #ifdef TQ_WITH_HTP_ATTENTION
-        attention_status = tq_decode_attention_htp(&attention_invocation);
+        if (options_.decoder_execution_plan == "layer-fused") {
+          attention_status = tq_encode_append_attention_htp(
+              &append_invocation, &attention_invocation);
+          ++kv_append_stats_.htp_append_calls;
+        } else {
+          attention_status = tq_decode_attention_htp(&attention_invocation);
+        }
         ++kv_append_stats_.htp_attention_calls;
 #else
         fail("HTP attention requested from a build without the adapter");
@@ -6400,6 +6563,7 @@ void usage() {
                "[--kv-append-adapter-dir DIR] "
                "[--attention-backend cpu|htp] "
                "[--attention-adapter-dir DIR] "
+               "[--decoder-execution-plan head-head|head-layer|layer-head|layer-layer|layer-fused] "
                "[--decoder-backend cpu|htp] "
                "[--decoder-adapter-dir DIR] "
                "[--cpu-attention-algorithm two-pass|packed-online] "
@@ -6704,7 +6868,7 @@ int main(int argc, char** argv) {
         "attention-adapter-dir", "decoder-backend", "decoder-adapter-dir",
         "cpu-attention-algorithm",
         "attention-shadow-reference", "attention-shadow-sequences",
-        "kv-store", "kv-capacity"};
+        "kv-store", "kv-capacity", "decoder-execution-plan"};
     for (const auto& argument : args) {
       if (allowed.find(argument.first) == allowed.end()) {
         fail("unknown CLI argument --" + argument.first);

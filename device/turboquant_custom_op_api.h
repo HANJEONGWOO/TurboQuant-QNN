@@ -291,6 +291,15 @@ uint32_t tq_decode_attention_packed_online_cpu(
 uint32_t tq_decode_attention_htp(
     const TqDecodeAttentionInvocation* invocation);
 
+// Dispatch granularity is an execution-plan property, not a KV-layout ABI
+// property.  HEAD invokes the primitive once per logical head; LAYER invokes
+// one graph containing every head primitive.  The CURRENT_PACKED descriptor
+// and logical append/attention contracts remain identical in both modes.
+enum TqExecutionGranularity {
+  TQ_EXECUTION_GRANULARITY_HEAD = 0,
+  TQ_EXECUTION_GRANULARITY_LAYER = 1
+};
+
 // Shared validation-only entry point used by the CPU kernel and HTP adapter.
 // It performs no KV read and writes neither context nor sequence metadata.
 uint32_t tq_decode_attention_validate(
@@ -316,6 +325,12 @@ uint32_t tq_decode_attention_htp_configure_shared(
     const char* fp16_r1, const char* fp16_prefill, const char* tq4_r1,
     const char* tq4_prefill, char* error_message,
     uint64_t error_message_bytes);
+uint32_t tq_decode_attention_htp_set_granularity(uint32_t granularity);
+// Select the one-graph/one-op TQ4 Encode-and-Append + Attention execution
+// plan. This is process-local execution policy; it does not change the frozen
+// CURRENT_PACKED allocation ABI. It must be configured before prepare().
+uint32_t tq_decode_attention_htp_configure_fused_tq4(
+    const char* tq4_r1, const char* tq4_prefill);
 uint32_t tq_decode_attention_htp_prepare(
     const TqKvBufferDescriptor* buffer, uint32_t query_heads,
     const uint32_t* row_shapes, uint32_t row_shape_count,
@@ -344,6 +359,13 @@ uint32_t tq_decode_attention_htp_sequence_bucket(
     uint64_t* execute_ns, uint64_t* total_ns, uint64_t profile[9]);
 void tq_decode_attention_htp_reset_counters(void);
 void tq_decode_attention_htp_shutdown(void);
+
+// Layer-fused execution validates both legacy invocations, writes only the
+// uncommitted CURRENT_PACKED slots, produces context, and leaves the logical
+// sequence commit to the application exactly as the separate calls do.
+uint32_t tq_encode_append_attention_htp(
+    const TqKvAppendInvocation* append,
+    const TqDecodeAttentionInvocation* attention);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -299,7 +299,7 @@ uint32_t tqDecodeAttentionFp16Impl(
     QHPI_RuntimeHandle* runtime, uint32_t num_outputs, QHPI_Tensor** outputs,
     uint32_t num_inputs, const QHPI_Tensor* const* inputs) {
   static_cast<void>(runtime);
-  if (num_inputs != 6 || num_outputs != (TQ_ATTN_PROFILE ? 2u : 1u)) return 1;
+  if (num_inputs != 7 || num_outputs != (TQ_ATTN_PROFILE ? 2u : 1u)) return 1;
   const float* query = static_cast<const float*>(qhpi_tensor_raw_data(inputs[0]));
   const Float16* packed_k =
       static_cast<const Float16*>(qhpi_tensor_raw_data(inputs[1]));
@@ -326,8 +326,18 @@ uint32_t tqDecodeAttentionFp16Impl(
       static_cast<uint32_t>(qhpi_tensor_shape(inputs[1]).dims[3]) != head_dim) {
     return 1;
   }
+  int32_t query_head_selector = -1;
+  if (!tq_scalar(inputs[6], &query_head_selector) ||
+      query_head_selector < -1 ||
+      query_head_selector >= static_cast<int32_t>(query_heads)) {
+    return 1;
+  }
   const uint32_t groups = query_heads / kv_heads;
   if (groups > TQ_ATTN_MAX_GQA_GROUP) return 1;
+  const uint32_t group_begin = query_head_selector < 0
+                                   ? 0u
+                                   : static_cast<uint32_t>(query_head_selector) % groups;
+  const uint32_t group_end = query_head_selector < 0 ? groups : group_begin + 1;
   const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
   const size_t head_stride = static_cast<size_t>(max_tokens) * head_dim;
 #if TQ_ATTN_PROFILE
@@ -345,6 +355,10 @@ uint32_t tqDecodeAttentionFp16Impl(
   // order; online-softmax and PV therefore retain the scalar oracle schedule.
   for (uint32_t kv_head = slice; kv_head < kv_heads;
        kv_head += num_slices) {
+    if (query_head_selector >= 0 &&
+        kv_head != static_cast<uint32_t>(query_head_selector) / groups) {
+      continue;
+    }
     for (uint32_t row_base = 0; row_base < rows;
          row_base += TQ_ATTN_ROW_BLOCK) {
       const uint32_t block_rows =
@@ -357,7 +371,7 @@ uint32_t tqDecodeAttentionFp16Impl(
 
       for (uint32_t block_row = 0; block_row < block_rows; ++block_row) {
         const uint32_t row = row_base + block_row;
-        for (uint32_t group = 0; group < groups; ++group) {
+        for (uint32_t group = group_begin; group < group_end; ++group) {
           const uint32_t query_head = kv_head * groups + group;
           float* out = context +
               (static_cast<size_t>(row) * query_heads + query_head) * head_dim;
@@ -396,7 +410,7 @@ uint32_t tqDecodeAttentionFp16Impl(
             const uint32_t row = row_base + block_row;
             const uint32_t allowed = query_position + row + 1;
             if (token >= allowed) continue;
-            for (uint32_t group = 0; group < groups; ++group) {
+            for (uint32_t group = group_begin; group < group_end; ++group) {
               const uint32_t query_head = kv_head * groups + group;
               const float* q = query +
                   (static_cast<size_t>(row) * query_heads + query_head) *
@@ -412,7 +426,7 @@ uint32_t tqDecodeAttentionFp16Impl(
             const uint32_t row = row_base + block_row;
             const uint32_t allowed = query_position + row + 1;
             if (token >= allowed) continue;
-            for (uint32_t group = 0; group < groups; ++group) {
+            for (uint32_t group = group_begin; group < group_end; ++group) {
               weights[block_row][group] = tq_online_weights(
                   scores[block_row][group], &running_max[block_row][group],
                   &running_sum[block_row][group]);
@@ -433,7 +447,7 @@ uint32_t tqDecodeAttentionFp16Impl(
             const uint32_t row = row_base + block_row;
             const uint32_t allowed = query_position + row + 1;
             if (token >= allowed) continue;
-            for (uint32_t group = 0; group < groups; ++group) {
+            for (uint32_t group = group_begin; group < group_end; ++group) {
               const uint32_t query_head = kv_head * groups + group;
               float* out = context +
                   (static_cast<size_t>(row) * query_heads + query_head) *
@@ -448,7 +462,7 @@ uint32_t tqDecodeAttentionFp16Impl(
       }
       for (uint32_t block_row = 0; block_row < block_rows; ++block_row) {
         const uint32_t row = row_base + block_row;
-        for (uint32_t group = 0; group < groups; ++group) {
+        for (uint32_t group = group_begin; group < group_end; ++group) {
           const float sum = running_sum[block_row][group];
           if (!std::isfinite(sum) || sum <= 0.0f) return 2;
           const uint32_t query_head = kv_head * groups + group;
@@ -475,7 +489,7 @@ uint32_t tqDecodeAttentionTq4Impl(
     QHPI_RuntimeHandle* runtime, uint32_t num_outputs, QHPI_Tensor** outputs,
     uint32_t num_inputs, const QHPI_Tensor* const* inputs) {
   static_cast<void>(runtime);
-  if (num_inputs != 14 || num_outputs != (TQ_ATTN_PROFILE ? 2u : 1u)) return 1;
+  if (num_inputs != 15 || num_outputs != (TQ_ATTN_PROFILE ? 2u : 1u)) return 1;
   const float* query = static_cast<const float*>(qhpi_tensor_raw_data(inputs[0]));
   const uint8_t* packed_k =
       static_cast<const uint8_t*>(qhpi_tensor_raw_data(inputs[1]));
@@ -519,6 +533,12 @@ uint32_t tqDecodeAttentionTq4Impl(
       packed_bytes * 2 != head_dim) {
     return 1;
   }
+  int32_t query_head_selector = -1;
+  if (!tq_scalar(inputs[14], &query_head_selector) ||
+      query_head_selector < -1 ||
+      query_head_selector >= static_cast<int32_t>(query_heads)) {
+    return 1;
+  }
   uint32_t norm_layers = 0, norm_heads = 0, norm_tokens = 0, norm_channels = 0;
   uint32_t vnorm_layers = 0, vnorm_heads = 0, vnorm_tokens = 0, vnorm_channels = 0;
   if (!tq_shape4(inputs[3], &norm_layers, &norm_heads, &norm_tokens,
@@ -533,6 +553,10 @@ uint32_t tqDecodeAttentionTq4Impl(
   }
   const uint32_t groups = query_heads / kv_heads;
   if (groups > TQ_ATTN_MAX_GQA_GROUP) return 1;
+  const uint32_t group_begin = query_head_selector < 0
+                                   ? 0u
+                                   : static_cast<uint32_t>(query_head_selector) % groups;
+  const uint32_t group_end = query_head_selector < 0 ? groups : group_begin + 1;
   const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
   const size_t packed_head_stride = static_cast<size_t>(max_tokens) * packed_bytes;
   const size_t norm_head_stride = max_tokens;
@@ -555,6 +579,10 @@ uint32_t tqDecodeAttentionTq4Impl(
   // state live on the stack (there is no sequence-length scratch cache).
   for (uint32_t kv_head = slice; kv_head < kv_heads;
        kv_head += num_slices) {
+    if (query_head_selector >= 0 &&
+        kv_head != static_cast<uint32_t>(query_head_selector) / groups) {
+      continue;
+    }
     for (uint32_t row_base = 0; row_base < rows;
          row_base += TQ_ATTN_ROW_BLOCK) {
       const uint32_t block_rows =
@@ -567,7 +595,7 @@ uint32_t tqDecodeAttentionTq4Impl(
 
       for (uint32_t block_row = 0; block_row < block_rows; ++block_row) {
         const uint32_t row = row_base + block_row;
-        for (uint32_t group = 0; group < groups; ++group) {
+        for (uint32_t group = group_begin; group < group_end; ++group) {
           const uint32_t query_head = kv_head * groups + group;
           float* out = context +
               (static_cast<size_t>(row) * query_heads + query_head) * head_dim;
@@ -620,7 +648,7 @@ uint32_t tqDecodeAttentionTq4Impl(
             const uint32_t row = row_base + block_row;
             const uint32_t allowed = query_position + row + 1;
             if (token >= allowed) continue;
-            for (uint32_t group = 0; group < groups; ++group) {
+            for (uint32_t group = group_begin; group < group_end; ++group) {
               const uint32_t query_head = kv_head * groups + group;
               const float* q = query +
                   (static_cast<size_t>(row) * query_heads + query_head) *
@@ -636,7 +664,7 @@ uint32_t tqDecodeAttentionTq4Impl(
             const uint32_t row = row_base + block_row;
             const uint32_t allowed = query_position + row + 1;
             if (token >= allowed) continue;
-            for (uint32_t group = 0; group < groups; ++group) {
+            for (uint32_t group = group_begin; group < group_end; ++group) {
               weights[block_row][group] = tq_online_weights(
                   scores[block_row][group], &running_max[block_row][group],
                   &running_sum[block_row][group]);
@@ -666,7 +694,7 @@ uint32_t tqDecodeAttentionTq4Impl(
             const uint32_t row = row_base + block_row;
             const uint32_t allowed = query_position + row + 1;
             if (token >= allowed) continue;
-            for (uint32_t group = 0; group < groups; ++group) {
+            for (uint32_t group = group_begin; group < group_end; ++group) {
               const uint32_t query_head = kv_head * groups + group;
               float* out = context +
                   (static_cast<size_t>(row) * query_heads + query_head) *
@@ -681,7 +709,7 @@ uint32_t tqDecodeAttentionTq4Impl(
       }
       for (uint32_t block_row = 0; block_row < block_rows; ++block_row) {
         const uint32_t row = row_base + block_row;
-        for (uint32_t group = 0; group < groups; ++group) {
+        for (uint32_t group = group_begin; group < group_end; ++group) {
           const float sum = running_sum[block_row][group];
           if (!std::isfinite(sum) || sum <= 0.0f) return 2;
           const uint32_t query_head = kv_head * groups + group;
@@ -712,6 +740,7 @@ static QHPI_Tensor_Signature_v1 fp16_inputs[] = {
     {QHPI_Float16, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
+    {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only}};
 static QHPI_Tensor_Signature_v1 fp16_outputs[] = {
     {QHPI_Float32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only}
@@ -734,6 +763,7 @@ static QHPI_Tensor_Signature_v1 tq4_inputs[] = {
     {QHPI_Float32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
+    {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only},
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only}};
 static QHPI_Tensor_Signature_v1 tq4_outputs[] = {
     {QHPI_Float32, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only}
@@ -750,7 +780,7 @@ static QHPI_Kernel_v1 attention_kernels[] = {
      .multithreaded = TQ_ATTN_PROFILE ? false : true,
      .variable_inputs = false,
      .variable_outputs = false,
-     .min_inputs = 6,
+     .min_inputs = 7,
      .input_signature = fp16_inputs,
      .min_outputs = TQ_ATTN_PROFILE ? 2u : 1u,
      .output_signature = fp16_outputs,
@@ -766,7 +796,7 @@ static QHPI_Kernel_v1 attention_kernels[] = {
      .multithreaded = TQ_ATTN_PROFILE ? false : true,
      .variable_inputs = false,
      .variable_outputs = false,
-     .min_inputs = 14,
+     .min_inputs = 15,
      .input_signature = tq4_inputs,
      .min_outputs = TQ_ATTN_PROFILE ? 2u : 1u,
      .output_signature = tq4_outputs,

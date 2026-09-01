@@ -39,7 +39,13 @@ ROOT = Path(__file__).resolve().parents[2]
 ATTENTION_OP = ROOT / "device/tq_decode_attention_fused_op.cpp"
 APPEND_FP16_OP = ROOT / "device/tq_kv_append_fp16_op.cpp"
 APPEND_TQ4_OP = ROOT / "device/tq_kv_append_tq4_op.cpp"
+HEAD_APPEND_FP16_MODEL = ROOT / "device/tq_htp_kv_append_model.cpp"
+HEAD_APPEND_TQ4_MODEL = ROOT / "device/tq_htp_kv_append_tq4_model.cpp"
 ATTENTION_MODEL = ROOT / "device/tq_htp_decode_attention_model.cpp"
+ALLHEAD_APPEND_OP = ROOT / "device/tq_kv_encode_append_allhead_op.cpp"
+LAYER_APPEND_MODEL = ROOT / "device/tq_htp_kv_encode_append_allhead_model.cpp"
+FUSED_EA_ATTENTION_OP = ROOT / "device/tq_encode_append_attention_fused_op.cpp"
+FUSED_EA_ATTENTION_MODEL = ROOT / "device/tq_htp_encode_append_attention_model.cpp"
 DECODER_OP = ROOT / "device/tq_decoder_resident_op.cpp"
 DECODER_MODEL = ROOT / "device/tq_htp_decoder_resident_model.cpp"
 DECODER_ADAPTER = ROOT / "device/tq_decoder_resident_htp.cpp"
@@ -114,8 +120,11 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         'static constexpr auto sg_opNameSoftmaxCrouton = "Softmax_Crouton";\n'
         'static constexpr auto sg_opNameTqKvAppendFp16 = "TqKvAppendFp16";\n'
         'static constexpr auto sg_opNameTqKvAppendTq4 = "TqKvAppendTq4";\n'
+        'static constexpr auto sg_opNameTqKvEncodeAppendAllHeadFp16 = "TqKvEncodeAppendAllHeadFp16";\n'
+        'static constexpr auto sg_opNameTqKvEncodeAppendAllHeadTq4 = "TqKvEncodeAppendAllHeadTq4";\n'
         'static constexpr auto sg_opNameTqAttentionFp16 = "TqDecodeAttentionFp16";\n'
         'static constexpr auto sg_opNameTqAttentionTq4 = "TqDecodeAttentionTq4";\n'
+        'static constexpr auto sg_opNameTqEncodeAppendAttentionTq4 = "TqEncodeAppendAttentionTq4";\n'
         'static constexpr auto sg_opNameTqDecoderRmsNorm = "TqDecoderRmsNorm";\n'
         'static constexpr auto sg_opNameTqDecoderHeadNormRope = "TqDecoderHeadNormRope";\n'
         'static constexpr auto sg_opNameTqDecoderCastF16F32 = "TqDecoderCastF16F32";\n'
@@ -128,11 +137,14 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         'static std::array<const char *, 4> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton}};',
-        'static std::array<const char *, 15> sg_opNames{\n'
+        'static std::array<const char *, 18> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton, sg_opNameTqKvAppendFp16,\n'
         '     sg_opNameTqKvAppendTq4, sg_opNameTqAttentionFp16,\n'
-        '     sg_opNameTqAttentionTq4, sg_opNameTqDecoderRmsNorm,\n'
+        '     sg_opNameTqKvEncodeAppendAllHeadFp16,\n'
+        '     sg_opNameTqKvEncodeAppendAllHeadTq4,\n'
+        '     sg_opNameTqAttentionTq4, sg_opNameTqEncodeAppendAttentionTq4,\n'
+        '     sg_opNameTqDecoderRmsNorm,\n'
         '     sg_opNameTqDecoderHeadNormRope, sg_opNameTqDecoderCastF16F32,\n'
         '     sg_opNameTqDecoderCastF32F16, sg_opNameTqDecoderResidualRmsNorm,\n'
         '     sg_opNameTqDecoderSiluMultiply, sg_opNameTqDecoderResidual}};',
@@ -152,13 +164,25 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 4 ||
         opConfig.v1.numOfOutputs != 2)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqKvEncodeAppendAllHeadFp16) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 3 ||
+        opConfig.v1.numOfOutputs != 2)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqKvEncodeAppendAllHeadTq4) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 9 ||
+        opConfig.v1.numOfOutputs != 4)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqAttentionFp16) {{
-    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 6 ||
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 7 ||
         opConfig.v1.numOfOutputs != {outputs})
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqAttentionTq4) {{
-    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 14 ||
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 15 ||
         opConfig.v1.numOfOutputs != {outputs})
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqEncodeAppendAttentionTq4) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 13 ||
+        opConfig.v1.numOfOutputs != 5)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderRmsNorm) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 3 ||
@@ -196,7 +220,9 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "extern void register_softmax_ops();\n"
         "extern void register_tq_kv_append_fp16_ops();\n"
         "extern void register_tq_kv_append_tq4_ops();\n"
+        "extern void register_tq_kv_encode_append_allhead_ops();\n"
         "extern void register_tq_decode_attention_ops();\n"
+        "extern void register_tq_encode_append_attention_ops();\n"
         "extern void register_tq_decoder_resident_ops();",
     )
     text = text.replace(
@@ -204,15 +230,20 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "  register_softmax_ops();\n"
         "  register_tq_kv_append_fp16_ops();\n"
         "  register_tq_kv_append_tq4_ops();\n"
+        "  register_tq_kv_encode_append_allhead_ops();\n"
         "  register_tq_decode_attention_ops();\n"
+        "  register_tq_encode_append_attention_ops();\n"
         "  register_tq_decoder_resident_ops();\n"
         "  return THIS_PKG_NAME_STR;",
     )
     for marker in (
         "TqKvAppendFp16",
         "TqKvAppendTq4",
+        "TqKvEncodeAppendAllHeadFp16",
+        "TqKvEncodeAppendAllHeadTq4",
         "TqDecodeAttentionFp16",
         "TqDecodeAttentionTq4",
+        "TqEncodeAppendAttentionTq4",
         "register_tq_decode_attention_ops",
         "TqDecoderRmsNorm",
         "TqDecoderHeadNormRope",
@@ -251,6 +282,8 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     patch_v81_strict_qfloat_flags(build / "Makefile")
     shutil.copy2(APPEND_FP16_OP, build / APPEND_FP16_OP.name)
     shutil.copy2(APPEND_TQ4_OP, build / APPEND_TQ4_OP.name)
+    shutil.copy2(ALLHEAD_APPEND_OP, build / ALLHEAD_APPEND_OP.name)
+    shutil.copy2(FUSED_EA_ATTENTION_OP, build / FUSED_EA_ATTENTION_OP.name)
     shutil.copy2(DECODER_OP, build / DECODER_OP.name)
     attention_text = ATTENTION_OP.read_text()
     if args.profile:
@@ -373,6 +406,122 @@ def build_models(args: argparse.Namespace, output: Path, plan: dict[str, str]) -
                 output / f"lib{library}.so",
             )
 
+            layer_defines = {
+                "TQ_EA_TQ4": int(encoding == "tq4"),
+                "TQ_EA_ROWS": rows,
+                "TQ_EA_KV_HEADS": int(plan["model.num_kv_heads"]),
+                "TQ_EA_HEAD_DIM": int(plan["model.head_dim"]),
+                "TQ_EA_MAX_TOKENS": capacity_for(
+                    plan, encoding, args.kv_capacity
+                ),
+            }
+            layer_source = output / f"encode_append_layer_{encoding}_{label}.cpp"
+            layer_source.write_text(
+                "".join(
+                    f"#define {key} {value}\n"
+                    for key, value in layer_defines.items()
+                )
+                + LAYER_APPEND_MODEL.read_text()
+            )
+            layer_library = f"qnn_tqea_layer_{encoding}_{label}"
+            layer_output = output / f"model_encode_append_layer_{encoding}_{label}"
+            run(
+                [
+                    str(generator),
+                    "-c",
+                    layer_source.name,
+                    "-t",
+                    "aarch64-android",
+                    "-l",
+                    layer_library,
+                    "-o",
+                    layer_output.name,
+                ],
+                cwd=output,
+                env=env,
+            )
+            shutil.copy2(
+                layer_output / "aarch64-android" / f"lib{layer_library}.so",
+                output / f"lib{layer_library}.so",
+            )
+
+            if encoding == "tq4":
+                fused_defines = {
+                    "TQ_FUSED_ROWS": rows,
+                    "TQ_FUSED_QUERY_HEADS": int(plan["model.num_query_heads"]),
+                    "TQ_FUSED_KV_HEADS": int(plan["model.num_kv_heads"]),
+                    "TQ_FUSED_HEAD_DIM": int(plan["model.head_dim"]),
+                    "TQ_FUSED_MAX_TOKENS": capacity_for(
+                        plan, encoding, args.kv_capacity
+                    ),
+                }
+                fused_source = output / f"encode_append_attention_tq4_{label}.cpp"
+                fused_source.write_text(
+                    "".join(
+                        f"#define {key} {value}\n"
+                        for key, value in fused_defines.items()
+                    )
+                    + FUSED_EA_ATTENTION_MODEL.read_text()
+                )
+                fused_library = f"qnn_tqea_attention_tq4_{label}"
+                fused_output = output / f"model_encode_append_attention_tq4_{label}"
+                run(
+                    [
+                        str(generator),
+                        "-c",
+                        fused_source.name,
+                        "-t",
+                        "aarch64-android",
+                        "-l",
+                        fused_library,
+                        "-o",
+                        fused_output.name,
+                    ],
+                    cwd=output,
+                    env=env,
+                )
+                shutil.copy2(
+                    fused_output / "aarch64-android" / f"lib{fused_library}.so",
+                    output / f"lib{fused_library}.so",
+                )
+
+            # Preserve the Head execution plans in the same self-contained
+            # adapter bundle. Layer plans use the all-head model above.
+            head_source = output / f"encode_append_head_{encoding}_{label}.cpp"
+            head_source.write_text(
+                f"#define TQ_MODEL_ROWS {rows}\n"
+                + (
+                    HEAD_APPEND_TQ4_MODEL.read_text()
+                    if encoding == "tq4"
+                    else HEAD_APPEND_FP16_MODEL.read_text()
+                )
+            )
+            head_library = (
+                f"qnn_tq4_{label}"
+                if encoding == "tq4"
+                else f"qnn_tqkv_{label}"
+            )
+            head_output = output / f"model_encode_append_head_{encoding}_{label}"
+            run(
+                [
+                    str(generator),
+                    "-c",
+                    head_source.name,
+                    "-t",
+                    "aarch64-android",
+                    "-l",
+                    head_library,
+                    "-o",
+                    head_output.name,
+                ],
+                cwd=output,
+                env=env,
+            )
+            shutil.copy2(
+                head_output / "aarch64-android" / f"lib{head_library}.so",
+                output / f"lib{head_library}.so",
+            )
+
     decoder_geometry = {
         "TQ_DECODER_HIDDEN": int(plan["model.hidden_size"]),
         "TQ_DECODER_INTERMEDIATE": int(plan["model.intermediate_size"]),
@@ -424,9 +573,17 @@ def build_adapter(args: argparse.Namespace) -> None:
     plan = read_plan(plan_path)
     build_package(args, output)
     build_models(args, output, plan)
-    artifacts = sorted(
+    all_artifacts = sorted(
         path for path in output.glob("*.so") if path.is_file()
     )
+    head_append_names = {
+        f"libqnn_{prefix}_{label}.so"
+        for prefix in ("tqkv", "tq4")
+        for label in ("decode", "prefill_r16", "prefill_r128")
+    }
+    artifacts = [
+        path for path in all_artifacts if path.name not in head_append_names
+    ]
     receipt = {
         "schema_version": 1,
         "profile_instrumented": bool(args.profile),
@@ -443,6 +600,12 @@ def build_adapter(args: argparse.Namespace) -> None:
         },
         "contract": {
             "dispatch": "one_layer_all_heads_one_graph_execute",
+            "dispatch_plans": [
+                "head-head", "head-layer", "layer-head", "layer-layer",
+                "layer-fused",
+            ],
+            "attention_head_definition": "query_head",
+            "layer_append_graph": "one_allhead_encode_append_node_one_graph_execute",
             "kv_access": "current_packed_direct_tiles",
             "graph_kv_tensor_layers": 1,
             "registration_granularity": "per_layer_plane_slice",
@@ -488,12 +651,23 @@ def build_adapter(args: argparse.Namespace) -> None:
                 ATTENTION_OP,
                 APPEND_FP16_OP,
                 APPEND_TQ4_OP,
+                HEAD_APPEND_FP16_MODEL,
+                HEAD_APPEND_TQ4_MODEL,
+                ALLHEAD_APPEND_OP,
+                FUSED_EA_ATTENTION_OP,
                 ATTENTION_MODEL,
+                LAYER_APPEND_MODEL,
+                FUSED_EA_ATTENTION_MODEL,
                 DECODER_OP,
                 DECODER_MODEL,
             )
         },
         "artifact_sha256": {path.name: sha256(path) for path in artifacts},
+        "head_append_artifact_sha256": {
+            path.name: sha256(path)
+            for path in all_artifacts
+            if path.name in head_append_names
+        },
     }
     phase4_receipt_path = output / "attention_build_receipt.json"
     phase4_receipt_path.write_text(

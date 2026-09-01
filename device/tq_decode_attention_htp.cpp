@@ -53,6 +53,8 @@
 // therefore use exactly one descriptor/geometry/mask/transform validator.
 extern "C" uint32_t tq_decode_attention_validate(
     const TqDecodeAttentionInvocation* invocation);
+extern "C" uint32_t tq_kv_append_validate(
+    const TqKvAppendInvocation* invocation);
 // Joint mode holds an explicit lease on the append-owned QNN runtime.  The
 // append adapter refuses reconfiguration and defers shutdown until this lease
 // is released after all attention contexts/memhandles have been destroyed.
@@ -204,6 +206,8 @@ struct Config {
   std::string fp16_prefill;
   std::string tq4_r1;
   std::string tq4_prefill;
+  std::string fused_tq4_r1;
+  std::string fused_tq4_prefill;
   // Joint HTP append+attention mode borrows the append adapter's already
   // registered custom-op backend/device.  This keeps the process at the two
   // hardware-proven runtimes (linear + custom ops); registering the same
@@ -212,6 +216,8 @@ struct Config {
   Qnn_BackendHandle_t shared_backend = nullptr;
   Qnn_DeviceHandle_t shared_device = nullptr;
   bool shared_lease_active = false;
+  uint32_t granularity = TQ_EXECUTION_GRANULARITY_LAYER;
+  bool fused_tq4 = false;
   bool configured = false;
 };
 
@@ -379,12 +385,16 @@ class MemHandle {
 
 struct Buffers {
   RpcBuffer query;
+  RpcBuffer key;
+  RpcBuffer value;
   RpcBuffer output;
   RpcBuffer scalars;
   RpcBuffer transforms[kTq4TransformCount];
   RpcBuffer profile;
 
   MemHandle query_handle;
+  MemHandle key_handle;
+  MemHandle value_handle;
   // One persistent handle per decoder layer and plane, all registered during
   // prepare in this graph context.  Execute only selects handles; it never
   // registers or deregisters a KV region.
@@ -392,12 +402,13 @@ struct Buffers {
   std::vector<MemHandle> packed_v_layer_handles;
   std::vector<MemHandle> k_metadata_layer_handles;
   std::vector<MemHandle> v_metadata_layer_handles;
-  MemHandle scalar_handles[3];
+  MemHandle scalar_handles[4];
   MemHandle transform_handles[kTq4TransformCount];
   MemHandle output_handle;
   MemHandle profile_handle;
 
   uint64_t query_bytes = 0;
+  uint64_t kv_new_bytes = 0;
   bool tq4 = false;
   bool has_profile = false;
   bool ready = false;
@@ -418,14 +429,19 @@ struct Buffers {
     k_metadata_layer_handles.clear();
     packed_v_layer_handles.clear();
     packed_k_layer_handles.clear();
+    value_handle.reset();
+    key_handle.reset();
     query_handle.reset();
 
     profile.reset();
     for (auto& transform : transforms) transform.reset();
     scalars.reset();
     output.reset();
+    value.reset();
+    key.reset();
     query.reset();
     query_bytes = 0;
+    kv_new_bytes = 0;
     tq4 = false;
     has_profile = false;
     ready = false;
@@ -444,6 +460,7 @@ struct Graph {
   Buffers buffers;
   uint32_t rows = 0;
   bool tq4 = false;
+  bool fused = false;
 
   Graph() = default;
   Graph(const Graph&) = delete;
@@ -644,14 +661,82 @@ struct Session {
            candidate_query_heads == query_heads;
   }
 
-  const std::string& model_path(bool tq4, uint32_t rows) const {
+  const std::string& model_path(bool tq4, uint32_t rows, bool fused) const {
+    if (fused) {
+      return rows == 1 ? g_config.fused_tq4_r1
+                       : g_config.fused_tq4_prefill;
+    }
     if (tq4) return rows == 1 ? g_config.tq4_r1 : g_config.tq4_prefill;
     return rows == 1 ? g_config.fp16_r1 : g_config.fp16_prefill;
   }
 
   bool validate_graph_signature(const Graph& graph, std::string* error) const {
     const GraphInfo& info = *graph.info;
-    const uint32_t expected_inputs = graph.tq4 ? 14u : 6u;
+    if (graph.fused) {
+      if (!graph.tq4 || info.numInputTensors != 13 ||
+          info.numOutputTensors != 5) {
+        *error = "fused TQ4 graph I/O arity mismatch";
+        return false;
+      }
+      const uint32_t packed_coordinates = buffer.head_dim / 2;
+      if (!tensor_shape4(info.inputTensors[0], 1, graph.rows, query_heads,
+                         buffer.head_dim) ||
+          !tensor_shape4(info.inputTensors[1], 1, graph.rows,
+                         buffer.num_kv_heads, buffer.head_dim) ||
+          !tensor_shape4(info.inputTensors[2], 1, graph.rows,
+                         buffer.num_kv_heads, buffer.head_dim)) {
+        *error = "fused query/current-KV geometry mismatch";
+        return false;
+      }
+      for (uint32_t index : {3u, 4u, 6u, 7u}) {
+        if (!tensor_shape4(info.inputTensors[index], 1, 1, 1,
+                           buffer.head_dim) ||
+            tensor_dtype(info.inputTensors[index]) != QNN_DATATYPE_FLOAT_32) {
+          *error = "fused TQ4 sign geometry mismatch";
+          return false;
+        }
+      }
+      for (uint32_t index : {5u, 8u}) {
+        if (!tensor_shape4(info.inputTensors[index], 1, 1, 1,
+                           kCodebookSize) ||
+            tensor_dtype(info.inputTensors[index]) != QNN_DATATYPE_FLOAT_32) {
+          *error = "fused TQ4 codebook geometry mismatch";
+          return false;
+        }
+      }
+      for (uint32_t index = 9; index < 13; ++index) {
+        if (!tensor_shape4(info.inputTensors[index], 1, 1, 1, 1) ||
+            tensor_dtype(info.inputTensors[index]) != QNN_DATATYPE_INT_32) {
+          *error = "fused scalar geometry mismatch";
+          return false;
+        }
+      }
+      for (uint32_t index = 0; index < 2; ++index) {
+        if (!tensor_shape4(info.outputTensors[index], 1, buffer.num_kv_heads,
+                           buffer.max_tokens, packed_coordinates) ||
+            tensor_dtype(info.outputTensors[index]) !=
+                QNN_DATATYPE_UFIXED_POINT_8) {
+          *error = "fused packed plane geometry mismatch";
+          return false;
+        }
+      }
+      for (uint32_t index = 2; index < 4; ++index) {
+        if (!tensor_shape4(info.outputTensors[index], 1, buffer.num_kv_heads,
+                           buffer.max_tokens, 1) ||
+            tensor_dtype(info.outputTensors[index]) != QNN_DATATYPE_FLOAT_16) {
+          *error = "fused norm plane geometry mismatch";
+          return false;
+        }
+      }
+      if (!tensor_shape4(info.outputTensors[4], 1, graph.rows, query_heads,
+                         buffer.head_dim) ||
+          tensor_dtype(info.outputTensors[4]) != QNN_DATATYPE_FLOAT_32) {
+        *error = "fused context geometry mismatch";
+        return false;
+      }
+      return true;
+    }
+    const uint32_t expected_inputs = graph.tq4 ? 15u : 7u;
     if (info.numInputTensors != expected_inputs ||
         (info.numOutputTensors != 1 && info.numOutputTensors != 2)) {
       *error = "attention graph I/O arity mismatch";
@@ -705,7 +790,7 @@ struct Session {
       return false;
     }
     const uint32_t scalar_base = graph.tq4 ? 11u : 3u;
-    for (uint32_t index = 0; index < 3; ++index) {
+    for (uint32_t index = 0; index < 4; ++index) {
       if (!tensor_shape4(info.inputTensors[scalar_base + index], 1, 1, 1, 1) ||
           tensor_dtype(info.inputTensors[scalar_base + index]) !=
               QNN_DATATYPE_INT_32) {
@@ -732,11 +817,13 @@ struct Session {
   }
 
   Graph* graph_for(bool tq4, uint32_t rows, std::string* error) {
-    const std::string key = std::string(tq4 ? "tq4:" : "fp16:") +
+    const bool fused = g_config.fused_tq4;
+    const std::string key = std::string(fused ? "fused:" :
+                                        (tq4 ? "tq4:" : "fp16:")) +
                             std::to_string(rows);
     auto existing = graphs.find(key);
     if (existing != graphs.end()) return existing->second.get();
-    const std::string& path = model_path(tq4, rows);
+    const std::string& path = model_path(tq4, rows, fused);
     if (path.empty()) {
       *error = "no attention model configured for requested encoding/rows";
       return nullptr;
@@ -746,6 +833,7 @@ struct Session {
     Graph& graph = *created;
     graph.rows = rows;
     graph.tq4 = tq4;
+    graph.fused = fused;
     Qnn_ErrorHandle_t status =
         qnn.contextCreate(backend, device, nullptr, &graph.context);
     if (status != QNN_SUCCESS) {
@@ -826,7 +914,7 @@ struct Session {
     if (buffers.ready) return true;
     buffers.clear();
     buffers.tq4 = graph->tq4;
-    buffers.has_profile = graph->info->numOutputTensors == 2;
+    buffers.has_profile = !graph->fused && graph->info->numOutputTensors == 2;
 
     uint64_t elements = 0;
     uint64_t query_bytes = 0;
@@ -835,12 +923,26 @@ struct Session {
         !checked_mul(elements, sizeof(float), &query_bytes) ||
         !buffers.query.allocate(query_bytes) ||
         !buffers.output.allocate(query_bytes) ||
-        !buffers.scalars.allocate(3 * sizeof(int32_t))) {
+        !buffers.scalars.allocate(4 * sizeof(int32_t))) {
       *error = "rpcmem allocation for attention query/output/scalars failed";
       buffers.clear();
       return false;
     }
     buffers.query_bytes = query_bytes;
+    if (graph->fused) {
+      uint64_t kv_elements = 0;
+      uint64_t kv_bytes = 0;
+      if (!checked_mul(graph->rows, buffer.num_kv_heads, &kv_elements) ||
+          !checked_mul(kv_elements, buffer.head_dim, &kv_elements) ||
+          !checked_mul(kv_elements, sizeof(float), &kv_bytes) ||
+          !buffers.key.allocate(kv_bytes) ||
+          !buffers.value.allocate(kv_bytes)) {
+        *error = "rpcmem allocation for fused current K/V failed";
+        buffers.clear();
+        return false;
+      }
+      buffers.kv_new_bytes = kv_bytes;
+    }
     if (graph->tq4) {
       const uint64_t transform_bytes[kTq4TransformCount] = {
           static_cast<uint64_t>(buffer.head_dim) * sizeof(float),
@@ -865,9 +967,12 @@ struct Session {
     }
 
     const int query_fd = buffers.query.fd();
+    const int key_fd = graph->fused ? buffers.key.fd() : 0;
+    const int value_fd = graph->fused ? buffers.value.fd() : 0;
     const int output_fd = buffers.output.fd();
     const int scalar_fd = buffers.scalars.fd();
-    if (query_fd < 0 || output_fd < 0 || scalar_fd < 0) {
+    if (query_fd < 0 || output_fd < 0 || scalar_fd < 0 ||
+        (graph->fused && (key_fd < 0 || value_fd < 0))) {
       *error = "rpcmem_to_fd(attention buffers) failed";
       buffers.clear();
       return false;
@@ -901,6 +1006,53 @@ struct Session {
       }
       return true;
     };
+    if (graph->fused) {
+      if (!register_region(graph->context, query_fd, query_bytes, 0,
+                           info.inputTensors[0], &buffers.query_handle, error) ||
+          !register_region(graph->context, key_fd, buffers.kv_new_bytes, 0,
+                           info.inputTensors[1], &buffers.key_handle, error) ||
+          !register_region(graph->context, value_fd, buffers.kv_new_bytes, 0,
+                           info.inputTensors[2], &buffers.value_handle, error) ||
+          !register_layer_slices(layout.packed_k, info.outputTensors[0],
+                                 &buffers.packed_k_layer_handles) ||
+          !register_layer_slices(layout.packed_v, info.outputTensors[1],
+                                 &buffers.packed_v_layer_handles) ||
+          !register_layer_slices(layout.k_metadata, info.outputTensors[2],
+                                 &buffers.k_metadata_layer_handles) ||
+          !register_layer_slices(layout.v_metadata, info.outputTensors[3],
+                                 &buffers.v_metadata_layer_handles)) {
+        buffers.clear();
+        return false;
+      }
+      for (uint32_t index = 0; index < kTq4TransformCount; ++index) {
+        const int fd = buffers.transforms[index].fd();
+        if (fd < 0 ||
+            !register_region(graph->context, fd,
+                             buffers.transforms[index].bytes(), 0,
+                             info.inputTensors[3 + index],
+                             &buffers.transform_handles[index], error)) {
+          buffers.clear();
+          return false;
+        }
+      }
+      for (uint32_t index = 0; index < 4; ++index) {
+        if (!register_region(graph->context, scalar_fd,
+                             4 * sizeof(int32_t), index * sizeof(int32_t),
+                             info.inputTensors[9 + index],
+                             &buffers.scalar_handles[index], error)) {
+          buffers.clear();
+          return false;
+        }
+      }
+      if (!register_region(graph->context, output_fd, query_bytes, 0,
+                           info.outputTensors[4], &buffers.output_handle,
+                           error)) {
+        buffers.clear();
+        return false;
+      }
+      buffers.ready = true;
+      return true;
+    }
     if (!register_region(graph->context, query_fd, query_bytes, 0,
                          info.inputTensors[0], &buffers.query_handle, error) ||
         !register_layer_slices(layout.packed_k, info.inputTensors[1],
@@ -933,9 +1085,9 @@ struct Session {
       }
       scalar_base = 11;
     }
-    for (uint32_t index = 0; index < 3; ++index) {
+    for (uint32_t index = 0; index < 4; ++index) {
       if (!register_region(graph->context, scalar_fd,
-                           3 * sizeof(int32_t), index * sizeof(int32_t),
+                           4 * sizeof(int32_t), index * sizeof(int32_t),
                            info.inputTensors[scalar_base + index],
                            &buffers.scalar_handles[index], error)) {
         buffers.clear();
@@ -1277,6 +1429,42 @@ extern "C" uint32_t tq_decode_attention_htp_configure_shared(
   }
 }
 
+extern "C" uint32_t tq_decode_attention_htp_set_granularity(
+    uint32_t granularity) {
+  try {
+    if (granularity != TQ_EXECUTION_GRANULARITY_HEAD &&
+        granularity != TQ_EXECUTION_GRANULARITY_LAYER) {
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    // Graphs and their fixed scalar ABI are prepared only after the execution
+    // plan is selected.  Changing a live session would make counter evidence
+    // ambiguous, so fail closed.
+    if (!g_sessions.empty()) return TQ_STATUS_EXECUTION_ERROR;
+    g_config.granularity = granularity;
+    return TQ_STATUS_OK;
+  } catch (...) {
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+extern "C" uint32_t tq_decode_attention_htp_configure_fused_tq4(
+    const char* tq4_r1, const char* tq4_prefill) {
+  try {
+    if (!g_config.configured || !g_sessions.empty() || tq4_r1 == nullptr ||
+        tq4_prefill == nullptr || tq4_r1[0] == '\0' ||
+        tq4_prefill[0] == '\0') {
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    g_config.fused_tq4_r1 = tq4_r1;
+    g_config.fused_tq4_prefill = tq4_prefill;
+    g_config.fused_tq4 = true;
+    g_config.granularity = TQ_EXECUTION_GRANULARITY_LAYER;
+    return TQ_STATUS_OK;
+  } catch (...) {
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
 extern "C" uint32_t tq_decode_attention_htp_prepare(
     const TqKvBufferDescriptor* buffer, uint32_t query_heads,
     const uint32_t* row_shapes, uint32_t row_shape_count,
@@ -1336,6 +1524,11 @@ extern "C" uint32_t tq_decode_attention_htp_prepare(
       return TQ_STATUS_INVALID_ARGUMENT;
     }
     const bool tq4 = buffer->encoding == TQ_KV_ENCODING_TURBOQUANT4;
+    if (g_config.fused_tq4 && !tq4) {
+      write_error(error_message, error_message_bytes,
+                  "fused Encode-Append-Attention supports TQ4 only");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
     const uint64_t bucket_count =
         static_cast<uint64_t>(buffer->max_tokens) + UINT64_C(1);
     if (bucket_count >
@@ -1387,6 +1580,10 @@ extern "C" uint32_t tq_decode_attention_htp(
     }
     if (!g_config.configured) {
       return reject(invocation, "adapter is not configured");
+    }
+    if (g_config.fused_tq4) {
+      return reject(invocation,
+                    "fused execution requires tq_encode_append_attention_htp");
     }
     const TqKvBufferDescriptor& buffer = *invocation->kv_buffer;
     auto session_it = g_sessions.find(buffer.allocation_identity);
@@ -1486,14 +1683,9 @@ extern "C" uint32_t tq_decode_attention_htp(
         static_cast<int32_t>(invocation->attention_mask.query_position);
     scalars[2] =
         static_cast<int32_t>(invocation->attention_mask.sequence_length);
-    // The three graph scalars are client-written rpcmem inputs just like Q and
-    // the optional TQ4 transforms.  Account for the scalar buffer as one
-    // logical client transfer so Phase-4C reports all CPU->HTP input traffic.
+    scalars[3] = -1;
     g_counters.input_copy_ns = saturating_add(
         g_counters.input_copy_ns, elapsed_ns(scalar_copy_started));
-    ++g_counters.input_copies;
-    g_counters.input_copy_bytes = saturating_add(
-        g_counters.input_copy_bytes, 3 * sizeof(int32_t));
     std::fill_n(static_cast<float*>(buffers.output.data()),
                 static_cast<size_t>(invocation->context.element_count),
                 std::numeric_limits<float>::quiet_NaN());
@@ -1522,7 +1714,7 @@ extern "C" uint32_t tq_decode_attention_htp(
       }
       scalar_base = 11;
     }
-    for (uint32_t index = 0; index < 3; ++index) {
+    for (uint32_t index = 0; index < 4; ++index) {
       tensor_set_handle(&inputs[scalar_base + index],
                         buffers.scalar_handles[index].get());
     }
@@ -1533,36 +1725,89 @@ extern "C" uint32_t tq_decode_attention_htp(
       tensor_set_handle(&outputs[1], buffers.profile_handle.get());
     }
 
-    const PerfClock::time_point execute_started = PerfClock::now();
-    const Qnn_ErrorHandle_t status = session.qnn.graphExecute(
-        info.graph, inputs.data(), static_cast<uint32_t>(inputs.size()),
-        outputs.data(), static_cast<uint32_t>(outputs.size()), nullptr, nullptr);
-    const uint64_t execute_elapsed = elapsed_ns(execute_started);
-    g_counters.execute_ns =
-        saturating_add(g_counters.execute_ns, execute_elapsed);
-    if (status != QNN_SUCCESS) {
-      return reject(invocation, "QnnGraph_execute failed rc=" +
-                                    std::to_string(static_cast<unsigned long long>(
-                                        status)));
-    }
-    ++g_counters.graph_executes;
+    const uint32_t execute_count =
+        g_config.granularity == TQ_EXECUTION_GRANULARITY_HEAD
+            ? invocation->query_heads
+            : 1u;
+    uint64_t execute_elapsed = 0;
+    std::array<uint64_t, kProfileWords> profile_accumulator{};
+    for (uint32_t execute_index = 0; execute_index < execute_count;
+         ++execute_index) {
+      const PerfClock::time_point selector_copy_started = PerfClock::now();
+      scalars[3] = g_config.granularity == TQ_EXECUTION_GRANULARITY_HEAD
+                       ? static_cast<int32_t>(execute_index)
+                       : -1;
+      g_counters.input_copy_ns = saturating_add(
+          g_counters.input_copy_ns, elapsed_ns(selector_copy_started));
+      ++g_counters.input_copies;
+      g_counters.input_copy_bytes = saturating_add(
+          g_counters.input_copy_bytes, 4 * sizeof(int32_t));
+      if (buffers.has_profile) {
+        std::memset(buffers.profile.data(), 0,
+                    static_cast<size_t>(buffers.profile.bytes()));
+      }
+      const PerfClock::time_point execute_started = PerfClock::now();
+      const Qnn_ErrorHandle_t status = session.qnn.graphExecute(
+          info.graph, inputs.data(), static_cast<uint32_t>(inputs.size()),
+          outputs.data(), static_cast<uint32_t>(outputs.size()), nullptr,
+          nullptr);
+      const uint64_t one_execute_elapsed = elapsed_ns(execute_started);
+      execute_elapsed = saturating_add(execute_elapsed, one_execute_elapsed);
+      g_counters.execute_ns =
+          saturating_add(g_counters.execute_ns, one_execute_elapsed);
+      if (status != QNN_SUCCESS) {
+        return reject(invocation, "QnnGraph_execute failed rc=" +
+                                      std::to_string(
+                                          static_cast<unsigned long long>(status)));
+      }
+      ++g_counters.graph_executes;
+      if (buffers.has_profile) {
+        const auto* one_profile =
+            static_cast<const float*>(buffers.profile.data());
+        for (uint32_t index = 0; index < kProfileWords; ++index) {
+          if (!std::isfinite(one_profile[index]) || one_profile[index] < 0.0f ||
+              one_profile[index] >
+                  static_cast<float>(std::numeric_limits<uint32_t>::max())) {
+            return reject(invocation,
+                          "HTP attention profile contains an invalid value");
+          }
+        }
+        if (execute_index == 0) {
+          profile_accumulator[0] =
+              static_cast<uint64_t>(std::llround(one_profile[0]));
+          profile_accumulator[1] =
+              static_cast<uint64_t>(std::llround(one_profile[1]));
+        }
+        for (uint32_t index = 2; index < kProfileWords; ++index) {
+          profile_accumulator[index] = saturating_add(
+              profile_accumulator[index],
+              static_cast<uint64_t>(std::llround(one_profile[index])));
+        }
+      }
 #ifdef TQ_DECODE_ATTENTION_FAULT_INJECTION
-    ++g_fault_successful_graph_executes;
-    const int64_t fail_after = fault_after_successful_executes();
-    if (fail_after > 0 &&
-        g_fault_successful_graph_executes ==
-            static_cast<uint64_t>(fail_after)) {
+      ++g_fault_successful_graph_executes;
+      const int64_t fail_after = fault_after_successful_executes();
+      if (fail_after > 0 &&
+          g_fault_successful_graph_executes ==
+              static_cast<uint64_t>(fail_after)) {
       // This is intentionally after a real successful graphExecute and before
       // any application context/metrics publication.  It verifies that the
       // caller can fail closed and retry the same read-only attention request
       // on the live session without CPU fallback or a sequence commit.
-      return reject(
-          invocation,
-          "injected failure after successful HTP attention graphExecute "
-          "(TQ_DECODE_ATTENTION_HTP_FAIL_AFTER_EXECUTES; "
-          "TQ_DECODE_ATTENTION_FAULT_HOOK_ACTIVE)");
-    }
+        return reject(
+            invocation,
+            "injected failure after successful HTP attention graphExecute "
+            "(TQ_DECODE_ATTENTION_HTP_FAIL_AFTER_EXECUTES; "
+            "TQ_DECODE_ATTENTION_FAULT_HOOK_ACTIVE)");
+      }
 #endif
+    }
+    if (buffers.has_profile) {
+      auto* aggregate = static_cast<float*>(buffers.profile.data());
+      for (uint32_t index = 0; index < kProfileWords; ++index) {
+        aggregate[index] = static_cast<float>(profile_accumulator[index]);
+      }
+    }
 
     const float* const device_output =
         static_cast<const float*>(buffers.output.data());
@@ -1651,6 +1896,250 @@ extern "C" uint32_t tq_decode_attention_htp(
     return reject(invocation, error.what());
   } catch (...) {
     return reject(invocation, "unknown HTP decode-attention failure");
+  }
+}
+
+extern "C" uint32_t tq_encode_append_attention_htp(
+    const TqKvAppendInvocation* append,
+    const TqDecodeAttentionInvocation* attention) {
+  if (append == nullptr || attention == nullptr) {
+    return TQ_STATUS_INVALID_ARGUMENT;
+  }
+  const PerfClock::time_point total_started = PerfClock::now();
+  auto reject_both = [&](const std::string& message) -> uint32_t {
+    std::string append_message = "tq_encode_append_attention_htp: " + message;
+    write_error(append->error_message, append->error_message_bytes,
+                append_message);
+    return reject(attention, message);
+  };
+  try {
+    const uint32_t append_validation = tq_kv_append_validate(append);
+    if (append_validation != TQ_STATUS_OK) {
+      ++g_counters.rejected_calls;
+      return append_validation;
+    }
+    const uint32_t attention_validation =
+        tq_decode_attention_validate(attention);
+    if (attention_validation != TQ_STATUS_OK) {
+      ++g_counters.rejected_calls;
+      return attention_validation;
+    }
+    if (!g_config.configured || !g_config.fused_tq4) {
+      return reject_both("fused TQ4 adapter is not configured");
+    }
+    if (append->kv_buffer != attention->kv_buffer ||
+        append->kv_buffer == nullptr ||
+        append->kv_buffer->encoding != TQ_KV_ENCODING_TURBOQUANT4 ||
+        append->layer != attention->layer ||
+        append->position != attention->attention_mask.query_position ||
+        append->rows != attention->attention_mask.query_rows ||
+        append->kv_heads != attention->kv_heads ||
+        append->head_dim != attention->head_dim ||
+        attention->attention_mask.sequence_length !=
+            append->position + append->rows) {
+      return reject_both("append and attention invocation geometry differs");
+    }
+    const TqKvBufferDescriptor& buffer = *append->kv_buffer;
+    auto session_it = g_sessions.find(buffer.allocation_identity);
+    if (session_it == g_sessions.end()) {
+      return reject_both("allocation was not prepared");
+    }
+    Session& session = *session_it->second;
+    if (!session.descriptor_matches(buffer, attention->query_heads)) {
+      return reject_both("prepared KV geometry changed");
+    }
+    const std::string graph_key = "fused:" + std::to_string(append->rows);
+    auto graph_it = session.graphs.find(graph_key);
+    if (graph_it == session.graphs.end() ||
+        !graph_it->second->buffers.ready) {
+      return reject_both("requested fused row shape was not prepared");
+    }
+    Graph& graph = *graph_it->second;
+    Buffers& buffers = graph.buffers;
+    if (!graph.fused || !graph.tq4) {
+      return reject_both("prepared graph is not fused TQ4");
+    }
+    const uint32_t actual_layer = append->layer;
+    if (actual_layer >= buffers.packed_k_layer_handles.size() ||
+        actual_layer >= buffers.packed_v_layer_handles.size() ||
+        actual_layer >= buffers.k_metadata_layer_handles.size() ||
+        actual_layer >= buffers.v_metadata_layer_handles.size() ||
+        !buffers.packed_k_layer_handles[actual_layer].valid() ||
+        !buffers.packed_v_layer_handles[actual_layer].valid() ||
+        !buffers.k_metadata_layer_handles[actual_layer].valid() ||
+        !buffers.v_metadata_layer_handles[actual_layer].valid()) {
+      return reject_both("invocation layer has no persistent KV plane handles");
+    }
+    if (attention->attention_mask.sequence_length >=
+        g_sequence_buckets.size()) {
+      return reject_both("sequence-length profile bucket is unavailable");
+    }
+    if (append->position >
+            static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        attention->attention_mask.sequence_length >
+            static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+      return reject_both("fused scalar exceeds int32 graph ABI");
+    }
+    for (uint64_t index = 0; index < attention->query.element_count; ++index) {
+      if (!std::isfinite(attention->query.data[index])) {
+        return reject_both("query contains a non-finite value");
+      }
+    }
+    for (uint64_t index = 0; index < append->k_new.element_count; ++index) {
+      if (!std::isfinite(append->k_new.data[index]) ||
+          !std::isfinite(append->v_new.data[index])) {
+        return reject_both("current K/V contains a non-finite value");
+      }
+    }
+    const float* transform_sources[kTq4TransformCount] = {
+        attention->k_transform.signs_in,
+        attention->k_transform.signs_out,
+        attention->k_transform.codebook,
+        attention->v_transform.signs_in,
+        attention->v_transform.signs_out,
+        attention->v_transform.codebook};
+    const uint32_t transform_counts[kTq4TransformCount] = {
+        attention->head_dim, attention->head_dim, kCodebookSize,
+        attention->head_dim, attention->head_dim, kCodebookSize};
+    for (uint32_t transform = 0; transform < kTq4TransformCount; ++transform) {
+      for (uint32_t index = 0; index < transform_counts[transform]; ++index) {
+        if (!std::isfinite(transform_sources[transform][index])) {
+          return reject_both("TQ4 transform contains a non-finite value");
+        }
+      }
+    }
+
+    TqDecodeAttentionMetrics attention_metrics{};
+    if (!calculate_metrics(*attention, &attention_metrics)) {
+      return reject_both("attention read metrics overflow");
+    }
+    const PerfClock::time_point input_copy_started = PerfClock::now();
+    std::memcpy(buffers.query.data(), attention->query.data,
+                static_cast<size_t>(buffers.query_bytes));
+    std::memcpy(buffers.key.data(), append->k_new.data,
+                static_cast<size_t>(buffers.kv_new_bytes));
+    std::memcpy(buffers.value.data(), append->v_new.data,
+                static_cast<size_t>(buffers.kv_new_bytes));
+    g_counters.input_copies = saturating_add(g_counters.input_copies, 3);
+    g_counters.input_copy_bytes = saturating_add(
+        g_counters.input_copy_bytes,
+        saturating_add(buffers.query_bytes,
+                       saturating_add(buffers.kv_new_bytes,
+                                      buffers.kv_new_bytes)));
+    g_counters.input_copy_ns = saturating_add(
+        g_counters.input_copy_ns, elapsed_ns(input_copy_started));
+
+    const PerfClock::time_point transform_started = PerfClock::now();
+    for (uint32_t index = 0; index < kTq4TransformCount; ++index) {
+      const uint64_t bytes = buffers.transforms[index].bytes();
+      std::memcpy(buffers.transforms[index].data(), transform_sources[index],
+                  static_cast<size_t>(bytes));
+      ++g_counters.input_copies;
+      g_counters.input_copy_bytes =
+          saturating_add(g_counters.input_copy_bytes, bytes);
+    }
+    g_counters.transform_copy_ns = saturating_add(
+        g_counters.transform_copy_ns, elapsed_ns(transform_started));
+
+    const PerfClock::time_point scalar_started = PerfClock::now();
+    auto* const scalars = static_cast<int32_t*>(buffers.scalars.data());
+    scalars[0] = static_cast<int32_t>(append->position);
+    scalars[1] = 0;
+    scalars[2] =
+        static_cast<int32_t>(attention->attention_mask.sequence_length);
+    scalars[3] = -1;
+    ++g_counters.input_copies;
+    g_counters.input_copy_bytes =
+        saturating_add(g_counters.input_copy_bytes, 4 * sizeof(int32_t));
+    g_counters.input_copy_ns = saturating_add(
+        g_counters.input_copy_ns, elapsed_ns(scalar_started));
+    std::fill_n(static_cast<float*>(buffers.output.data()),
+                static_cast<size_t>(attention->context.element_count),
+                std::numeric_limits<float>::quiet_NaN());
+
+    GraphInfo& info = *graph.info;
+    std::vector<Qnn_Tensor_t> inputs(
+        info.inputTensors, info.inputTensors + info.numInputTensors);
+    tensor_set_handle(&inputs[0], buffers.query_handle.get());
+    tensor_set_handle(&inputs[1], buffers.key_handle.get());
+    tensor_set_handle(&inputs[2], buffers.value_handle.get());
+    for (uint32_t index = 0; index < kTq4TransformCount; ++index) {
+      tensor_set_handle(&inputs[3 + index],
+                        buffers.transform_handles[index].get());
+    }
+    for (uint32_t index = 0; index < 4; ++index) {
+      tensor_set_handle(&inputs[9 + index], buffers.scalar_handles[index].get());
+    }
+    std::vector<Qnn_Tensor_t> outputs(
+        info.outputTensors, info.outputTensors + info.numOutputTensors);
+    tensor_set_handle(&outputs[0],
+                      buffers.packed_k_layer_handles[actual_layer].get());
+    tensor_set_handle(&outputs[1],
+                      buffers.packed_v_layer_handles[actual_layer].get());
+    tensor_set_handle(&outputs[2],
+                      buffers.k_metadata_layer_handles[actual_layer].get());
+    tensor_set_handle(&outputs[3],
+                      buffers.v_metadata_layer_handles[actual_layer].get());
+    tensor_set_handle(&outputs[4], buffers.output_handle.get());
+
+    const PerfClock::time_point execute_started = PerfClock::now();
+    const Qnn_ErrorHandle_t status = session.qnn.graphExecute(
+        info.graph, inputs.data(), static_cast<uint32_t>(inputs.size()),
+        outputs.data(), static_cast<uint32_t>(outputs.size()), nullptr,
+        nullptr);
+    const uint64_t execute_elapsed = elapsed_ns(execute_started);
+    g_counters.execute_ns =
+        saturating_add(g_counters.execute_ns, execute_elapsed);
+    if (status != QNN_SUCCESS) {
+      return reject_both(
+          "QnnGraph_execute(fused encode-append-attention) failed rc=" +
+          std::to_string(static_cast<unsigned long long>(status)));
+    }
+    ++g_counters.graph_executes;
+
+    const float* const device_output =
+        static_cast<const float*>(buffers.output.data());
+    for (uint64_t index = 0; index < attention->context.element_count; ++index) {
+      if (!std::isfinite(device_output[index])) {
+        return reject_both("fused HTP op produced non-finite context");
+      }
+    }
+    const PerfClock::time_point output_copy_started = PerfClock::now();
+    std::memcpy(attention->context.data, device_output,
+                static_cast<size_t>(buffers.query_bytes));
+    g_counters.output_copy_ns = saturating_add(
+        g_counters.output_copy_ns, elapsed_ns(output_copy_started));
+    ++g_counters.output_copies;
+    g_counters.output_copy_bytes = saturating_add(
+        g_counters.output_copy_bytes, buffers.query_bytes);
+
+    TqKvAppendMetrics append_metrics{};
+    append_metrics.logical_append_bytes =
+        static_cast<uint64_t>(append->rows) * append->kv_heads * 2 *
+        (static_cast<uint64_t>(buffer.packed_token_bytes) +
+         buffer.metadata_token_bytes);
+    const uint64_t total_elapsed = elapsed_ns(total_started);
+    if (append->collect_performance != 0) {
+      append_metrics.append_ns = total_elapsed;
+    }
+    *append->metrics = append_metrics;
+    *attention->metrics = attention_metrics;
+
+    SequenceBucket& bucket =
+        g_sequence_buckets[attention->attention_mask.sequence_length];
+    bucket.calls = saturating_add(bucket.calls, 1);
+    bucket.execute_ns = saturating_add(bucket.execute_ns, execute_elapsed);
+    bucket.total_ns = saturating_add(bucket.total_ns, total_elapsed);
+    ++g_counters.htp_attention_calls;
+    g_counters.attention_total_ns =
+        saturating_add(g_counters.attention_total_ns, total_elapsed);
+    return TQ_STATUS_OK;
+  } catch (const std::bad_alloc&) {
+    return reject_both("out of memory");
+  } catch (const std::exception& error) {
+    return reject_both(error.what());
+  } catch (...) {
+    return reject_both("unknown fused HTP execution failure");
   }
 }
 

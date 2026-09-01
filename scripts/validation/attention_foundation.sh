@@ -85,11 +85,11 @@ replacement = '''  } else if (std::string(opConfig.v1.typeName) == sg_opNameMaxP
         opConfig.v1.numOfOutputs != 1)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   } else if (std::string(opConfig.v1.typeName) == sg_opNameTqAttentionFp16) {
-    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 6 ||
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 7 ||
         opConfig.v1.numOfOutputs != 1)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   } else if (std::string(opConfig.v1.typeName) == sg_opNameTqAttentionTq4) {
-    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 14 ||
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 15 ||
         opConfig.v1.numOfOutputs != 1)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   } else {

@@ -221,18 +221,26 @@ QNN_API ModelError_t QnnModel_composeGraphs(
                input_tensor("sequence_length", QNN_DATATYPE_INT_32,
                             scalar_dims, 4)),
            error);
+  // -1 executes every query head (layer granularity); otherwise the selected
+  // query head is the only output slice written by this invocation.
+  VALIDATE(model.addTensor(
+               "query_head_selector",
+               input_tensor("query_head_selector", QNN_DATATYPE_INT_32,
+                            scalar_dims, 4)),
+           error);
 
 #if TQ_ATTN_TQ4
   const char* inputs[] = {
       "query",       "packed_k",   "packed_v",   "k_metadata",
       "v_metadata",  "k_signs_in", "k_signs_out", "k_codebook",
       "v_signs_in",  "v_signs_out", "v_codebook", "layer",
-      "query_position", "sequence_length"};
-  constexpr uint32_t input_count = 14;
+      "query_position", "sequence_length", "query_head_selector"};
+  constexpr uint32_t input_count = 15;
 #else
   const char* inputs[] = {"query", "packed_k", "packed_v", "layer",
-                          "query_position", "sequence_length"};
-  constexpr uint32_t input_count = 6;
+                          "query_position", "sequence_length",
+                          "query_head_selector"};
+  constexpr uint32_t input_count = 7;
 #endif
 #if TQ_ATTN_PROFILE
   Qnn_Tensor_t outputs[] = {output_tensor("context", query_dims),

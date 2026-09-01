@@ -19,9 +19,10 @@
 //     returns a non-OK status with an error_message.
 //
 // Failure contract (logical commit, not byte rollback):
-//   A single append issues kv_heads*2 sequential executes into distinct
-//   uncommitted slots, so a failure at execute N can leave executes 0..N-1
-//   already written. That is deliberate: the guarantee is logical, not a byte
+//   Head mode issues kv_heads*2 sequential executes; layer mode issues one
+//   all-head K/V execute. Either mode may have written part of the uncommitted
+//   slot when execution fails. That is deliberate: the guarantee is logical,
+//   not a byte
 //   rollback of the whole allocation, and copying the plane to undo it would
 //   cost more than it is worth. Concretely, on any failure:
 //     * committed sequence metadata (committed_tokens / generation) is
@@ -47,7 +48,9 @@
 //     graphs, and the FP32 *input* rpcmem buffers together with their
 //     memhandles (one set per {encoding, rows}).
 //   * PER-APPEND (registered and deregistered inside the call): the KV output
-//     slot memhandles. They are position-dependent -- a persistent handle per
+//     memhandles. Head mode registers position slots; layer mode registers the
+//     four-or-fewer complete layer planes consumed by its one all-head op.
+//     A persistent handle per
 //     (layer, head, token, K/V) slot would require ~458k live registrations for
 //     a 1024-token 28-layer run -- so they are transient by design. Persisting
 //     them would need a whole-plane tensor plus a position input, which is a
@@ -86,6 +89,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <vector>
 
 // Shared validation entry point (runtime/turboquant_full_model.cpp) -- the same checks the
 // CPU kernel performs before it writes anything.
@@ -143,6 +147,8 @@ struct Config {
   std::string provider = "exampleInterfaceProvider";
   std::string model_fp16_decode, model_fp16_prefill;
   std::string model_tq4_decode, model_tq4_prefill;
+  std::string model_layer_fp16_decode, model_layer_fp16_prefill;
+  std::string model_layer_tq4_decode, model_layer_tq4_prefill;
   // Shared-handle mode: the host process already owns a QNN backend/device
   // (the full-model runner's linear runtime).  The adapter then only creates
   // its own context + graphs on those handles -- one backend, one device,
@@ -151,6 +157,7 @@ struct Config {
   const QnnInterface_t* shared_provider = nullptr;
   Qnn_BackendHandle_t shared_backend = nullptr;
   Qnn_DeviceHandle_t shared_device = nullptr;
+  uint32_t granularity = TQ_EXECUTION_GRANULARITY_HEAD;
   bool set = false;
 };
 Config g_cfg;
@@ -288,12 +295,19 @@ struct Graph {
   GraphInfo* gi = nullptr;
   FreeGraphsFn freeFn = nullptr;
   Qnn_ContextHandle_t ctx = nullptr;
+  bool layer = false;
+  bool tq4 = false;
+  uint32_t kv_heads = 0;
 };
 
 // Persistent FP32 input buffers + memhandles for one {encoding, rows} shape.
 struct InputSet {
   RpcBuf values;
   MemHandle h_values;
+  RpcBuf layer_values[2];
+  MemHandle h_layer_values[2];
+  RpcBuf position;
+  MemHandle h_position;
   // TQ4 only: signs_in/signs_out/codebook for K then V.
   RpcBuf transform[6];
   MemHandle h_transform[6];
@@ -306,8 +320,12 @@ struct InputSet {
   // Explicit, not relying on member declaration order: every handle is
   // deregistered while the context is alive, and only then is its rpcmem freed.
   ~InputSet() {
+    h_position.reset();
+    for (int i = 0; i < 2; ++i) h_layer_values[i].reset();
     for (int i = 0; i < 6; ++i) h_transform[i].reset();
     h_values.reset();
+    position.reset();
+    for (int i = 0; i < 2; ++i) layer_values[i].reset();
     for (int i = 0; i < 6; ++i) transform[i].reset();
     values.reset();
   }
@@ -480,18 +498,30 @@ struct Session {
     return true;
   }
 
-  Graph* graph_for(bool tq4, uint32_t rows, std::string* why) {
-    const std::string key = std::string(tq4 ? "tq4:" : "fp16:") + std::to_string(rows);
+  Graph* graph_for(bool tq4, uint32_t rows, uint32_t kv_heads,
+                   std::string* why) {
+    const bool layer = g_cfg.granularity == TQ_EXECUTION_GRANULARITY_LAYER;
+    const std::string key = std::string(layer ? "layer:" : "head:") +
+                            (tq4 ? "tq4:" : "fp16:") +
+                            std::to_string(rows);
     auto found = graphs.find(key);
     if (found != graphs.end()) return &found->second;
-    const std::string& path = tq4 ? (rows == 1 ? g_cfg.model_tq4_decode
-                                               : g_cfg.model_tq4_prefill)
-                                  : (rows == 1 ? g_cfg.model_fp16_decode
-                                               : g_cfg.model_fp16_prefill);
+    const std::string& path = layer
+        ? (tq4 ? (rows == 1 ? g_cfg.model_layer_tq4_decode
+                            : g_cfg.model_layer_tq4_prefill)
+               : (rows == 1 ? g_cfg.model_layer_fp16_decode
+                            : g_cfg.model_layer_fp16_prefill))
+        : (tq4 ? (rows == 1 ? g_cfg.model_tq4_decode
+                            : g_cfg.model_tq4_prefill)
+               : (rows == 1 ? g_cfg.model_fp16_decode
+                            : g_cfg.model_fp16_prefill));
     if (path.empty()) { *why = "no append model configured for this shape"; return nullptr; }
     // Create the map entry first: if this throws, no resource has been acquired
     // yet. Every failure below tears down what it built and erases the entry.
     Graph& g = graphs[key];
+    g.layer = layer;
+    g.tq4 = tq4;
+    g.kv_heads = kv_heads;
     auto abandon = [&](const char* message) -> Graph* {
       if (g.freeFn != nullptr && g.list != nullptr) g.freeFn(&g.list, g.count);
       if (g.ctx != nullptr) q.contextFree(g.ctx, nullptr);
@@ -518,13 +548,19 @@ struct Session {
     }
     g.gi = g.list[0];
     if (g.gi == nullptr) return abandon("composeGraphs returned no graph");
-    const uint32_t expect_in = tq4 ? 4u : 1u;
-    const uint32_t expect_out = tq4 ? 2u : 1u;
+    const uint32_t expect_in = layer ? (tq4 ? 9u : 3u)
+                                     : (tq4 ? 4u : 1u);
+    const uint32_t expect_out = layer ? (tq4 ? 4u : 2u)
+                                      : (tq4 ? 2u : 1u);
     if (g.gi->numInputTensors != expect_in || g.gi->numOutputTensors != expect_out) {
       return abandon("append model I/O arity does not match the encoding");
     }
-    if (tDims(g.gi->inputTensors[0])[2] != rows) {
+    const uint32_t row_dimension = layer ? 1u : 2u;
+    if (tDims(g.gi->inputTensors[0])[row_dimension] != rows) {
       return abandon("append model token dimension does not match rows");
+    }
+    if (layer && tDims(g.gi->inputTensors[0])[2] != kv_heads) {
+      return abandon("all-head append model KV-head dimension mismatch");
     }
     if (q.graphFinalize(g.gi->graph, nullptr, nullptr) != QNN_SUCCESS) {
       return abandon("graphFinalize failed for the append model");
@@ -533,32 +569,61 @@ struct Session {
   }
 
   // Persistent input buffers/handles for one {encoding, rows}.
-  InputSet* inputs_for(bool tq4, uint32_t rows, uint32_t head_dim,
+  InputSet* inputs_for(bool tq4, uint32_t rows, uint32_t kv_heads,
+                       uint32_t head_dim,
                        const Graph& g, std::string* why) {
-    const std::string key = std::string(tq4 ? "tq4:" : "fp16:") + std::to_string(rows);
+    const std::string key = std::string(g.layer ? "layer:" : "head:") +
+                            (tq4 ? "tq4:" : "fp16:") +
+                            std::to_string(rows);
     auto found = inputs.find(key);
     if (found != inputs.end() && found->second.ready) return &found->second;
     InputSet& set = inputs[key];
     set.tq4 = tq4;
-    const uint64_t value_bytes = static_cast<uint64_t>(rows) * head_dim * sizeof(float);
-    if (!set.values.alloc(value_bytes)) { *why = "rpcmem alloc(values) failed"; return nullptr; }
-    const int vfd = set.values.fd();
-    if (vfd < 0) { *why = "rpcmem_to_fd(values) failed"; return nullptr; }
-    if (!reg(g.ctx, vfd, value_bytes, 0, g.gi->inputTensors[0], &set.h_values)) {
-      *why = "memRegister(values) failed"; return nullptr;
+    const uint64_t value_bytes = static_cast<uint64_t>(rows) *
+                                 (g.layer ? kv_heads : 1u) * head_dim *
+                                 sizeof(float);
+    if (g.layer) {
+      for (uint32_t index = 0; index < 2; ++index) {
+        if (!set.layer_values[index].alloc(value_bytes) ||
+            set.layer_values[index].fd() < 0 ||
+            !reg(g.ctx, set.layer_values[index].fd(), value_bytes, 0,
+                 g.gi->inputTensors[index], &set.h_layer_values[index])) {
+          *why = "layer graph input allocation/registration failed";
+          return nullptr;
+        }
+        ++g_counters.persistent_mem_registrations;
+      }
+      const uint32_t position_index = tq4 ? 8u : 2u;
+      if (!set.position.alloc(sizeof(int32_t)) || set.position.fd() < 0 ||
+          !reg(g.ctx, set.position.fd(), sizeof(int32_t), 0,
+               g.gi->inputTensors[position_index], &set.h_position)) {
+        *why = "layer graph position allocation/registration failed";
+        return nullptr;
+      }
+      ++g_counters.persistent_mem_registrations;
+    } else {
+      if (!set.values.alloc(value_bytes)) { *why = "rpcmem alloc(values) failed"; return nullptr; }
+      const int vfd = set.values.fd();
+      if (vfd < 0) { *why = "rpcmem_to_fd(values) failed"; return nullptr; }
+      if (!reg(g.ctx, vfd, value_bytes, 0, g.gi->inputTensors[0], &set.h_values)) {
+        *why = "memRegister(values) failed"; return nullptr;
+      }
+      ++g_counters.persistent_mem_registrations;
     }
-    ++g_counters.persistent_mem_registrations;
     if (tq4) {
       // 0,1,2 = K signs_in/signs_out/codebook ; 3,4,5 = V
       const uint64_t sizes[6] = {head_dim * sizeof(float), head_dim * sizeof(float),
                                  16 * sizeof(float), head_dim * sizeof(float),
                                  head_dim * sizeof(float), 16 * sizeof(float)};
-      const uint32_t tensor_index[6] = {1, 2, 3, 1, 2, 3};
+      const uint32_t head_tensor_index[6] = {1, 2, 3, 1, 2, 3};
       for (int i = 0; i < 6; ++i) {
         if (!set.transform[i].alloc(sizes[i])) { *why = "rpcmem alloc(transform) failed"; return nullptr; }
         const int fd = set.transform[i].fd();
         if (fd < 0) { *why = "rpcmem_to_fd(transform) failed"; return nullptr; }
-        if (!reg(g.ctx, fd, sizes[i], 0, g.gi->inputTensors[tensor_index[i]],
+        const uint32_t tensor_index = g.layer
+            ? 2u + static_cast<uint32_t>(i)
+            : head_tensor_index[i];
+        if (!reg(g.ctx, fd, sizes[i], 0, g.gi->inputTensors[tensor_index],
                  &set.h_transform[i])) {
           *why = "memRegister(transform) failed"; return nullptr;
         }
@@ -694,6 +759,39 @@ extern "C" uint32_t tq_kv_append_htp_configure_shared(
   }
 }
 
+extern "C" uint32_t tq_kv_append_htp_configure_layer_models(
+    const char* fp16_decode, const char* fp16_prefill,
+    const char* tq4_decode, const char* tq4_prefill) {
+  try {
+    if (!g_cfg.set || !g_sessions.empty() || fp16_decode == nullptr ||
+        fp16_prefill == nullptr || tq4_decode == nullptr ||
+        tq4_prefill == nullptr) {
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    g_cfg.model_layer_fp16_decode = fp16_decode;
+    g_cfg.model_layer_fp16_prefill = fp16_prefill;
+    g_cfg.model_layer_tq4_decode = tq4_decode;
+    g_cfg.model_layer_tq4_prefill = tq4_prefill;
+    return TQ_STATUS_OK;
+  } catch (...) {
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+extern "C" uint32_t tq_kv_append_htp_set_granularity(uint32_t granularity) {
+  try {
+    if ((granularity != TQ_EXECUTION_GRANULARITY_HEAD &&
+         granularity != TQ_EXECUTION_GRANULARITY_LAYER) ||
+        !g_sessions.empty()) {
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    g_cfg.granularity = granularity;
+    return TQ_STATUS_OK;
+  } catch (...) {
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
 // Build the session, graph and persistent input buffers up front, before the
 // host runs any graph on its own backend. The two-backend probe
 // (device/tq_two_backend_probe.cpp) shows a second backend created BEFORE any
@@ -716,6 +814,10 @@ extern "C" uint32_t tq_kv_append_htp_prepare(uint64_t allocation_identity,
   };
   try {
     if (!g_cfg.set) { report("adapter is not configured"); return TQ_STATUS_INVALID_ARGUMENT; }
+    if (g_cfg.granularity == TQ_EXECUTION_GRANULARITY_LAYER) {
+      report("layer granularity requires tq_kv_append_htp_prepare_layer");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
     if (rows == 0 || head_dim == 0) { report("bad prepare geometry"); return TQ_STATUS_INVALID_ARGUMENT; }
     const bool tq4 = (encoding == TQ_KV_ENCODING_TURBOQUANT4);
     if (!tq4 && encoding != TQ_KV_ENCODING_FLOAT16) {
@@ -732,15 +834,70 @@ extern "C" uint32_t tq_kv_append_htp_prepare(uint64_t allocation_identity,
     }
     Session& session = *found->second;
     std::string why = "graph unavailable";
-    Graph* graph = session.graph_for(tq4, rows, &why);
+    Graph* graph = session.graph_for(tq4, rows, 1, &why);
     if (graph == nullptr) { report(why.c_str()); return TQ_STATUS_EXECUTION_ERROR; }
-    if (session.inputs_for(tq4, rows, head_dim, *graph, &why) == nullptr) {
+    if (session.inputs_for(tq4, rows, 1, head_dim, *graph, &why) == nullptr) {
       report(why.c_str());
       return TQ_STATUS_EXECUTION_ERROR;
     }
     return TQ_STATUS_OK;
   } catch (...) {
     report("unknown HTP KV append prepare failure");
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
+extern "C" uint32_t tq_kv_append_htp_prepare_layer(
+    uint64_t allocation_identity, uint32_t encoding, uint32_t rows,
+    uint32_t kv_heads, uint32_t head_dim, char* error_message,
+    uint64_t error_message_bytes) {
+  auto report = [&](const char* message) {
+    if (error_message != nullptr && error_message_bytes > 0) {
+      const size_t limit = static_cast<size_t>(error_message_bytes - 1);
+      const size_t length = std::strlen(message);
+      const size_t copied = length < limit ? length : limit;
+      std::memcpy(error_message, message, copied);
+      error_message[copied] = '\0';
+    }
+  };
+  try {
+    if (!g_cfg.set ||
+        g_cfg.granularity != TQ_EXECUTION_GRANULARITY_LAYER) {
+      report("layer append adapter is not configured");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    if (rows == 0 || kv_heads == 0 || head_dim == 0) {
+      report("bad layer prepare geometry");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    const bool tq4 = encoding == TQ_KV_ENCODING_TURBOQUANT4;
+    if (!tq4 && encoding != TQ_KV_ENCODING_FLOAT16) {
+      report("unsupported KV encoding");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    auto found = g_sessions.find(allocation_identity);
+    if (found == g_sessions.end()) {
+      auto created = std::unique_ptr<Session>(new Session());
+      std::string why = "session init failed";
+      if (!created->init(&why)) {
+        report(why.c_str());
+        return TQ_STATUS_EXECUTION_ERROR;
+      }
+      found = g_sessions.emplace(allocation_identity, std::move(created)).first;
+      ++g_counters.sessions_created;
+    }
+    Session& session = *found->second;
+    std::string why = "layer graph unavailable";
+    Graph* graph = session.graph_for(tq4, rows, kv_heads, &why);
+    if (graph == nullptr ||
+        session.inputs_for(tq4, rows, kv_heads, head_dim, *graph, &why) ==
+            nullptr) {
+      report(why.c_str());
+      return TQ_STATUS_EXECUTION_ERROR;
+    }
+    return TQ_STATUS_OK;
+  } catch (...) {
+    report("unknown HTP layer KV append prepare failure");
     return TQ_STATUS_EXECUTION_ERROR;
   }
 }
@@ -919,6 +1076,11 @@ extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation* invocation) {
       return reject(invocation, "unsupported KV encoding for the HTP backend");
     if (b.allocation_base == nullptr)
       return reject(invocation, "KV descriptor has no allocation base");
+    if (g_cfg.granularity == TQ_EXECUTION_GRANULARITY_LAYER &&
+        inv.position > static_cast<uint32_t>(
+                           std::numeric_limits<int32_t>::max())) {
+      return reject(invocation, "append position exceeds int32 graph ABI");
+    }
 
     // ---- 3. finiteness: fail closed BEFORE any device write ----
     const uint64_t elements =
@@ -963,9 +1125,56 @@ extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation* invocation) {
     }
     Session& session = *session_it->second;
     std::string why = "graph unavailable";
-    Graph* graph = session.graph_for(tq4, inv.rows, &why);
+    Graph* graph = session.graph_for(tq4, inv.rows, inv.kv_heads, &why);
     if (graph == nullptr) return reject(invocation, why.c_str());
-    InputSet* inputs = session.inputs_for(tq4, inv.rows, inv.head_dim, *graph, &why);
+    if (graph->layer) {
+      const uint64_t dense_packed_head_stride =
+          static_cast<uint64_t>(b.max_tokens) * b.packed_token_bytes;
+      if (b.packed_head_stride != dense_packed_head_stride ||
+          b.packed_layer_stride !=
+              dense_packed_head_stride * inv.kv_heads) {
+        return reject(invocation,
+                      "all-head append requires dense packed layer planes");
+      }
+      if (tq4) {
+        const uint64_t dense_metadata_head_stride =
+            static_cast<uint64_t>(b.max_tokens) * b.metadata_token_bytes;
+        if (b.metadata_head_stride != dense_metadata_head_stride ||
+            b.metadata_layer_stride !=
+                dense_metadata_head_stride * inv.kv_heads) {
+          return reject(invocation,
+                        "all-head append requires dense metadata layer planes");
+        }
+      }
+      const uint32_t expected_width =
+          tq4 ? inv.head_dim / 2u : inv.head_dim;
+      const Qnn_Tensor_t& packed_key = graph->gi->outputTensors[0];
+      const Qnn_Tensor_t& packed_value = graph->gi->outputTensors[1];
+      if (tRank(packed_key) != 4 || tRank(packed_value) != 4 ||
+          tDims(packed_key)[1] != inv.kv_heads ||
+          tDims(packed_value)[1] != inv.kv_heads ||
+          tDims(packed_key)[2] != b.max_tokens ||
+          tDims(packed_value)[2] != b.max_tokens ||
+          tDims(packed_key)[3] != expected_width ||
+          tDims(packed_value)[3] != expected_width) {
+        return reject(invocation,
+                      "all-head packed output geometry mismatches KV planes");
+      }
+      if (tq4 &&
+          (tRank(graph->gi->outputTensors[2]) != 4 ||
+           tRank(graph->gi->outputTensors[3]) != 4 ||
+           tDims(graph->gi->outputTensors[2])[1] != inv.kv_heads ||
+           tDims(graph->gi->outputTensors[3])[1] != inv.kv_heads ||
+           tDims(graph->gi->outputTensors[2])[2] != b.max_tokens ||
+           tDims(graph->gi->outputTensors[3])[2] != b.max_tokens ||
+           tDims(graph->gi->outputTensors[2])[3] != 1 ||
+           tDims(graph->gi->outputTensors[3])[3] != 1)) {
+        return reject(invocation,
+                      "all-head norm output geometry mismatches KV planes");
+      }
+    }
+    InputSet* inputs = session.inputs_for(tq4, inv.rows, inv.kv_heads,
+                                          inv.head_dim, *graph, &why);
     if (inputs == nullptr) return reject(invocation, why.c_str());
 
     // ---- 6. stage this layer's transforms into the persistent input buffers ----
@@ -983,7 +1192,97 @@ extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation* invocation) {
       g_counters.input_copy_ns += ns_since(copy_started);
     }
 
-    // ---- 7. one execute per (head, K|V); output slot handles are per-append ----
+    // ---- 7. execute according to the selected dispatch granularity --------
+    if (graph->layer) {
+      const uint64_t value_bytes =
+          static_cast<uint64_t>(inv.rows) * inv.kv_heads * inv.head_dim *
+          sizeof(float);
+      const float* value_sources[2] = {inv.k_new.data, inv.v_new.data};
+      const PerfClock::time_point values_copy_started = PerfClock::now();
+      for (uint32_t plane = 0; plane < 2; ++plane) {
+        std::memcpy(inputs->layer_values[plane].get(), value_sources[plane],
+                    static_cast<size_t>(value_bytes));
+        ++g_counters.input_copies;
+        g_counters.input_copy_bytes += value_bytes;
+      }
+      *static_cast<int32_t*>(inputs->position.get()) =
+          static_cast<int32_t>(inv.position);
+      ++g_counters.input_copies;
+      g_counters.input_copy_bytes += sizeof(int32_t);
+      g_counters.input_copy_ns += ns_since(values_copy_started);
+
+      std::vector<Qnn_Tensor_t> graph_inputs(
+          graph->gi->inputTensors,
+          graph->gi->inputTensors + graph->gi->numInputTensors);
+      std::vector<Qnn_Tensor_t> graph_outputs(
+          graph->gi->outputTensors,
+          graph->gi->outputTensors + graph->gi->numOutputTensors);
+      tSetMem(graph_inputs[0], inputs->h_layer_values[0].get());
+      tSetMem(graph_inputs[1], inputs->h_layer_values[1].get());
+      if (tq4) {
+        for (uint32_t index = 0; index < 6; ++index) {
+          tSetMem(graph_inputs[2u + index],
+                  inputs->h_transform[index].get());
+        }
+      }
+      tSetMem(graph_inputs[tq4 ? 8u : 2u], inputs->h_position.get());
+
+      std::vector<std::unique_ptr<MemHandle>> output_handles;
+      output_handles.reserve(graph->gi->numOutputTensors);
+      for (uint32_t plane = 0; plane < 2; ++plane) {
+        const uint64_t packed_offset =
+            (plane == 0 ? b.packed_k_offset : b.packed_v_offset) +
+            static_cast<uint64_t>(inv.layer) * b.packed_layer_stride;
+        auto packed = std::unique_ptr<MemHandle>(new MemHandle());
+        if (!session.reg(graph->ctx, kv_fd, b.allocation_bytes, packed_offset,
+                         graph->gi->outputTensors[plane], packed.get())) {
+          return reject(invocation,
+                        "memRegister(all-head packed KV plane) failed");
+        }
+        ++g_counters.transient_mem_registrations;
+        tSetMem(graph_outputs[plane], packed->get());
+        output_handles.push_back(std::move(packed));
+      }
+      if (tq4) {
+        for (uint32_t plane = 0; plane < 2; ++plane) {
+          const uint64_t norm_offset =
+              (plane == 0 ? b.k_metadata_offset : b.v_metadata_offset) +
+              static_cast<uint64_t>(inv.layer) * b.metadata_layer_stride;
+          const uint32_t tensor_index = 2u + plane;
+          auto norm = std::unique_ptr<MemHandle>(new MemHandle());
+          if (!session.reg(graph->ctx, kv_fd, b.allocation_bytes, norm_offset,
+                           graph->gi->outputTensors[tensor_index], norm.get())) {
+            return reject(invocation,
+                          "memRegister(all-head norm metadata plane) failed");
+          }
+          ++g_counters.transient_mem_registrations;
+          tSetMem(graph_outputs[tensor_index], norm->get());
+          output_handles.push_back(std::move(norm));
+        }
+      }
+      const PerfClock::time_point execute_started = PerfClock::now();
+      const Qnn_ErrorHandle_t rc = session.q.graphExecute(
+          graph->gi->graph, graph_inputs.data(),
+          static_cast<uint32_t>(graph_inputs.size()), graph_outputs.data(),
+          static_cast<uint32_t>(graph_outputs.size()), nullptr, nullptr);
+      g_counters.execute_ns += ns_since(execute_started);
+      if (rc != QNN_SUCCESS) {
+        return reject(invocation,
+                      "QnnGraph_execute(all-head encode-and-append) failed");
+      }
+      ++g_counters.graph_executes;
+#ifdef TQ_KV_APPEND_FAULT_INJECTION
+      if (fail_after_executes() == 1) {
+        return reject(
+            invocation,
+            "injected failure after HTP executes "
+            "(TQ_KV_APPEND_HTP_FAIL_AFTER_EXECUTES; "
+            "TQ_KV_APPEND_FAULT_HOOK_ACTIVE)");
+      }
+#endif
+    } else {
+    // Head granularity: one execute per (head, K|V); output slot handles are
+    // per append.  This is the historical Phase-3 path.
     const uint64_t value_bytes = inputs->values.bytes();
     float* staged = static_cast<float*>(inputs->values.get());
 #ifdef TQ_KV_APPEND_FAULT_INJECTION
@@ -1072,6 +1371,7 @@ extern "C" uint32_t tq_kv_append_htp(const TqKvAppendInvocation* invocation) {
         }
 #endif
       }
+    }
     }
 
     // ---- 8. payload metrics only; the application commits sequence metadata ----
