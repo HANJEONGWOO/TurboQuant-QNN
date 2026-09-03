@@ -2063,7 +2063,10 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
                 'DECODER_BACKEND="${12:-cpu}"',
                 'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
-                'EXECUTION_PLAN="${13:-head-layer}"',
+                'EXECUTION_PLAN="${13:-auto}"',
+                'if [ "$EXECUTION_PLAN" = auto ]; then '
+                'if [ "$KV_APPEND_BACKEND" = htp ] && [ "$ATTENTION_BACKEND" = htp ]; then '
+                'EXECUTION_PLAN=layer-layer; else EXECUTION_PLAN=head-layer; fi; fi',
                 'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|layer-fused) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
                 'BACKEND_ARGS=""',
                 'if [ "$KV_APPEND_BACKEND" = htp ]; then '
@@ -2152,7 +2155,10 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'case "$ATTENTION_SHADOW_SEQUENCES" in none) ;; *[!0-9,]*|,*|*,|*,,*) echo "invalid attention shadow sequences" >&2; exit 64 ;; esac',
             'DECODER_BACKEND="${12:-cpu}"',
             'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
-            'EXECUTION_PLAN="${13:-head-layer}"',
+            'EXECUTION_PLAN="${13:-auto}"',
+            'if [ "$EXECUTION_PLAN" = auto ]; then '
+            'if [ "$KV_APPEND_BACKEND" = htp ] && [ "$ATTENTION_BACKEND" = htp ]; then '
+            'EXECUTION_PLAN=layer-layer; else EXECUTION_PLAN=head-layer; fi; fi',
             'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|layer-fused) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
             'BACKEND_ARGS=""',
             'if [ "$KV_APPEND_BACKEND" = htp ]; then '
@@ -3345,6 +3351,30 @@ def _parse_attention_shadow_summary(
     return result
 
 
+def _resolve_decoder_execution_plan(
+    requested: str,
+    *,
+    kv_append_backend: str,
+    attention_backend: str,
+) -> str:
+    if requested not in (
+        "auto",
+        "head-head",
+        "head-layer",
+        "layer-head",
+        "layer-layer",
+        "layer-fused",
+    ):
+        raise ValueError("invalid --decoder-execution-plan")
+    if requested == "auto":
+        return (
+            "layer-layer"
+            if kv_append_backend == "htp" and attention_backend == "htp"
+            else "head-layer"
+        )
+    return requested
+
+
 def run_device(args: argparse.Namespace) -> None:
     artifact_dir = args.artifact_dir.resolve()
     stage_dir = args.stage_dir.resolve()
@@ -3409,17 +3439,11 @@ def run_device(args: argparse.Namespace) -> None:
     decoder_backend = str(getattr(args, "decoder_backend", "cpu"))
     if decoder_backend not in ("cpu", "htp"):
         raise ValueError("--decoder-backend must be cpu or htp")
-    decoder_execution_plan = str(
-        getattr(args, "decoder_execution_plan", "head-layer")
+    decoder_execution_plan = _resolve_decoder_execution_plan(
+        str(getattr(args, "decoder_execution_plan", "auto")),
+        kv_append_backend=kv_append_backend,
+        attention_backend=attention_backend,
     )
-    if decoder_execution_plan not in (
-        "head-head",
-        "head-layer",
-        "layer-head",
-        "layer-layer",
-        "layer-fused",
-    ):
-        raise ValueError("invalid --decoder-execution-plan")
     if decoder_execution_plan == "layer-fused" and kv_mode != "tq4-lm-wht":
         raise ValueError("layer-fused execution currently requires tq4-lm-wht")
     if decoder_execution_plan != "head-layer" and (
@@ -3921,9 +3945,12 @@ def parse_args() -> argparse.Namespace:
     )
     run.add_argument(
         "--decoder-execution-plan",
-        choices=("head-head", "head-layer", "layer-head", "layer-layer", "layer-fused"),
-        default="head-layer",
-        help="KV encode-and-append / attention graph dispatch granularity",
+        choices=("auto", "head-head", "head-layer", "layer-head", "layer-layer", "layer-fused"),
+        default="auto",
+        help=(
+            "KV encode-and-append / attention graph dispatch granularity; "
+            "auto selects layer-layer for joint HTP and head-layer otherwise"
+        ),
     )
     run.add_argument(
         "--cpu-attention-algorithm",

@@ -3756,7 +3756,9 @@ struct RunnerOptions {
   std::string kv_capacity = "plan";
   // Orthogonal graph-dispatch ablation.  The historical implementation is
   // head-wise encode-and-append plus layer-wise all-head attention.
-  std::string decoder_execution_plan = "head-layer";
+  // AUTO selects the validated layer/layer plan whenever both KV operations
+  // run on HTP, while retaining the compatible path for CPU-backed runs.
+  std::string decoder_execution_plan = "auto";
 };
 
 size_t parse_size_option(const std::string& text, const std::string& name) {
@@ -3895,12 +3897,19 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   if (result.kv_capacity != "plan" && result.kv_capacity != "active") {
     fail("--kv-capacity must be plan or active");
   }
+  if (result.decoder_execution_plan == "auto") {
+    result.decoder_execution_plan =
+        result.kv_append_backend == "htp" &&
+                result.attention_backend == "htp"
+            ? "layer-layer"
+            : "head-layer";
+  }
   if (result.decoder_execution_plan != "head-head" &&
       result.decoder_execution_plan != "head-layer" &&
       result.decoder_execution_plan != "layer-head" &&
       result.decoder_execution_plan != "layer-layer" &&
       result.decoder_execution_plan != "layer-fused") {
-    fail("--decoder-execution-plan must be head-head, head-layer, "
+    fail("--decoder-execution-plan must be auto, head-head, head-layer, "
          "layer-head, layer-layer or layer-fused");
   }
   if (result.decoder_execution_plan == "layer-fused" &&
@@ -6563,7 +6572,7 @@ void usage() {
                "[--kv-append-adapter-dir DIR] "
                "[--attention-backend cpu|htp] "
                "[--attention-adapter-dir DIR] "
-               "[--decoder-execution-plan head-head|head-layer|layer-head|layer-layer|layer-fused] "
+               "[--decoder-execution-plan auto|head-head|head-layer|layer-head|layer-layer|layer-fused] "
                "[--decoder-backend cpu|htp] "
                "[--decoder-adapter-dir DIR] "
                "[--cpu-attention-algorithm two-pass|packed-online] "

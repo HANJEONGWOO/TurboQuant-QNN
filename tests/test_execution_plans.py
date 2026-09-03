@@ -90,9 +90,32 @@ def test_layer_append_is_one_allhead_op_and_head_attention_selects_query_heads()
     assert "query_head_selector >= static_cast<int32_t>(query_heads)" in attention_op
 
 
-def test_default_execution_plan_preserves_the_historical_head_layer_path() -> None:
+@pytest.mark.parametrize(
+    ("requested", "append_backend", "attention_backend", "expected"),
+    (
+        ("auto", "htp", "htp", "layer-layer"),
+        ("auto", "cpu", "cpu", "head-layer"),
+        ("auto", "htp", "cpu", "head-layer"),
+        ("layer-fused", "htp", "htp", "layer-fused"),
+    ),
+)
+def test_execution_plan_auto_resolution(
+    requested: str,
+    append_backend: str,
+    attention_backend: str,
+    expected: str,
+) -> None:
+    assert full_model._resolve_decoder_execution_plan(
+        requested,
+        kv_append_backend=append_backend,
+        attention_backend=attention_backend,
+    ) == expected
+
+
+def test_default_execution_plan_selects_layer_layer_for_joint_htp() -> None:
     runner = (ROOT / "device/runtime/turboquant_full_model.cpp").read_text()
-    assert 'std::string decoder_execution_plan = "head-layer"' in runner
+    assert 'std::string decoder_execution_plan = "auto"' in runner
+    assert '? "layer-layer"' in runner
     assert "TQ_EXECUTION_PLAN name=" in runner
     assert "tq_kv_append_htp_prepare_layer" in runner
     assert "tq_decode_attention_htp_set_granularity" in runner

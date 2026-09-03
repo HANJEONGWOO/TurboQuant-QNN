@@ -62,6 +62,7 @@ executes both operations inside one graph and one custom op per layer:
 All five cases are runtime-selectable without rebuilding the runner:
 
 ```text
+--decoder-execution-plan auto
 --decoder-execution-plan head-head
 --decoder-execution-plan head-layer
 --decoder-execution-plan layer-head
@@ -69,10 +70,12 @@ All five cases are runtime-selectable without rebuilding the runner:
 --decoder-execution-plan layer-fused
 ```
 
-`layer-fused` currently targets `--kv-mode tq4-lm-wht`; selecting it with
-FP16 or without both HTP append and HTP attention fails closed.
+`auto` is the default. It selects `layer-layer` for both FP16 and TQ4 whenever
+append and attention both use HTP, and retains `head-layer` for CPU-backed or
+mixed-backend compatibility runs. `layer-fused` remains an explicit TQ4-only
+ablation; selecting it with FP16 or without both HTP backends fails closed.
 
-`head-layer` is the compatibility default. “Attention head” always means a
+“Attention head” always means a
 Query head (32 for Qwen3-4B), while encode-and-append uses KV heads (8, with
 separate K and V graphs). Layer-wise append is one all-head custom op that
 encodes K and V and writes their complete CURRENT_PACKED layer planes directly.
