@@ -215,6 +215,8 @@ def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path:
         "device/tq_decode_attention_htp.cpp",
         "device/tq_decoder_resident_htp.cpp",
         "device/tq_decoder_resident_api.h",
+        "device/tq_decoder_layer_htp.cpp",
+        "device/tq_decoder_layer_api.h",
         "device/turboquant_custom_op_api.h",
     )
     assert FULL_MODEL_NATIVE_SOURCE_FILES == expected_files
@@ -1885,9 +1887,13 @@ def _chunk_device_log(
     output_dir: str = "outputs_fp16",
     pid: int = 7654,
     chunk_limit: int | None = None,
+    execution_plan: str = "head-layer",
 ) -> str:
+    shards = manifest["context_shards"]
+    if execution_plan == "decoder-layer":
+        shards = [{**shards[-1], "index": 0}]
     context_bytes = sum(
-        int(shard["context_bytes"]) for shard in manifest["context_shards"]
+        int(shard["context_bytes"]) for shard in shards
     )
     lines = [
         f"FULL_MODEL_PID pid={pid}",
@@ -1897,7 +1903,7 @@ def _chunk_device_log(
         f"checksum=30 pid={pid}",
         f"QNN_CONTEXT_SWITCHING_READY persistent_binary=1 memory_limit_hint_mb=512 pid={pid}",
     ]
-    for shard in manifest["context_shards"]:
+    for shard in shards:
         lines.extend(
             (
                 f"QNN_CONTEXT_BINARY_MMAP shard={shard['index']} "
@@ -1909,8 +1915,8 @@ def _chunk_device_log(
             )
         )
     lines.append(
-        f"FULL_MODEL_CONTEXTS_READY count={len(manifest['context_shards'])} "
-        f"graphs={len(manifest['graphs'])} pid={pid}"
+        f"FULL_MODEL_CONTEXTS_READY count={len(shards)} "
+        f"graphs={sum(len(s['graph_keys']) for s in shards)} pid={pid}"
     )
     if chunk_limit is None:
         lines.append(
@@ -1923,7 +1929,7 @@ def _chunk_device_log(
             f"chunk_limit=1 input_tokens=128 diagnostic_targets=127 "
             f"ppl_eligible=0 pid={pid}"
         )
-    for event in expected_event_stream(manifest, chunk_limit=chunk_limit):
+    for event in expected_event_stream(manifest, chunk_limit=chunk_limit, execution_plan=execution_plan):
         if event[0] == "HTP":
             _, step, layer, op, graph = event
             lines.append(
@@ -1975,7 +1981,32 @@ def _chunk_device_log(
             f"FULL_MODEL_OK pid={pid}",
         )
     )
+    if manifest["weight_quantization"]["profile"] == WEIGHT_PROFILE_ALL_FP16:
+        lines = [line for line in lines if not line.startswith(("A16_TRANSPORT_READY ", "A16_SATURATION_SUMMARY "))]
+        lines.insert(1, f"FP16_TRANSPORT_READY abi=fp16_ieee_direct_v1 method=direct_ieee_fp16 rounding=IEEE_RNE calibration=none pid={pid}")
     return "\n".join(lines)
+
+
+def test_decoder_layer_event_schedule_counts_only_one_layer_graph_and_lm():
+    manifest = _chunk_manifest()
+    fp16 = _fp16_manifest()
+    for key in ("weight_quantization", "activation_transport", "calibration"):
+        manifest[key] = fp16[key]
+    manifest.pop("calibration_source", None)
+    for graph in manifest["graphs"].values():
+        graph["quantization"] = dict(manifest["weight_quantization"]["ops"][graph["op"]])
+        graph["qnn"] = _qnn_fp16(graph)
+        graph.pop("calibration", None)
+    kwargs = dict(expected_kv_mode="tq4-lm-wht", expected_output_dir="outputs_tq4",
+                  chunk_limit=1, execution_plan="decoder-layer")
+    log = _chunk_device_log(manifest, kv_mode="tq4-lm-wht", output_dir="outputs_tq4",
+                            chunk_limit=1, execution_plan="decoder-layer")
+    result = verify_device_log(manifest, log, **kwargs)
+    assert result["contexts"] == result["graphs_resident"] == 1
+    assert result["htp_calls"] == 29
+    assert result["kv_commits"] == 28
+    with pytest.raises(RuntimeError, match="order differs"):
+        verify_device_log(manifest, log.replace("op=decoder_layer", "op=q_proj", 1), **kwargs)
 
 
 def test_chunk_device_log_markers_are_fail_closed_and_policy_bound():

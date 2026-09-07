@@ -1,0 +1,898 @@
+// One graphExecute per full decoder layer, with persistent rpcmem bindings.
+#include "tq_decoder_layer_api.h"
+
+#include "HTP/QnnHtpMem.h"
+#include "QnnContext.h"
+#include "QnnInterface.h"
+#include "QnnMem.h"
+#include "QnnTensor.h"
+#include "System/QnnSystemInterface.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <limits>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <tuple>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+// CURRENT_PACKED v1 LayerState: uint32 committed_tokens at byte 0,
+// uint32 reserved, uint64 generation, then 48 reserved bytes.
+constexpr uint64_t kLayerMetadataBytes = 64;
+constexpr uint64_t kCacheHeaderBytes = 256;
+constexpr uint32_t kLayersPerShard = 4;
+using RpcAlloc = void* (*)(int, uint32_t, int);
+using RpcFree = void (*)(void*);
+using RpcFd = int (*)(void*);
+using SystemProviders = Qnn_ErrorHandle_t (*)(const QnnSystemInterface_t***,
+                                              uint32_t*);
+
+struct Configuration {
+  QNN_INTERFACE_VER_TYPE qnn{};
+  QNN_SYSTEM_INTERFACE_VER_TYPE system{};
+  Qnn_BackendHandle_t backend = nullptr;
+  Qnn_DeviceHandle_t device = nullptr;
+  void* system_library = nullptr;
+  void* rpc_library = nullptr;
+  RpcAlloc rpc_alloc = nullptr;
+  RpcFree rpc_free = nullptr;
+  RpcFd rpc_fd = nullptr;
+  bool configured = false;
+};
+Configuration g_config;
+TqDecoderLayerCounters g_counters{};
+
+// Prepare-only diagnostics survive a lost ADB process and cannot turn a
+// missing /proc measurement into an inference failure.
+void prepare_diagnostic(uint32_t layer, const char* phase) noexcept {
+  char rss[32] = "unknown";
+  char hwm[32] = "unknown";
+  if (FILE* status = std::fopen("/proc/self/status", "r")) {
+    char line[256]{};
+    while (std::fgets(line, sizeof(line), status) != nullptr) {
+      unsigned long long value = 0;
+      if (std::sscanf(line, "VmRSS: %llu", &value) == 1)
+        std::snprintf(rss, sizeof(rss), "%llu", value);
+      else if (std::sscanf(line, "VmHWM: %llu", &value) == 1)
+        std::snprintf(hwm, sizeof(hwm), "%llu", value);
+    }
+    (void)std::fclose(status);
+  }
+  std::fprintf(stderr,
+               "DECODER_LAYER_PREPARE context=%u layer=%u phase=%s "
+               "persistent_mem_registrations=%llu rss_kb=%s hwm_kb=%s\n",
+               layer / kLayersPerShard, layer, phase,
+               static_cast<unsigned long long>(g_counters.persistent_mem_registrations),
+               rss, hwm);
+  (void)std::fflush(stderr);
+}
+
+uint64_t elapsed(Clock::time_point start) {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start)
+          .count());
+}
+
+void error_text(char* output, uint64_t capacity, const std::string& message) {
+  if (output == nullptr || capacity == 0) return;
+  const auto size = static_cast<size_t>(
+      std::min<uint64_t>(capacity - 1, message.size()));
+  std::memcpy(output, message.data(), size);
+  output[size] = '\0';
+}
+
+uint32_t reject(char* output, uint64_t capacity, const std::string& message,
+                uint32_t status = TQ_STATUS_INVALID_ARGUMENT) {
+  ++g_counters.rejected_calls;
+  error_text(output, capacity, message);
+  return status;
+}
+
+void require(bool condition, const std::string& message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+void check(Qnn_ErrorHandle_t status, const char* operation) {
+  require(status == QNN_SUCCESS,
+          std::string(operation) + " failed rc=" +
+              std::to_string(static_cast<unsigned long long>(status)));
+}
+
+uint64_t product(uint64_t a, uint64_t b) {
+  require(a == 0 || b <= std::numeric_limits<uint64_t>::max() / a,
+          "decoder-layer tensor size overflow");
+  return a * b;
+}
+
+bool inside(uint64_t total, uint64_t offset, uint64_t bytes) {
+  return offset <= total && bytes <= total - offset;
+}
+
+Qnn_DataType_t dtype(const Qnn_Tensor_t& tensor) {
+  return tensor.version == QNN_TENSOR_VERSION_1 ? tensor.v1.dataType
+                                               : tensor.v2.dataType;
+}
+uint32_t rank(const Qnn_Tensor_t& tensor) {
+  return tensor.version == QNN_TENSOR_VERSION_1 ? tensor.v1.rank
+                                               : tensor.v2.rank;
+}
+uint32_t* dimensions(const Qnn_Tensor_t& tensor) {
+  return tensor.version == QNN_TENSOR_VERSION_1 ? tensor.v1.dimensions
+                                               : tensor.v2.dimensions;
+}
+const char* tensor_name(const Qnn_Tensor_t& tensor) {
+  return tensor.version == QNN_TENSOR_VERSION_1 ? tensor.v1.name
+                                               : tensor.v2.name;
+}
+
+void bind_handle(Qnn_Tensor_t* tensor, Qnn_MemHandle_t handle) {
+  if (tensor->version == QNN_TENSOR_VERSION_1) {
+    tensor->v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    tensor->v1.memHandle = handle;
+  } else {
+    tensor->v2.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+    tensor->v2.memHandle = handle;
+  }
+}
+
+struct RpcBuffer {
+  uint8_t* data = nullptr;
+  uint64_t bytes = 0;
+  RpcBuffer() = default;
+  RpcBuffer(const RpcBuffer&) = delete;
+  RpcBuffer& operator=(const RpcBuffer&) = delete;
+  ~RpcBuffer() { clear(); }
+  void clear() {
+    if (data != nullptr && g_config.rpc_free != nullptr)
+      g_config.rpc_free(data);
+    data = nullptr;
+    bytes = 0;
+  }
+  void allocate(uint64_t size) {
+    require(size != 0 &&
+                size <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
+            "invalid decoder-layer rpcmem allocation size");
+    data = static_cast<uint8_t*>(
+        g_config.rpc_alloc(25, 1, static_cast<int>(size)));
+    require(data != nullptr, "decoder-layer rpcmem_alloc failed");
+    bytes = size;
+    std::memset(data, 0, static_cast<size_t>(size));
+    require(g_config.rpc_fd(data) >= 0,
+            "decoder-layer rpcmem allocation has no fd");
+  }
+};
+
+struct GraphIo {
+  uint32_t input_count = 0;
+  Qnn_Tensor_t* inputs = nullptr;
+  uint32_t output_count = 0;
+  Qnn_Tensor_t* outputs = nullptr;
+};
+
+using RegistrationKey =
+    std::tuple<int, uint64_t, uint64_t, Qnn_DataType_t, std::vector<uint32_t>>;
+
+// One owner per serialized context. Its metadata backs all tensor name/dimension
+// pointers in the four borrowed layer graphs; it outlives those layers/handles.
+struct Shard {
+  void* binary = MAP_FAILED;
+  uint64_t binary_bytes = 0;
+  QnnSystemContext_Handle_t metadata = nullptr;
+  Qnn_ContextHandle_t context = nullptr;
+  std::map<std::string, GraphIo> graphs;
+  std::map<RegistrationKey, Qnn_MemHandle_t> handles;
+  Shard() = default;
+  Shard(const Shard&) = delete;
+  Shard& operator=(const Shard&) = delete;
+  ~Shard() {
+    for (const auto& entry : handles) {
+      const auto handle = entry.second;
+      if (handle != nullptr && g_config.qnn.memDeRegister != nullptr)
+        (void)g_config.qnn.memDeRegister(&handle, 1);
+    }
+    if (context != nullptr && g_config.qnn.contextFree != nullptr)
+      (void)g_config.qnn.contextFree(context, nullptr);
+    if (metadata != nullptr && g_config.system.systemContextFree != nullptr)
+      (void)g_config.system.systemContextFree(metadata);
+    if (binary != MAP_FAILED)
+      (void)munmap(binary, static_cast<size_t>(binary_bytes));
+  }
+};
+
+struct Layer {
+  Shard* shard = nullptr;  // owns every shared and layer-specific memhandle
+  Qnn_ContextHandle_t context = nullptr;  // borrowed from Session::shards
+  Qnn_GraphHandle_t graph = nullptr;
+  std::vector<Qnn_Tensor_t> inputs;
+  std::vector<Qnn_Tensor_t> outputs;
+  std::vector<std::vector<Qnn_Tensor_t>> slot_outputs;
+  std::map<std::string, TqDecoderResidentTensor> views;
+  bool output_valid = false;
+  Layer() = default;
+  Layer(const Layer&) = delete;
+  Layer& operator=(const Layer&) = delete;
+};
+
+struct Session {
+  uint32_t rows = 0;
+  uint32_t next_layer = 0;
+  uint32_t active_position = 0;
+  TqDecoderWorkspaceDescriptor workspace{};
+  TqKvBufferDescriptor kv{};
+  RpcBuffer control;
+  RpcBuffer debug_residual;
+  // Reverse destruction drops borrowed layer tensors, then each shard releases
+  // its unique memhandles/context before adapter-owned rpcmem buffers.
+  std::vector<std::unique_ptr<Shard>> shards;
+  std::vector<std::unique_ptr<Layer>> layers;
+};
+std::unique_ptr<Session> g_session;
+
+const QnnSystemContext_GraphInfo_t* binary_graphs(
+    const QnnSystemContext_BinaryInfo_t& info, uint32_t* count) {
+  if (info.version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1) {
+    *count = info.contextBinaryInfoV1.numGraphs;
+    return info.contextBinaryInfoV1.graphs;
+  }
+  if (info.version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2) {
+    *count = info.contextBinaryInfoV2.numGraphs;
+    return info.contextBinaryInfoV2.graphs;
+  }
+  if (info.version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3) {
+    *count = info.contextBinaryInfoV3.numGraphs;
+    return info.contextBinaryInfoV3.graphs;
+  }
+  throw std::runtime_error("unsupported decoder-layer binary metadata version");
+}
+
+const char* graph_info(const QnnSystemContext_GraphInfo_t& graph,
+                       uint32_t* input_count, Qnn_Tensor_t** inputs,
+                       uint32_t* output_count, Qnn_Tensor_t** outputs) {
+#define TQ_LAYER_GRAPH_INFO(V)                                              \
+  if (graph.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_##V) {          \
+    *input_count = graph.graphInfoV##V.numGraphInputs;                       \
+    *inputs = graph.graphInfoV##V.graphInputs;                               \
+    *output_count = graph.graphInfoV##V.numGraphOutputs;                     \
+    *outputs = graph.graphInfoV##V.graphOutputs;                             \
+    return graph.graphInfoV##V.graphName;                                    \
+  }
+  TQ_LAYER_GRAPH_INFO(1)
+  TQ_LAYER_GRAPH_INFO(2)
+  TQ_LAYER_GRAPH_INFO(3)
+#undef TQ_LAYER_GRAPH_INFO
+  throw std::runtime_error("unsupported decoder-layer graph metadata version");
+}
+
+void tensor_check(const Qnn_Tensor_t& tensor, Qnn_DataType_t type,
+                  const std::vector<uint32_t>& expected) {
+  require(tensor.version == QNN_TENSOR_VERSION_1 ||
+              tensor.version == QNN_TENSOR_VERSION_2,
+          "unsupported decoder-layer tensor version");
+  require(dtype(tensor) == type && rank(tensor) == expected.size() &&
+              dimensions(tensor) != nullptr,
+          "decoder-layer tensor type/rank mismatch");
+  for (size_t i = 0; i < expected.size(); ++i)
+    require(dimensions(tensor)[i] == expected[i],
+            "decoder-layer tensor dimension mismatch");
+}
+
+void register_tensor(Layer* layer, Qnn_Tensor_t* tensor, uint8_t* allocation,
+                     uint64_t total, uint64_t offset, uint64_t bytes) {
+  require(allocation != nullptr && inside(total, offset, bytes),
+          "decoder-layer registered tensor exceeds its allocation");
+  const int fd = g_config.rpc_fd(allocation);
+  require(fd >= 0, "decoder-layer requires rpcmem workspace and KV storage");
+  require(layer->shard != nullptr && layer->context == layer->shard->context &&
+              rank(*tensor) != 0 && dimensions(*tensor) != nullptr,
+          "decoder-layer tensor has no valid owning context or shape");
+  RegistrationKey key{fd, offset, bytes, dtype(*tensor),
+                      std::vector<uint32_t>(dimensions(*tensor),
+                                            dimensions(*tensor) + rank(*tensor))};
+  // QNN rejects re-registering a shared workspace region in the same context.
+  // Match the complete memory contract, never reuse across separate shards.
+  const auto registration = layer->shard->handles.emplace(std::move(key), nullptr);
+  auto& handle = registration.first->second;
+  if (!registration.second) {
+    require(handle != nullptr, "decoder-layer shared memhandle is not registered");
+    bind_handle(tensor, handle);
+    return;
+  }
+  QnnMemHtp_Descriptor_t htp{};
+  htp.type = QNN_HTP_MEM_SHARED_BUFFER;
+  htp.size = total;
+  htp.sharedBufferConfig.fd = fd;
+  htp.sharedBufferConfig.offset = offset;
+  Qnn_MemDescriptor_t descriptor{};
+  descriptor.memShape.numDim = rank(*tensor);
+  descriptor.memShape.dimSize = dimensions(*tensor);
+  descriptor.dataType = dtype(*tensor);
+  descriptor.memType = QNN_MEM_TYPE_CUSTOM;
+  descriptor.customInfo = &htp;
+  const auto start = Clock::now();
+  const auto status =
+      g_config.qnn.memRegister(layer->context, &descriptor, 1, &handle);
+  g_counters.mem_registration_ns += elapsed(start);
+  check(status, "decoder-layer memRegister");
+  require(handle != nullptr, "decoder-layer memRegister returned null");
+  bind_handle(tensor, handle);
+  ++g_counters.persistent_mem_registrations;
+}
+
+void bind_workspace(Session* session, Layer* layer, Qnn_Tensor_t* tensor,
+                    const TqDecoderResidentTensor& view,
+                    const std::vector<uint32_t>& shape, uint32_t type,
+                    bool output) {
+  const uint64_t element_bytes = type == TQ_DECODER_TENSOR_FLOAT32 ? 4 : 2;
+  uint64_t elements = 1;
+  for (auto dim : shape) elements = product(elements, dim);
+  const uint64_t bytes = product(elements, element_bytes);
+  require(view.data_type == type && view.bytes == bytes &&
+              view.element_count == elements &&
+              inside(session->workspace.allocation_bytes, view.offset, bytes) &&
+              view.data == session->workspace.allocation_base + view.offset,
+          "decoder-layer workspace tensor is malformed");
+  tensor_check(*tensor, type == TQ_DECODER_TENSOR_FLOAT32
+                            ? QNN_DATATYPE_FLOAT_32
+                            : QNN_DATATYPE_FLOAT_16,
+               shape);
+  register_tensor(layer, tensor, session->workspace.allocation_base,
+                  session->workspace.allocation_bytes, view.offset, bytes);
+  if (output) layer->views.emplace(tensor_name(*tensor), view);
+}
+
+void packed_identity_quantization(const Qnn_Tensor_t& tensor) {
+  const auto& quant = tensor.version == QNN_TENSOR_VERSION_1
+                          ? tensor.v1.quantizeParams : tensor.v2.quantizeParams;
+  require(quant.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
+              quant.scaleOffsetEncoding.scale == 1.0f &&
+              quant.scaleOffsetEncoding.offset == 0,
+          "decoder-layer packed KV requires identity quantization");
+}
+
+struct KvSlot { bool value = false; bool norm = false; uint32_t head = 0; };
+
+bool current_slot_name(const std::string& name, KvSlot* slot) {
+  const char* prefixes[] = {"current_packed_k_h", "current_packed_v_h",
+                             "current_norm_k_h", "current_norm_v_h"};
+  for (size_t i = 0; i < 4; ++i) {
+    const std::string prefix = prefixes[i];
+    if (name.rfind(prefix, 0) != 0) continue;
+    require(name.size() == prefix.size() + 3,
+            "decoder-layer current output must have a three-digit head suffix");
+    uint32_t head = 0;
+    for (size_t digit = prefix.size(); digit < name.size(); ++digit) {
+      require(name[digit] >= '0' && name[digit] <= '9',
+              "decoder-layer current output has an invalid head suffix");
+      head = head * 10 + static_cast<uint32_t>(name[digit] - '0');
+    }
+    *slot = KvSlot{i % 2 != 0, i >= 2, head};
+    return true;
+  }
+  return false;
+}
+
+void bind_past_plane(Session* session, Layer* layer, uint32_t index,
+                      Qnn_Tensor_t* tensor, bool value, bool norm) {
+  const auto& kv = session->kv;
+  const uint64_t plane = norm ? (value ? kv.v_metadata_offset : kv.k_metadata_offset)
+                              : (value ? kv.packed_v_offset : kv.packed_k_offset);
+  const uint64_t stride = norm ? kv.metadata_layer_stride : kv.packed_layer_stride;
+  tensor_check(*tensor, norm ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_UFIXED_POINT_8,
+               {1, kv.num_kv_heads, kv.max_tokens, norm ? 1U : kv.head_dim / 2});
+  if (!norm) packed_identity_quantization(*tensor);
+  register_tensor(layer, tensor, kv.allocation_base, kv.allocation_bytes,
+                  plane + index * stride, stride);
+}
+
+void bind_current_slot(Session* session, Layer* layer, uint32_t index,
+                        uint32_t position, Qnn_Tensor_t* tensor, const KvSlot& slot) {
+  const auto& kv = session->kv;
+  require(slot.head < kv.num_kv_heads && position <= kv.max_tokens &&
+              session->rows <= kv.max_tokens - position,
+          "decoder-layer current output slot exceeds cache geometry");
+  const uint64_t plane = slot.norm
+      ? (slot.value ? kv.v_metadata_offset : kv.k_metadata_offset)
+      : (slot.value ? kv.packed_v_offset : kv.packed_k_offset);
+  const uint64_t layer_stride = slot.norm ? kv.metadata_layer_stride : kv.packed_layer_stride;
+  const uint64_t head_stride = slot.norm ? kv.metadata_head_stride : kv.packed_head_stride;
+  const uint64_t token_bytes = slot.norm ? kv.metadata_token_bytes : kv.packed_token_bytes;
+  tensor_check(*tensor, slot.norm ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_UFIXED_POINT_8,
+               {1, 1, session->rows, slot.norm ? 1U : kv.head_dim / 2});
+  if (!slot.norm) packed_identity_quantization(*tensor);
+  register_tensor(layer, tensor, kv.allocation_base, kv.allocation_bytes,
+                  plane + index * layer_stride + slot.head * head_stride + position * token_bytes,
+                  session->rows * token_bytes);
+}
+
+void bind_io(Session* session, Layer* layer, uint32_t index) {
+  const auto& w = session->workspace;
+  const auto hidden_shape = std::vector<uint32_t>{1, 1, w.rows, w.hidden_size};
+  const auto query_shape =
+      std::vector<uint32_t>{1, w.rows, w.query_heads, w.head_dim};
+  std::set<std::string> input_names;
+  for (auto& tensor : layer->inputs) {
+    require(tensor_name(tensor) != nullptr, "unnamed decoder-layer input");
+    const std::string name = tensor_name(tensor);
+    require(input_names.insert(name).second, "duplicate decoder-layer input");
+    if (name == "hidden_in") {
+      bind_workspace(session, layer, &tensor,
+                     index % 2 == 0 ? w.hidden_a : w.hidden_b,
+                     hidden_shape, TQ_DECODER_TENSOR_FLOAT32, false);
+    } else if (name == "position" || name == "sequence_length") {
+      tensor_check(tensor, QNN_DATATYPE_INT_32, {1, 1, 1, 1});
+      register_tensor(layer, &tensor, session->control.data,
+                      session->control.bytes, name == "position" ? 0 : 64, 4);
+    } else if (name == "past_packed_k" || name == "past_packed_v" ||
+               name == "past_norm_k" || name == "past_norm_v") {
+      bind_past_plane(session, layer, index, &tensor,
+                       name == "past_packed_v" || name == "past_norm_v",
+                       name == "past_norm_k" || name == "past_norm_v");
+    } else {
+      throw std::runtime_error("unexpected decoder-layer input: " + name);
+    }
+  }
+  require(input_names == std::set<std::string>{"hidden_in", "position", "sequence_length",
+                                               "past_packed_k", "past_packed_v",
+                                               "past_norm_k", "past_norm_v"},
+          "decoder-layer graph lacks required inputs");
+  std::set<std::string> output_names;
+  for (auto& tensor : layer->outputs) {
+    require(tensor_name(tensor) != nullptr, "unnamed decoder-layer output");
+    const std::string name = tensor_name(tensor);
+    require(output_names.insert(name).second, "duplicate decoder-layer output");
+    KvSlot slot;
+    if (current_slot_name(name, &slot)) {
+      bind_current_slot(session, layer, index, 0, &tensor, slot);
+      continue;
+    }
+    const TqDecoderResidentTensor* view = nullptr;
+    auto shape = hidden_shape;
+    uint32_t type = TQ_DECODER_TENSOR_FLOAT16;
+    if (name == "hidden_out") {
+      view = index % 2 == 0 ? &w.hidden_b : &w.hidden_a;
+      type = TQ_DECODER_TENSOR_FLOAT32;
+    } else if (name == "query" || name == "attention_context") {
+      view = name == "query" ? &w.query : &w.attention_context;
+      shape = query_shape;
+      type = TQ_DECODER_TENSOR_FLOAT32;
+    } else if (name == "key" || name == "value") {
+      view = name == "key" ? &w.key : &w.value;
+      shape = {1, w.rows, w.kv_heads, w.head_dim};
+      type = TQ_DECODER_TENSOR_FLOAT32;
+    } else if (name == "context_f16") {
+      view = &w.attention_context_fp16;
+      shape = query_shape;
+    } else if (name == "attention_norm") view = &w.attention_norm;
+    else if (name == "mlp_norm") view = &w.mlp_norm;
+    else if (name == "gated") {
+      view = &w.gated;
+      shape = {1, 1, w.rows, w.intermediate_size};
+    } else if (name == "q_proj" || name == "k_proj" || name == "v_proj") {
+      view = name == "q_proj" ? &w.q_projection
+                              : (name == "k_proj" ? &w.k_projection : &w.v_projection);
+      shape = {w.rows, (name == "q_proj" ? w.query_heads : w.kv_heads) * w.head_dim};
+    } else if (name == "o_proj" || name == "down_proj") {
+      view = name == "o_proj" ? &w.attention_branch : &w.down;
+      shape = {w.rows, w.hidden_size};
+    } else if (name == "gate_proj" || name == "up_proj") {
+      view = name == "gate_proj" ? &w.gate : &w.up;
+      shape = {w.rows, w.intermediate_size};
+    } else if (name == "residual") {
+      if (session->debug_residual.data == nullptr)
+        session->debug_residual.allocate(w.hidden_a.bytes);
+      tensor_check(tensor, QNN_DATATYPE_FLOAT_32, hidden_shape);
+      register_tensor(layer, &tensor, session->debug_residual.data,
+                      session->debug_residual.bytes, 0, w.hidden_a.bytes);
+      auto debug = w.hidden_a;
+      debug.offset = 0;
+      debug.data = session->debug_residual.data;
+      layer->views.emplace(name, debug);
+      continue;
+    } else {
+      throw std::runtime_error("unexpected decoder-layer output: " + name);
+    }
+    bind_workspace(session, layer, &tensor, *view, shape, type, true);
+  }
+  for (const char* name : {"hidden_out", "query", "attention_context"})
+    require(output_names.count(name) == 1,
+            std::string("decoder-layer graph lacks output: ") + name);
+  for (const char* prefix : {"current_packed_k_h", "current_packed_v_h",
+                              "current_norm_k_h", "current_norm_v_h"}) {
+    for (uint32_t head = 0; head < session->kv.num_kv_heads; ++head) {
+      char name[64]{};
+      std::snprintf(name, sizeof(name), "%s%03u", prefix, head);
+      require(output_names.count(name) == 1,
+              std::string("decoder-layer graph lacks current output: ") + name);
+    }
+  }
+  const uint32_t slots = session->kv.max_tokens / session->rows;
+  layer->slot_outputs.reserve(slots);
+  layer->slot_outputs.push_back(layer->outputs);
+  for (uint32_t slot_index = 1; slot_index < slots; ++slot_index) {
+    auto outputs = layer->outputs;
+    for (auto& tensor : outputs) {
+      KvSlot slot;
+      if (current_slot_name(tensor_name(tensor), &slot))
+        bind_current_slot(session, layer, index, slot_index * session->rows, &tensor, slot);
+    }
+    layer->slot_outputs.push_back(std::move(outputs));
+  }
+}
+
+Shard* load_shard(Session* session, const std::string& directory,
+                   uint32_t shard_index, uint32_t requested_layers) {
+  if (shard_index < session->shards.size()) return session->shards[shard_index].get();
+  require(shard_index == session->shards.size(), "decoder-layer shards must load in order");
+  const uint32_t first_layer = shard_index * kLayersPerShard;
+  char file_name[96]{};
+  std::snprintf(file_name, sizeof(file_name), "decoder_layers_s%03u_r%u.SM8850.bin",
+                shard_index, session->rows);
+  const std::string path = directory + "/" + file_name;
+  auto shard = std::make_unique<Shard>();
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  require(fd >= 0, "cannot open decoder-layer context: " + path);
+  struct stat status{};
+  if (fstat(fd, &status) != 0 || status.st_size <= 0) {
+    (void)close(fd);
+    throw std::runtime_error("invalid decoder-layer context file: " + path);
+  }
+  shard->binary_bytes = static_cast<uint64_t>(status.st_size);
+  shard->binary = mmap(nullptr, static_cast<size_t>(shard->binary_bytes), PROT_READ,
+                        MAP_PRIVATE, fd, 0);
+  (void)close(fd);
+  require(shard->binary != MAP_FAILED, "cannot mmap decoder-layer context: " + path);
+  check(g_config.system.systemContextCreate(&shard->metadata),
+        "decoder-layer systemContextCreate");
+  const QnnSystemContext_BinaryInfo_t* info = nullptr;
+  if (g_config.system.systemContextGetMetaData != nullptr) {
+    check(g_config.system.systemContextGetMetaData(
+              shard->metadata, shard->binary, shard->binary_bytes, &info),
+          "decoder-layer systemContextGetMetaData");
+  } else {
+    Qnn_ContextBinarySize_t info_size = 0;
+    check(g_config.system.systemContextGetBinaryInfo(
+              shard->metadata, shard->binary, shard->binary_bytes, &info, &info_size),
+          "decoder-layer systemContextGetBinaryInfo");
+  }
+  require(info != nullptr, "decoder-layer binary metadata is null");
+  uint32_t graph_count = 0;
+  const auto* graphs = binary_graphs(*info, &graph_count);
+  const uint32_t required_graphs = std::min(kLayersPerShard, requested_layers - first_layer);
+  const uint32_t available_graphs = std::min(kLayersPerShard, session->kv.num_layers - first_layer);
+  require(graphs != nullptr && graph_count >= required_graphs && graph_count <= available_graphs,
+          "decoder-layer shard graph count differs from requested layer prefix");
+  for (uint32_t i = 0; i < graph_count; ++i) {
+    GraphIo io;
+    const char* name = graph_info(graphs[i], &io.input_count, &io.inputs,
+                                  &io.output_count, &io.outputs);
+    require(name != nullptr && io.input_count == 7 &&
+                io.output_count >= session->kv.num_kv_heads * 4 + 3 &&
+                io.inputs != nullptr && io.outputs != nullptr,
+            "decoder-layer shard graph IO count is invalid");
+    require(shard->graphs.emplace(name, io).second, "duplicate decoder-layer graph name in shard");
+  }
+  // A partial diagnostic may provide only its requested prefix, while a full
+  // production prepare requires all four consecutive layer graphs per shard.
+  for (uint32_t i = 0; i < graph_count; ++i) {
+    char expected[96]{};
+    std::snprintf(expected, sizeof(expected), "tq_decoder_layer_l%03u_r%u",
+                  first_layer + i, session->rows);
+    require(shard->graphs.count(expected) == 1,
+            std::string("decoder-layer shard lacks expected graph: ") + expected);
+  }
+  QnnContext_Config_t memory = QNN_CONTEXT_CONFIG_INIT;
+  memory.option = QNN_CONTEXT_CONFIG_MEMORY_LIMIT_HINT;
+  // Match the existing linear runtime's verified context-switching limit.
+  memory.memoryLimitHint = 512;
+  QnnContext_Config_t persistent = QNN_CONTEXT_CONFIG_INIT;
+  persistent.option = QNN_CONTEXT_CONFIG_PERSISTENT_BINARY;
+  persistent.isPersistentBinary = 1;
+  const QnnContext_Config_t* configs[] = {&memory, &persistent, nullptr};
+  prepare_diagnostic(first_layer, "before_context_create");
+  const auto create_status = g_config.qnn.contextCreateFromBinary(
+      g_config.backend, g_config.device, configs, shard->binary,
+      shard->binary_bytes, &shard->context, nullptr);
+  prepare_diagnostic(first_layer, "after_context_create");
+  check(create_status, "decoder-layer contextCreateFromBinary");
+  require(shard->context != nullptr, "decoder-layer contextCreateFromBinary returned null");
+  session->shards.push_back(std::move(shard));
+  ++g_counters.contexts_loaded;
+  return session->shards.back().get();
+}
+
+void load_layer(Session* session, const std::string& directory, uint32_t index,
+                  uint32_t requested_layers) {
+  Shard* shard = load_shard(session, directory, index / kLayersPerShard, requested_layers);
+  char graph_name[96]{};
+  std::snprintf(graph_name, sizeof(graph_name), "tq_decoder_layer_l%03u_r%u", index, session->rows);
+  const auto found = shard->graphs.find(graph_name);
+  require(found != shard->graphs.end(), "decoder-layer graph is absent from its shard");
+  const GraphIo& io = found->second;
+  auto layer = std::make_unique<Layer>();
+  layer->shard = shard;
+  layer->context = shard->context;
+  layer->inputs.assign(io.inputs, io.inputs + io.input_count);
+  layer->outputs.assign(io.outputs, io.outputs + io.output_count);
+  check(g_config.qnn.graphRetrieve(layer->context, graph_name, &layer->graph),
+        "decoder-layer graphRetrieve");
+  require(layer->graph != nullptr, "decoder-layer graphRetrieve returned null");
+  bind_io(session, layer.get(), index);
+  prepare_diagnostic(index, "after_bind_io");
+  (void)madvise(shard->binary, static_cast<size_t>(shard->binary_bytes), MADV_DONTNEED);
+  session->layers.push_back(std::move(layer));
+}
+
+void validate_descriptors(uint32_t layers, uint32_t rows,
+                          const TqDecoderWorkspaceDescriptor& w,
+                          const TqKvBufferDescriptor& kv) {
+  require(w.struct_version == TQ_DECODER_RESIDENT_API_VERSION &&
+              w.struct_bytes >= sizeof(w) && w.allocation_base != nullptr &&
+              w.allocation_identity != 0 && w.allocation_bytes != 0 &&
+              w.rows == rows && rows != 0 && w.hidden_size != 0 &&
+              w.intermediate_size != 0 && w.query_heads != 0 && w.kv_heads != 0 &&
+              w.head_dim == 128 && w.query_heads % w.kv_heads == 0,
+          "decoder-layer workspace descriptor is invalid");
+  require(kv.struct_version == TQ_CUSTOM_OP_API_VERSION &&
+              kv.encoding == TQ_KV_ENCODING_TURBOQUANT4 &&
+              kv.semantics == TQ_CUSTOM_OP_SEMANTICS_CURRENT_PACKED &&
+              kv.allocation_identity != 0 && kv.allocation_base != nullptr &&
+              kv.num_layers >= layers && layers != 0 &&
+              kv.num_kv_heads == w.kv_heads && kv.head_dim == w.head_dim &&
+              kv.max_tokens >= rows && kv.max_tokens % rows == 0 &&
+              kv.num_kv_heads <= 999 && kv.packed_token_bytes == kv.head_dim / 2 &&
+              kv.metadata_token_bytes == 2,
+          "decoder-layer requires TQ4 CURRENT_PACKED KV geometry");
+  require(kv.packed_head_stride == product(kv.max_tokens, kv.packed_token_bytes) &&
+              kv.packed_layer_stride == product(kv.num_kv_heads, kv.packed_head_stride) &&
+              kv.metadata_head_stride == product(kv.max_tokens, kv.metadata_token_bytes) &&
+              kv.metadata_layer_stride == product(kv.num_kv_heads, kv.metadata_head_stride),
+          "decoder-layer KV strides are inconsistent");
+  const uint64_t packed_bytes = product(kv.num_layers, kv.packed_layer_stride);
+  const uint64_t norm_bytes = product(kv.num_layers, kv.metadata_layer_stride);
+  const uint64_t sequence_bytes = product(kv.num_layers, kLayerMetadataBytes);
+  require(kv.header_metadata == kv.allocation_base &&
+              kv.sequence_metadata_offset >= kCacheHeaderBytes &&
+              inside(kv.allocation_bytes, kv.sequence_metadata_offset, sequence_bytes) &&
+              kv.sequence_metadata == kv.allocation_base + kv.sequence_metadata_offset,
+          "decoder-layer sequence metadata exceeds or disagrees with allocation");
+  for (uint32_t layer = 0; layer < kv.num_layers; ++layer) {
+    uint32_t committed = 0;
+    std::memcpy(&committed, kv.sequence_metadata + layer * kLayerMetadataBytes,
+                 sizeof(committed));
+    require(committed <= kv.max_tokens,
+            "decoder-layer committed sequence length exceeds capacity");
+  }
+  for (const auto offset : {kv.packed_k_offset, kv.packed_v_offset})
+    require(inside(kv.allocation_bytes, offset, packed_bytes),
+            "decoder-layer packed KV plane exceeds allocation");
+  for (const auto offset : {kv.k_metadata_offset, kv.v_metadata_offset})
+    require(inside(kv.allocation_bytes, offset, norm_bytes),
+            "decoder-layer norm KV plane exceeds allocation");
+  require(kv.packed_k_buffer == kv.allocation_base + kv.packed_k_offset &&
+              kv.packed_v_buffer == kv.allocation_base + kv.packed_v_offset &&
+              kv.k_metadata == kv.allocation_base + kv.k_metadata_offset &&
+              kv.v_metadata == kv.allocation_base + kv.v_metadata_offset,
+          "decoder-layer KV pointers disagree with offsets");
+  const int workspace_fd = g_config.rpc_fd(w.allocation_base);
+  const int kv_fd = g_config.rpc_fd(kv.allocation_base);
+  require(workspace_fd >= 0 && kv_fd >= 0,
+          "decoder-layer requires rpcmem workspace and KV allocations");
+  const uintptr_t workspace_base = reinterpret_cast<uintptr_t>(w.allocation_base);
+  const uintptr_t kv_base = reinterpret_cast<uintptr_t>(kv.allocation_base);
+  require(w.allocation_bytes <= std::numeric_limits<uintptr_t>::max() - workspace_base &&
+              kv.allocation_bytes <= std::numeric_limits<uintptr_t>::max() - kv_base &&
+              (workspace_base + w.allocation_bytes <= kv_base ||
+               kv_base + kv.allocation_bytes <= workspace_base) &&
+              workspace_fd != kv_fd,
+          "decoder-layer hidden workspace and KV must be separate, non-overlapping allocations");
+  require(inside(w.allocation_bytes, w.hidden_a.offset, w.hidden_a.bytes) &&
+              inside(w.allocation_bytes, w.hidden_b.offset, w.hidden_b.bytes) &&
+              (w.hidden_a.offset + w.hidden_a.bytes <= w.hidden_b.offset ||
+               w.hidden_b.offset + w.hidden_b.bytes <= w.hidden_a.offset),
+          "decoder-layer FP32 hidden ping-pong regions must not overlap");
+  struct Region { uint64_t offset; uint64_t bytes; };
+  const Region planes[] = {{kv.packed_k_offset, packed_bytes},
+                           {kv.packed_v_offset, packed_bytes},
+                           {kv.k_metadata_offset, norm_bytes},
+                           {kv.v_metadata_offset, norm_bytes},
+                           {kv.sequence_metadata_offset, sequence_bytes},
+                           {0, kCacheHeaderBytes}};
+  for (size_t i = 0; i < 6; ++i)
+    for (size_t j = i + 1; j < 6; ++j)
+      require(planes[i].offset + planes[i].bytes <= planes[j].offset ||
+                  planes[j].offset + planes[j].bytes <= planes[i].offset,
+              "decoder-layer KV planes must not overlap");
+}
+
+void clear() {
+  g_session.reset();
+  if (g_config.system_library != nullptr) dlclose(g_config.system_library);
+  if (g_config.rpc_library != nullptr) dlclose(g_config.rpc_library);
+  g_config = Configuration{};
+}
+}  // namespace
+
+extern "C" uint32_t tq_decoder_layer_htp_configure_shared(
+    const void* qnn_provider, void* backend_handle, void* device_handle,
+    const char* system_library, char* error_message,
+    uint64_t error_message_bytes) {
+  error_text(error_message, error_message_bytes, "");
+  if (g_config.configured || qnn_provider == nullptr || backend_handle == nullptr)
+    return reject(error_message, error_message_bytes,
+                  "decoder-layer runtime is invalid or already configured");
+  try {
+    const auto* provider = static_cast<const QnnInterface_t*>(qnn_provider);
+    require(provider->apiVersion.coreApiVersion.major == QNN_API_VERSION_MAJOR &&
+                provider->apiVersion.coreApiVersion.minor >= QNN_API_VERSION_MINOR,
+            "incompatible decoder-layer QNN provider");
+    g_config.qnn = provider->QNN_INTERFACE_VER_NAME;
+    require(g_config.qnn.contextCreateFromBinary != nullptr &&
+                g_config.qnn.contextFree != nullptr &&
+                g_config.qnn.graphRetrieve != nullptr &&
+                g_config.qnn.graphExecute != nullptr &&
+                g_config.qnn.memRegister != nullptr &&
+                g_config.qnn.memDeRegister != nullptr,
+            "decoder-layer QNN provider lacks required APIs");
+    g_config.backend = static_cast<Qnn_BackendHandle_t>(backend_handle);
+    g_config.device = static_cast<Qnn_DeviceHandle_t>(device_handle);
+    g_config.system_library = dlopen(
+        system_library != nullptr && system_library[0] != '\0'
+            ? system_library : "libQnnSystem.so",
+        RTLD_NOW | RTLD_LOCAL);
+    require(g_config.system_library != nullptr, "cannot load decoder-layer QNN System");
+    auto get_providers = reinterpret_cast<SystemProviders>(
+        dlsym(g_config.system_library, "QnnSystemInterface_getProviders"));
+    require(get_providers != nullptr, "QNN System provider entry point is missing");
+    const QnnSystemInterface_t** providers = nullptr;
+    uint32_t count = 0;
+    check(get_providers(&providers, &count), "decoder-layer System getProviders");
+    bool found = false;
+    for (uint32_t i = 0; providers != nullptr && i < count; ++i) {
+      if (providers[i] != nullptr &&
+          providers[i]->systemApiVersion.major == QNN_SYSTEM_API_VERSION_MAJOR &&
+          providers[i]->systemApiVersion.minor >= QNN_SYSTEM_API_VERSION_MINOR) {
+        g_config.system = providers[i]->QNN_SYSTEM_INTERFACE_VER_NAME;
+        found = true;
+        break;
+      }
+    }
+    require(found && g_config.system.systemContextCreate != nullptr &&
+                g_config.system.systemContextFree != nullptr &&
+                (g_config.system.systemContextGetMetaData != nullptr ||
+                 g_config.system.systemContextGetBinaryInfo != nullptr),
+            "compatible QNN System metadata API is unavailable");
+    g_config.rpc_library = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+    require(g_config.rpc_library != nullptr, "cannot load decoder-layer rpcmem library");
+    g_config.rpc_alloc = reinterpret_cast<RpcAlloc>(dlsym(g_config.rpc_library, "rpcmem_alloc"));
+    g_config.rpc_free = reinterpret_cast<RpcFree>(dlsym(g_config.rpc_library, "rpcmem_free"));
+    g_config.rpc_fd = reinterpret_cast<RpcFd>(dlsym(g_config.rpc_library, "rpcmem_to_fd"));
+    require(g_config.rpc_alloc != nullptr && g_config.rpc_free != nullptr &&
+                g_config.rpc_fd != nullptr, "decoder-layer rpcmem APIs unavailable");
+    g_config.configured = true;
+    ++g_counters.sessions_created;
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    clear();
+    return reject(error_message, error_message_bytes, error.what(), TQ_STATUS_EXECUTION_ERROR);
+  } catch (...) {
+    clear();
+    return reject(error_message, error_message_bytes,
+                  "unknown decoder-layer configuration failure", TQ_STATUS_EXECUTION_ERROR);
+  }
+}
+
+extern "C" uint32_t tq_decoder_layer_htp_prepare(
+    const char* context_directory, uint32_t layers, uint32_t rows,
+    const TqDecoderWorkspaceDescriptor* workspace,
+    const TqKvBufferDescriptor* kv, char* error_message,
+    uint64_t error_message_bytes) {
+  error_text(error_message, error_message_bytes, "");
+  if (!g_config.configured || g_session != nullptr || context_directory == nullptr ||
+      context_directory[0] == '\0' || workspace == nullptr || kv == nullptr)
+    return reject(error_message, error_message_bytes,
+                  "decoder-layer prepare requires configured, unprepared runtime and descriptors");
+  try {
+    validate_descriptors(layers, rows, *workspace, *kv);
+    auto session = std::make_unique<Session>();
+    session->rows = rows;
+    session->workspace = *workspace;
+    session->kv = *kv;
+    session->control.allocate(128);
+    session->shards.reserve((layers + kLayersPerShard - 1) / kLayersPerShard);
+    session->layers.reserve(layers);
+    for (uint32_t i = 0; i < layers; ++i)
+      load_layer(session.get(), context_directory, i, layers);
+    g_session = std::move(session);
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    return reject(error_message, error_message_bytes, error.what(), TQ_STATUS_EXECUTION_ERROR);
+  } catch (...) {
+    return reject(error_message, error_message_bytes,
+                  "unknown decoder-layer prepare failure", TQ_STATUS_EXECUTION_ERROR);
+  }
+}
+
+extern "C" uint32_t tq_decoder_layer_htp_execute(
+    uint32_t rows, uint32_t layer, uint32_t position,
+    uint32_t sequence_length, char* error_message,
+    uint64_t error_message_bytes) {
+  error_text(error_message, error_message_bytes, "");
+  if (g_session != nullptr)
+    for (auto& item : g_session->layers) item->output_valid = false;
+  if (g_session == nullptr || rows != g_session->rows ||
+      layer >= g_session->layers.size() ||
+      layer != g_session->next_layer ||
+      (layer != 0 && position != g_session->active_position) ||
+      position % rows != 0 ||
+      position > g_session->kv.max_tokens ||
+      rows > g_session->kv.max_tokens - position ||
+      sequence_length != position + rows ||
+      sequence_length > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
+    return reject(error_message, error_message_bytes,
+                  "invalid decoder-layer row/layer/position/sequence invocation");
+  uint32_t committed = 0;
+  std::memcpy(&committed,
+               g_session->kv.sequence_metadata + layer * kLayerMetadataBytes,
+               sizeof(committed));
+  if (committed != position)
+    return reject(error_message, error_message_bytes,
+                  "decoder-layer position differs from committed sequence length");
+  auto& graph = *g_session->layers[layer];
+  *reinterpret_cast<int32_t*>(g_session->control.data) = static_cast<int32_t>(position);
+  *reinterpret_cast<int32_t*>(g_session->control.data + 64) = static_cast<int32_t>(sequence_length);
+  auto& outputs = graph.slot_outputs[position / rows];
+  const auto start = Clock::now();
+  const auto status = g_config.qnn.graphExecute(
+      graph.graph, graph.inputs.data(), static_cast<uint32_t>(graph.inputs.size()),
+      outputs.data(), static_cast<uint32_t>(outputs.size()), nullptr, nullptr);
+  g_counters.graph_execute_ns += elapsed(start);
+  ++g_counters.graph_executes;
+  if (status != QNN_SUCCESS)
+    return reject(error_message, error_message_bytes,
+                  "decoder-layer graphExecute failed layer=" + std::to_string(layer) +
+                      " rc=" + std::to_string(static_cast<unsigned long long>(status)),
+                  TQ_STATUS_EXECUTION_ERROR);
+  graph.output_valid = true;
+  g_session->active_position = position;
+  g_session->next_layer =
+      layer + 1 == g_session->layers.size() ? 0 : layer + 1;
+  return TQ_STATUS_OK;
+}
+
+extern "C" uint32_t tq_decoder_layer_htp_output(
+    uint32_t layer, const char* name, TqDecoderResidentTensor* tensor,
+    char* error_message, uint64_t error_message_bytes) {
+  error_text(error_message, error_message_bytes, "");
+  if (g_session == nullptr || layer >= g_session->layers.size() || name == nullptr ||
+      tensor == nullptr || !g_session->layers[layer]->output_valid)
+    return reject(error_message, error_message_bytes,
+                  "decoder-layer output requires the most recent successful layer execute");
+  const auto& views = g_session->layers[layer]->views;
+  const auto found = views.find(name);
+  if (found == views.end())
+    return reject(error_message, error_message_bytes,
+                  "decoder-layer graph does not expose requested output");
+  *tensor = found->second;
+  return TQ_STATUS_OK;
+}
+
+extern "C" void tq_decoder_layer_htp_counters(TqDecoderLayerCounters* counters) {
+  if (counters != nullptr) *counters = g_counters;
+}
+extern "C" void tq_decoder_layer_htp_reset_counters(void) {
+  g_counters = TqDecoderLayerCounters{};
+}
+extern "C" void tq_decoder_layer_htp_shutdown(void) { clear(); }

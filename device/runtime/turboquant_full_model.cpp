@@ -46,6 +46,7 @@
 #include "System/QnnSystemContext.h"
 #include "System/QnnSystemInterface.h"
 #include "../tq_decoder_resident_api.h"
+#include "../tq_decoder_layer_api.h"
 #include "../turboquant_custom_op_api.h"
 
 namespace {
@@ -1426,6 +1427,9 @@ struct HtpDecoderResidentGuard {
   ~HtpDecoderResidentGuard() {
     if (active) tq_decoder_resident_htp_shutdown();
   }
+};
+struct HtpDecoderLayerGuard {
+  ~HtpDecoderLayerGuard() { tq_decoder_layer_htp_shutdown(); }
 };
 #endif  // TQ_WITH_HTP_DECODER
 
@@ -3904,13 +3908,20 @@ RunnerOptions read_runner_options(const CliArgs& args) {
             ? "layer-layer"
             : "head-layer";
   }
+  if (result.decoder_execution_plan == "encode-attention")
+    result.decoder_execution_plan = "layer-fused";
   if (result.decoder_execution_plan != "head-head" &&
       result.decoder_execution_plan != "head-layer" &&
       result.decoder_execution_plan != "layer-head" &&
       result.decoder_execution_plan != "layer-layer" &&
-      result.decoder_execution_plan != "layer-fused") {
+      result.decoder_execution_plan != "layer-fused" &&
+      result.decoder_execution_plan != "decoder-layer") {
     fail("--decoder-execution-plan must be auto, head-head, head-layer, "
-         "layer-head, layer-layer or layer-fused");
+         "layer-head, layer-layer, layer-fused or decoder-layer");
+  }
+  if (result.decoder_execution_plan == "decoder-layer" &&
+      (result.decoder_backend != "htp" || result.kv_mode != "tq4-lm-wht")) {
+    fail("decoder-layer requires HTP decoder and tq4-lm-wht");
   }
   if (result.decoder_execution_plan == "layer-fused" &&
       result.kv_mode != "tq4-lm-wht") {
@@ -4199,8 +4210,8 @@ class FullModelRunner {
       if (options_.token_mode != "teacher") {
         fail("chunk_ppl_128 supports teacher token mode only");
       }
-      if (options_.dump_intermediates) {
-        fail("chunk_ppl_128 requires --dump-intermediates 0");
+      if (options_.dump_intermediates && !options_.chunk_limit_overridden) {
+        fail("chunk_ppl_128 intermediate dumps require --chunk-limit 1");
       }
       if (options_.performance) {
         fail("chunk_ppl_128 requires --performance 0 so logits are retained");
@@ -4209,6 +4220,8 @@ class FullModelRunner {
         fail("chunk_ppl_128 bounded diagnostic accepts only --chunk-limit 1");
       }
     } else {
+      if (options_.decoder_execution_plan == "decoder-layer")
+        fail("decoder-layer currently requires chunk_ppl_128");
       if (options_.chunk_size_overridden) {
         fail("--chunk-size requires a chunk_ppl_128 plan");
       }
@@ -4337,7 +4350,7 @@ class FullModelRunner {
     const PerformanceTimePoint inventory_started = PerformanceClock::now();
     const std::vector<const GraphSpec*> graph_specs = all_graph_specs();
     runtime.validate_graph_inventory(graph_specs);
-    if (runtime.context_count() != expected_context_count(config_.layers) ||
+    if (runtime.context_count() != (decoder_layer_mode() ? 1 : expected_context_count(config_.layers)) ||
         runtime.graph_count() != graph_specs.size()) {
       fail("resident QNN context/graph count mismatch");
     }
@@ -4381,9 +4394,9 @@ class FullModelRunner {
     // Historical evidence spelling retained for receipt compatibility:
     // dispatch=one_layer_all_heads.  The runtime marker below generalizes it.
     const bool layer_append =
-        options_.decoder_execution_plan.rfind("layer-", 0) == 0;
+        options_.decoder_execution_plan.rfind("layer-", 0) == 0 || decoder_layer_mode();
     const bool fused_ea_attention =
-        options_.decoder_execution_plan == "layer-fused";
+        options_.decoder_execution_plan == "layer-fused" || decoder_layer_mode();
     const bool head_attention =
         options_.decoder_execution_plan.size() >= 5 &&
         options_.decoder_execution_plan.compare(
@@ -4400,7 +4413,8 @@ class FullModelRunner {
               << " attention_executes_per_layer="
               << (head_attention ? config_.query_heads : 1)
               << " fusion="
-              << (fused_ea_attention ? "encode-append-attention" : "none")
+              << (decoder_layer_mode() ? "decoder-layer" :
+                  fused_ea_attention ? "encode-append-attention" : "none")
               << " pid=" << getpid() << '\n';
 #ifdef TQ_WITH_HTP_APPEND
     HtpAppendAdapterGuard adapter_guard;
@@ -4531,6 +4545,7 @@ class FullModelRunner {
     // removes the main-runtime memhandles that point into decoder rpcmem.
     ResidentLinearBindingGuard resident_linear_binding_guard{
         &runtime, options_.decoder_backend == "htp"};
+    HtpDecoderLayerGuard decoder_layer_guard;
 #endif
 #ifdef TQ_WITH_HTP_APPEND
     if (options_.kv_append_backend == "htp") {
@@ -4690,6 +4705,11 @@ class FullModelRunner {
         }
         runtime_lease_guard.active = false;
         decoder_resident_guard.active = true;
+        if (decoder_layer_mode() && tq_decoder_layer_htp_configure_shared(
+                shared_provider, shared_backend, shared_device, system_path_.c_str(),
+                configure_error.data(), configure_error.size()) != TQ_STATUS_OK) {
+          fail("decoder-layer configuration failed: " + std::string(configure_error.data()));
+        }
         std::cout << "DECODER_ADAPTER_READY backend=htp adapter_dir="
                   << options_.decoder_adapter_dir
                   << " runtime=shared_append hidden_storage=rpcmem"
@@ -4802,6 +4822,7 @@ class FullModelRunner {
                std::string(workspace_error.data()));
         }
         for (const LayerGraphSpecs& layer : graphs) {
+          if (decoder_layer_mode()) break;
           runtime.prepare_resident(layer.q, workspace, workspace.attention_norm,
                                    workspace.q_projection);
           runtime.prepare_resident(layer.k, workspace, workspace.attention_norm,
@@ -4821,10 +4842,19 @@ class FullModelRunner {
         runtime.prepare_resident(lm_graph, workspace, workspace.final_norm,
                                  workspace.logits);
         resident_workspaces_.emplace(rows, workspace);
+        if (decoder_layer_mode()) {
+          const TqKvBufferDescriptor kv = cache->buffer_descriptor();
+          const std::string context_dir = options_.decoder_adapter_dir + "/decoder_layer";
+          if (tq_decoder_layer_htp_prepare(
+                  context_dir.c_str(), static_cast<uint32_t>(config_.layers), rows,
+                  &workspace, &kv, workspace_error.data(), workspace_error.size()) != TQ_STATUS_OK) {
+            fail("decoder-layer preparation failed: " + std::string(workspace_error.data()));
+          }
+        }
         std::cout << "DECODER_WORKSPACE_PREPARED rows=" << rows
                   << " allocation_identity=" << workspace.allocation_identity
                   << " allocation_bytes=" << workspace.allocation_bytes
-                  << " linear_graphs=" << graphs.size() * kLinearsPerLayer + 1
+                  << " linear_graphs=" << (decoder_layer_mode() ? 1 : graphs.size() * kLinearsPerLayer + 1)
                   << " pid=" << getpid() << '\n';
       };
       if (chunk_ppl_mode()) {
@@ -5043,6 +5073,9 @@ class FullModelRunner {
         fail("a decoder layer has an incomplete KV cache");
       }
     }
+    if (decoder_layer_mode()) {
+      expected_executes /= config_.layers * kLinearsPerLayer + 1;
+    }
     if (runtime.execute_count() != expected_executes) {
       fail("HTP graph execution count mismatch");
     }
@@ -5155,12 +5188,19 @@ class FullModelRunner {
           &adapter_rejected);
       tq_decode_attention_htp_sessions(&adapter_sessions);
       const uint64_t attention_executes_per_call =
+          decoder_layer_mode() ? UINT64_C(0) :
           head_attention ? static_cast<uint64_t>(config_.query_heads)
                          : UINT64_C(1);
       const uint64_t expected_attention_executes = checked_mul_u64(
           kv_append_stats_.htp_attention_calls, attention_executes_per_call,
           "expected attention graph executes");
-      if (adapter_calls != kv_append_stats_.htp_attention_calls ||
+      if (decoder_layer_mode()) {
+        if (adapter_calls != 0 || adapter_executes != 0 || adapter_input_copies != 0 ||
+            adapter_output_copies != 0 || adapter_input_copy_bytes != 0 ||
+            adapter_output_copy_bytes != 0 || adapter_staging != 0 ||
+            adapter_transient_regs != 0 || adapter_rejected != 0 || adapter_sessions != 1)
+          fail("decoder-layer unexpectedly invoked standalone attention");
+      } else if (adapter_calls != kv_append_stats_.htp_attention_calls ||
           adapter_executes != expected_attention_executes ||
           adapter_output_copies != kv_append_stats_.htp_attention_calls ||
           adapter_input_copies < kv_append_stats_.htp_attention_calls ||
@@ -5216,7 +5256,7 @@ class FullModelRunner {
                 << " executes_per_logical_call="
                 << attention_executes_per_call
                 << " dispatch="
-                << (fused_ea_attention
+                << (decoder_layer_mode() ? "one_decoder_layer_graph" : fused_ea_attention
                         ? "one_layer_fused_encode_append_attention"
                         : head_attention ? "one_query_head"
                                          : "one_layer_all_heads")
@@ -5364,7 +5404,7 @@ class FullModelRunner {
       }
       const uint64_t steps = appends_expected / config_.layers;
       const uint64_t expected_glue_executes = checked_add_u64(
-          checked_mul_u64(appends_expected, UINT64_C(8),
+          checked_mul_u64(appends_expected, decoder_layer_mode() ? UINT64_C(0) : UINT64_C(8),
                           "resident decoder glue executes"),
           steps, "resident final RMSNorm executes");
       if (counters.sessions_created != 1 ||
@@ -5379,6 +5419,33 @@ class FullModelRunner {
           runtime.resident_execute_count() != expected_executes ||
           runtime.resident_registration_count() == 0) {
         fail("HTP resident decoder counters do not match the executed schedule");
+      }
+      if (decoder_layer_mode()) {
+        TqDecoderLayerCounters integrated{};
+        tq_decoder_layer_htp_counters(&integrated);
+        const uint64_t slots = cache->buffer_descriptor().max_tokens / config_.chunk_size;
+        const uint64_t per_layer_registrations = checked_mul_u64(
+            config_.layers,
+            checked_add_u64(UINT64_C(4),
+                checked_mul_u64(UINT64_C(4) * config_.kv_heads, slots,
+                                "decoder-layer output slot registrations"),
+                "decoder-layer IO registrations"),
+            "decoder-layer persistent registrations");
+        const uint64_t expected_registrations = checked_add_u64(
+            per_layer_registrations,
+            checked_mul_u64(UINT64_C(6), (config_.layers + 3) / 4,
+                            "decoder-layer shared IO registrations"),
+            "decoder-layer total registrations");
+        if (integrated.graph_executes != appends_expected ||
+            integrated.contexts_loaded != (config_.layers + 3) / 4 ||
+            integrated.persistent_mem_registrations != expected_registrations ||
+            integrated.invocation_mem_registrations != 0 ||
+            integrated.host_intermediate_copies != 0 || integrated.rejected_calls != 0)
+          fail("decoder-layer counters differ from the executed schedule");
+        std::cout << "DECODER_LAYER_SUMMARY graph_executes=" << integrated.graph_executes
+                  << " execute_ns=" << integrated.graph_execute_ns
+                  << " persistent_mem_registrations=" << integrated.persistent_mem_registrations
+                  << " invocation_mem_registrations=0 host_fallback=0 pid=" << getpid() << '\n';
       }
       std::cout << "DECODER_BACKEND_SUMMARY backend=htp"
                 << " sessions_created=" << counters.sessions_created
@@ -5484,6 +5551,10 @@ class FullModelRunner {
 
   bool chunk_ppl_mode() const {
     return config_.execution_profile == kChunkPplExecutionProfile;
+  }
+
+  bool decoder_layer_mode() const {
+    return options_.decoder_execution_plan == "decoder-layer";
   }
 
   bool chunk_canary_mode() const {
@@ -5628,12 +5699,15 @@ class FullModelRunner {
     }
     resident_contexts_.reserve(context_count);
     for (size_t index = 0; index < context_count; ++index) {
+      if (decoder_layer_mode() && index != prefill_lm_.context) continue;
       const std::string key = "context." + std::to_string(index) + ".path";
       resident_contexts_.emplace_back(plan_.file(key));
     }
+    if (decoder_layer_mode()) prefill_lm_.context = 0;
   }
 
   std::vector<const GraphSpec*> all_graph_specs() const {
+    if (decoder_layer_mode()) return {&prefill_lm_};
     std::vector<const GraphSpec*> result;
     const size_t phases = chunk_ppl_mode() ? 1 : 2;
     result.reserve(config_.layers * kLinearsPerLayer * phases + phases);
@@ -5716,7 +5790,21 @@ class FullModelRunner {
            std::string(decoder_error.data()));
     }
     const uint64_t qnn_before = runtime->resident_execute_count();
+    TqDecoderLayerCounters layer_before{};
+    if (decoder_layer_mode()) tq_decoder_layer_htp_counters(&layer_before);
     const PerformanceTimePoint step_started = PerformanceClock::now();
+    auto dump_tensor = [&](size_t layer, const char* name,
+                           const TqDecoderResidentTensor& tensor) {
+      if (!options_.dump_intermediates || layer != 0) return;
+      const std::string path = output_dir_path_ + "/" + step +
+          "_layer_000_" + name + ".f32";
+      if (tensor.data_type == TQ_DECODER_TENSOR_FLOAT16) {
+        write_f32(path, runtime->recover_resident_fp16(tensor));
+      } else {
+        const auto* data = reinterpret_cast<const float*>(tensor.data);
+        write_f32(path, std::vector<float>(data, data + tensor.element_count));
+      }
+    };
     for (size_t layer = 0; layer < config_.layers; ++layer) {
       const LayerConstants& constants = layer_constants_[layer];
       const LayerGraphSpecs& layer_graphs = graphs[layer];
@@ -5727,22 +5815,30 @@ class FullModelRunner {
                " failed: " + decoder_error.data());
         }
       };
-      decoder_error.fill('\0');
-      require_decoder(tq_decoder_resident_htp_attention_norm(
-                          rows_u32, layer_u32, decoder_error.data(),
-                          decoder_error.size()),
-                      "attention RMSNorm");
-      runtime->execute_resident(layer_graphs.q, step, std::to_string(layer),
-                                "q_proj");
-      runtime->execute_resident(layer_graphs.k, step, std::to_string(layer),
-                                "k_proj");
-      runtime->execute_resident(layer_graphs.v, step, std::to_string(layer),
-                                "v_proj");
-      decoder_error.fill('\0');
-      require_decoder(tq_decoder_resident_htp_qkv_postprocess(
-                          rows_u32, layer_u32, position_u32,
-                          decoder_error.data(), decoder_error.size()),
-                      "Q/K norm, RoPE and V conversion");
+      dump_tensor(layer, "hidden_in", workspace.hidden_a);
+      if (!decoder_layer_mode()) {
+        decoder_error.fill('\0');
+        require_decoder(tq_decoder_resident_htp_attention_norm(
+                            rows_u32, layer_u32, decoder_error.data(),
+                            decoder_error.size()),
+                        "attention RMSNorm");
+        runtime->execute_resident(layer_graphs.q, step, std::to_string(layer),
+                                  "q_proj");
+        runtime->execute_resident(layer_graphs.k, step, std::to_string(layer),
+                                  "k_proj");
+        runtime->execute_resident(layer_graphs.v, step, std::to_string(layer),
+                                  "v_proj");
+        decoder_error.fill('\0');
+        require_decoder(tq_decoder_resident_htp_qkv_postprocess(
+                            rows_u32, layer_u32, position_u32,
+                            decoder_error.data(), decoder_error.size()),
+                        "Q/K norm, RoPE and V conversion");
+        dump_tensor(layer, "attention_norm", workspace.attention_norm);
+        dump_tensor(layer, "q_projection", workspace.q_projection);
+        dump_tensor(layer, "k_projection", workspace.k_projection);
+        dump_tensor(layer, "v_projection", workspace.v_projection);
+        dump_tensor(layer, "query", workspace.query);
+      }
 
       const TqKvBufferDescriptor kv_buffer = cache->buffer_descriptor();
       validate_tq_kv_buffer_descriptor(kv_buffer);
@@ -5801,7 +5897,24 @@ class FullModelRunner {
       attention.error_message = attention_error.data();
       attention.error_message_bytes = attention_error.size();
       uint32_t attention_status = TQ_STATUS_EXECUTION_ERROR;
-      if (options_.decoder_execution_plan == "layer-fused") {
+      if (decoder_layer_mode()) {
+        attention_status = tq_decoder_layer_htp_execute(
+            rows_u32, layer_u32, position_u32, sequence_length,
+            attention_error.data(), attention_error.size());
+        ++kv_append_stats_.htp_append_calls;
+        // Same analytic causal-read accounting used by the standalone HTP
+        // adapter; this is a schedule count, not a hardware traffic counter.
+        uint64_t prior = 0;
+        if (tq_expected_prior_vector_reads(position_u32, rows_u32,
+                static_cast<uint32_t>(config_.query_heads), &prior) != TQ_STATUS_OK)
+          fail("decoder-layer causal schedule is invalid");
+        decode_metrics.prior_key_vectors = prior;
+        decode_metrics.prior_value_vectors = prior;
+        std::cout << "HTP_GRAPH step=" << step << " layer=" << layer
+                  << " op=decoder_layer graph=tq_decoder_layer_l"
+                  << three_digits(layer) << "_r" << rows
+                  << " resident=1 pid=" << getpid() << '\n';
+      } else if (options_.decoder_execution_plan == "layer-fused") {
         attention_status = tq_encode_append_attention_htp(&append, &attention);
         ++kv_append_stats_.htp_append_calls;
       } else {
@@ -5941,34 +6054,45 @@ class FullModelRunner {
                   << " attention_backend=htp pid=" << getpid() << '\n';
       }
 
-      decoder_error.fill('\0');
-      require_decoder(tq_decoder_resident_htp_context_to_fp16(
-                          rows_u32, decoder_error.data(), decoder_error.size()),
-                      "attention context conversion");
-      runtime->execute_resident(layer_graphs.o, step, std::to_string(layer),
-                                "o_proj");
-      decoder_error.fill('\0');
-      require_decoder(tq_decoder_resident_htp_attention_residual_norm(
-                          rows_u32, layer_u32, decoder_error.data(),
-                          decoder_error.size()),
-                      "attention residual/RMSNorm");
-      runtime->execute_resident(layer_graphs.gate, step, std::to_string(layer),
-                                "gate_proj");
-      runtime->execute_resident(layer_graphs.up, step, std::to_string(layer),
-                                "up_proj");
-      decoder_error.fill('\0');
-      require_decoder(tq_decoder_resident_htp_silu_multiply(
-                          rows_u32, decoder_error.data(), decoder_error.size()),
-                      "SiLU multiply");
-      runtime->execute_resident(layer_graphs.down, step, std::to_string(layer),
-                                "down_proj");
-      decoder_error.fill('\0');
-      require_decoder(tq_decoder_resident_htp_mlp_residual(
-                          rows_u32, decoder_error.data(), decoder_error.size()),
-                      "MLP residual");
+      if (!decoder_layer_mode()) {
+        decoder_error.fill('\0');
+        require_decoder(tq_decoder_resident_htp_context_to_fp16(
+                            rows_u32, decoder_error.data(), decoder_error.size()),
+                        "attention context conversion");
+        runtime->execute_resident(layer_graphs.o, step, std::to_string(layer),
+                                  "o_proj");
+        decoder_error.fill('\0');
+        require_decoder(tq_decoder_resident_htp_attention_residual_norm(
+                            rows_u32, layer_u32, decoder_error.data(),
+                            decoder_error.size()),
+                        "attention residual/RMSNorm");
+        runtime->execute_resident(layer_graphs.gate, step, std::to_string(layer),
+                                  "gate_proj");
+        runtime->execute_resident(layer_graphs.up, step, std::to_string(layer),
+                                  "up_proj");
+        decoder_error.fill('\0');
+        require_decoder(tq_decoder_resident_htp_silu_multiply(
+                            rows_u32, decoder_error.data(), decoder_error.size()),
+                        "SiLU multiply");
+        runtime->execute_resident(layer_graphs.down, step, std::to_string(layer),
+                                  "down_proj");
+        decoder_error.fill('\0');
+        require_decoder(tq_decoder_resident_htp_mlp_residual(
+                            rows_u32, decoder_error.data(), decoder_error.size()),
+                        "MLP residual");
+        dump_tensor(layer, "attention_branch", workspace.attention_branch);
+        dump_tensor(layer, "attention_residual", workspace.hidden_b);
+        dump_tensor(layer, "mlp_norm", workspace.mlp_norm);
+        dump_tensor(layer, "gate", workspace.gate);
+        dump_tensor(layer, "up", workspace.up);
+        dump_tensor(layer, "gated", workspace.gated);
+        dump_tensor(layer, "down", workspace.down);
+      }
       if (options_.dump_intermediates) {
         const float* hidden_begin =
-            reinterpret_cast<const float*>(workspace.hidden_a.data);
+            reinterpret_cast<const float*>(
+                decoder_layer_mode() && (layer % 2 == 0)
+                    ? workspace.hidden_b.data : workspace.hidden_a.data);
         const std::vector<float> hidden(
             hidden_begin, hidden_begin + workspace.hidden_a.element_count);
         if (!all_finite(hidden)) {
@@ -5996,6 +6120,7 @@ class FullModelRunner {
     std::vector<float> logits = runtime->recover_resident_fp16(workspace.logits);
     const int32_t argmax = last_row_argmax(logits, rows);
     const uint64_t expected_resident =
+        decoder_layer_mode() ? UINT64_C(1) :
         checked_mul_u64(config_.layers, kLinearsPerLayer,
                         "resident decoder linear calls") + 1;
     if (runtime->resident_execute_count() - qnn_before != expected_resident) {
@@ -6022,9 +6147,19 @@ class FullModelRunner {
               << " duration_ns=" << duration_ns
               << " linear_graph_executes=" << expected_resident
               << " decoder_glue_graph_executes="
-              << config_.layers * UINT64_C(8) + UINT64_C(1)
+              << (decoder_layer_mode() ? UINT64_C(1) : config_.layers * UINT64_C(8) + UINT64_C(1))
               << " hidden_host_roundtrips=0 cpu_elementwise_fallbacks=0 pid="
               << getpid() << '\n';
+    if (decoder_layer_mode()) {
+      TqDecoderLayerCounters after{};
+      tq_decoder_layer_htp_counters(&after);
+      if (after.graph_executes - layer_before.graph_executes != config_.layers)
+        fail("decoder-layer graph count differs from layer count");
+      std::cout << "DECODER_LAYER_TIMING step=" << step
+                << " graph_executes=" << after.graph_executes - layer_before.graph_executes
+                << " execute_ns=" << after.graph_execute_ns - layer_before.graph_execute_ns
+                << " scope=full_decoder_layer pid=" << getpid() << '\n';
+    }
     return StepResult{std::move(logits), argmax, duration_ns};
   }
 #endif  // TQ_WITH_HTP_DECODER
@@ -6572,7 +6707,7 @@ void usage() {
                "[--kv-append-adapter-dir DIR] "
                "[--attention-backend cpu|htp] "
                "[--attention-adapter-dir DIR] "
-               "[--decoder-execution-plan auto|head-head|head-layer|layer-head|layer-layer|layer-fused] "
+               "[--decoder-execution-plan auto|head-head|head-layer|layer-head|layer-layer|layer-fused|encode-attention|decoder-layer] "
                "[--decoder-backend cpu|htp] "
                "[--decoder-adapter-dir DIR] "
                "[--cpu-attention-algorithm two-pass|packed-online] "

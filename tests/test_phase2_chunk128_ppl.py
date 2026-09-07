@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 
 import numpy as np
 import pytest
@@ -180,6 +181,10 @@ def test_phase4_nll_trace_requires_exact_abc_arm(
         attention_shadow_sequences=sequences,
     )
     assert chunk_ppl._validate_phase4_abc_trace_contract(args) == arm
+    args.decoder_execution_plan = "layer-layer"
+    with pytest.raises(ValueError, match=f"arm {arm}"):
+        chunk_ppl._validate_phase4_abc_trace_contract(args)
+    args.decoder_execution_plan = "head-layer"
 
     args.kv_store = "file"
     with pytest.raises(ValueError, match=f"arm {arm}"):
@@ -397,6 +402,7 @@ def _device_evidence(
     attention_shadow_sequences: tuple[int, ...] = (),
     kv_append_backend: str = "cpu",
     decoder_backend: str = "cpu",
+    decoder_execution_plan: str = "head-layer",
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     evidence_tag = chunk_ppl._device_evidence_tag(
@@ -408,6 +414,7 @@ def _device_evidence(
         attention_shadow_sequences,
         kv_append_backend,
         decoder_backend,
+        decoder_execution_plan,
     )
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -440,6 +447,13 @@ def _device_evidence(
     hidden_size = int(manifest["model"].get("hidden_size", 2560))
     steps = 8
     commits = layers * steps
+    integrated = decoder_execution_plan == "decoder-layer"
+    if decoder_execution_plan != "head-layer":
+        execution["kv_commits"] = commits
+        execution["htp_calls"] = steps * (layers * (1 if integrated else 7) + 1)
+    if integrated:
+        for field in ("contexts", "file_backed_context_mmaps", "persistent_context_configs", "graphs_resident"):
+            execution[field] = 1
     if decoder_backend == "cpu":
         decoder_summary = {
             "backend": "cpu",
@@ -460,13 +474,13 @@ def _device_evidence(
             "pid": pid,
         }
     else:
-        linears_per_step = layers * 7 + 1
-        glue_per_step = layers * 8 + 1
+        linears_per_step = 1 if integrated else layers * 7 + 1
+        glue_per_step = 1 if integrated else layers * 8 + 1
         decoder_summary = {
             "backend": "htp",
             "sessions_created": 1,
             "workspaces_created": 1,
-            "graph_executes": commits * 8 + steps,
+            "graph_executes": glue_per_step * steps,
             "linear_graph_executes": linears_per_step * steps,
             "persistent_mem_registrations": 166,
             "linear_mem_registrations": 101,
@@ -508,7 +522,7 @@ def _device_evidence(
     )
     attention_shadow = None
     if attention_backend == "htp":
-        expected_shadow_calls = EXPECTED_NUM_LAYERS * len(attention_shadow_sequences)
+        expected_shadow_calls = layers * len(attention_shadow_sequences)
         sequence_text = (
             ",".join(str(value) for value in attention_shadow_sequences)
             if attention_shadow_sequences
@@ -541,6 +555,76 @@ def _device_evidence(
             f"expected_calls={expected_shadow_calls} actual_calls={expected_shadow_calls} "
             f"pid={pid}"
         )
+    extra_metrics = {}
+    append_summary = _kv_append_backend_summary(kv_append_backend, attention_backend)
+    attention_summary = _attention_backend_summary(attention_backend)
+    if decoder_execution_plan != "head-layer":
+        fused = decoder_execution_plan in ("layer-fused", "decoder-layer")
+        layer_encode = decoder_execution_plan.startswith("layer-") or integrated
+        head_attention = decoder_execution_plan.endswith("-head")
+        query_heads = int(manifest["model"]["num_attention_heads"])
+        marker_lines.append(
+            f"TQ_EXECUTION_PLAN name={decoder_execution_plan} "
+            f"kv_encode_granularity={'layer' if layer_encode else 'head'} "
+            f"attention_granularity={'head' if head_attention else 'layer'} "
+            f"kv_encode_executes_per_layer={1 if layer_encode else 16} "
+            f"kv_encode_op_scope={'all-head' if layer_encode else 'single-head'} "
+            "kv_encode_ops_per_graph=1 "
+            f"attention_executes_per_layer={query_heads if head_attention else 1} "
+            f"fusion={'decoder-layer' if integrated else 'encode-append-attention' if fused else 'none'} pid={pid}"
+        )
+        append_per_call = 0 if fused else 1 if layer_encode else 16
+        attention_per_call = 0 if integrated else query_heads if head_attention else 1
+        append_summary.update(
+            htp_append_calls=commits, htp_attention_calls=commits,
+            adapter_graph_executes=commits * append_per_call,
+            adapter_input_copies=0 if integrated else commits,
+            adapter_input_copy_bytes=0 if integrated else 1024,
+            adapter_transient_mem_registrations=0 if integrated else commits,
+            granularity="fused" if fused else "layer" if layer_encode else "head",
+            executes_per_logical_call=append_per_call,
+        )
+        attention_summary.update(
+            htp_attention_calls=commits, adapter_graph_executes=commits * attention_per_call,
+            adapter_input_copies=0 if integrated else commits,
+            adapter_input_copy_bytes=0 if integrated else 1024,
+            adapter_output_copies=0 if integrated else commits,
+            adapter_output_copy_bytes=0 if integrated else 1024,
+            granularity="fused" if fused else "head" if head_attention else "layer",
+            executes_per_logical_call=attention_per_call,
+            dispatch="one_decoder_layer_graph" if integrated else
+                     "one_layer_fused_encode_append_attention" if fused else
+                     "one_query_head" if head_attention else "one_layer_all_heads",
+        )
+        for prefix, summary in (("KV_APPEND_BACKEND_SUMMARY", append_summary),
+                                ("ATTENTION_BACKEND_SUMMARY", attention_summary)):
+            # Match the native ordered line; granularity precedes dispatch/fallback.
+            keys = [key for key in summary if key not in (
+                "host_fallback", "granularity", "executes_per_logical_call",
+                "dispatch", "dense_kv_materialization_bytes")]
+            keys += ["granularity", "executes_per_logical_call"]
+            keys += [key for key in ("dispatch", "dense_kv_materialization_bytes") if key in summary]
+            marker_lines.append(prefix + " " + " ".join(f"{key}={summary[key]}" for key in keys)
+                                + f" host_fallback=0 pid={pid}")
+        extra_metrics["decoder_execution_plan"] = chunk_ppl._parse_execution_plan(
+            "\n".join(marker_lines), decoder_execution_plan, manifest)
+        if integrated:
+            # Four past planes plus 32 outputs per slot are layer-specific;
+            # hidden A/B, position, sequence, query and context share each shard.
+            slots = int(manifest["device_kv_interface"]["max_tokens"]) // 128
+            kv_heads = int(manifest["model"]["num_key_value_heads"])
+            registrations = layers * (4 + 4 * kv_heads * slots) + 6 * ((layers + 3) // 4)
+            marker_lines.extend(
+                f"DECODER_LAYER_TIMING step=chunk_{index:03d} graph_executes={layers} "
+                f"execute_ns=10 scope=full_decoder_layer pid={pid}" for index in range(steps))
+            marker_lines.append(
+                f"DECODER_LAYER_SUMMARY graph_executes={commits} execute_ns=80 "
+                f"persistent_mem_registrations={registrations} invocation_mem_registrations=0 "
+                f"host_fallback=0 pid={pid}")
+            extra_metrics["kv_capacity"] = "plan"
+            extra_metrics["decoder_layer"] = chunk_ppl._parse_decoder_layer_summary(
+                "\n".join(marker_lines), execution=execution, manifest=manifest,
+                execution_plan=decoder_execution_plan, capacity=1024)
     runner_log = tmp_path / f"device_run.chunk_ppl_128.{evidence_tag}.log"
     runner_log.write_text("\n".join(marker_lines) + "\n")
     cache_path = logits_dir / f"tq_cache_{evidence_tag}.bin"
@@ -553,22 +637,37 @@ def _device_evidence(
         "remote_dir": "/data/local/tmp/test",
         "files": {"full_model.plan": "5" * 64},
     }
+    extra_provenance = {}
+    if integrated:
+        receipt_path = "kv_attention/decoder_layer/decoder_layer_receipt.json"
+        stage_provenance["files"][receipt_path] = "6" * 64
+        contexts = []
+        for layer in range(layers):
+            context_index = layer // 4
+            binary = f"decoder_layers_s{context_index:03d}_r128.SM8850.bin"
+            contexts.append({"layer": layer, "graph_name": f"tq_decoder_layer_l{layer:03d}_r128",
+                             "context_index": context_index,
+                             "binary": binary, "sha256": "7" * 64, "bytes": 123})
+            stage_provenance["files"]["kv_attention/decoder_layer/" + binary] = "7" * 64
+        extra_provenance["decoder_layer_build_receipt"] = {
+            "path": receipt_path, "sha256": "6" * 64, "contexts": contexts,
+            "schema_version": 2, "context_shard_layers": 4}
     run_metrics = tmp_path / f"device_phase5_metrics.chunk_ppl_128.{evidence_tag}.json"
     run_metrics.write_text(
         json.dumps(
             {
+                **extra_metrics,
                 "device": {"model": "SM-S948N"},
                 "kv_mode": policy,
                 "kv_store": kv_store,
-                "kv_append_backend": _kv_append_backend_summary(
-                    kv_append_backend, attention_backend
-                ),
-                "attention_backend": _attention_backend_summary(attention_backend),
+                "kv_append_backend": append_summary,
+                "attention_backend": attention_summary,
                 "decoder_backend": decoder_summary,
                 "attention_numerics": attention_numerics,
                 "attention_shadow": attention_shadow,
                 "device_execution": execution,
                 "provenance": {
+                    **extra_provenance,
                     "manifest_canonical_sha256": chunk_ppl.sha256_bytes(
                         chunk_ppl.canonical_json(manifest)
                     ),
@@ -595,7 +694,7 @@ def _device_evidence(
                     }
                     for index in range(8)
                 },
-                "cache": {"sequence_lengths": [1024] * EXPECTED_NUM_LAYERS},
+                "cache": {"sequence_lengths": [1024] * layers},
                 "cache_artifact": {
                     "path": cache_path.name,
                     "bytes": cache_path.stat().st_size,
@@ -605,6 +704,136 @@ def _device_evidence(
         )
     )
     return logits_dir, runner_log, run_metrics, execution, manifest_path
+
+
+@pytest.mark.parametrize("plan", [None, "decoder-layer", "encode-attention"])
+def test_score_device_cli_keeps_legacy_default_and_accepts_integrated_plans(monkeypatch, plan) -> None:
+    argv = ["chunk128_ppl.py", "score-device", "--output", "score.json",
+            "--logits-dir", "outputs", "--policy", "tq4-lm-wht",
+            "--runner-log", "run.log", "--run-metrics", "metrics.json"]
+    if plan is not None:
+        argv += ["--decoder-execution-plan", plan]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = chunk_ppl.parse_args()
+    assert args.decoder_execution_plan == (plan or "head-layer")
+
+
+@pytest.mark.parametrize("plan", ["head-head", "layer-head", "layer-layer", "layer-fused", "decoder-layer"])
+@pytest.mark.parametrize("layers", [28, 36])
+def test_full_ppl_evidence_binds_selected_execution_plan(tmp_path, monkeypatch, plan, layers) -> None:
+    manifest = _chunk_manifest()
+    manifest["model"].update(num_hidden_layers=layers, num_attention_heads=32)
+    manifest["weight_quantization"] = weight_quantization_contract(WEIGHT_PROFILE_ALL_FP16)
+    manifest["device_kv_interface"] = {"max_tokens": 1024}
+    paths = _device_evidence(
+        tmp_path, manifest, policy="tq4-lm-wht", attention_backend="htp",
+        kv_store="rpcmem", kv_append_backend="htp", decoder_backend="htp",
+        decoder_execution_plan=plan,
+    )
+    logits_dir, runner_log, run_metrics, execution, manifest_path = paths
+    forwarded = []
+
+    def verify(_manifest, _log, **kwargs):
+        forwarded.append(kwargs)
+        return execution
+
+    monkeypatch.setattr(chunk_ppl, "verify_device_log", verify)
+    kwargs = dict(manifest_path=manifest_path, policy="tq4-lm-wht", logits_dir=logits_dir,
+                  runner_log=runner_log, run_metrics=run_metrics, attention_backend="htp",
+                  kv_store="rpcmem", kv_append_backend="htp", decoder_backend="htp",
+                  decoder_execution_plan="encode-attention" if plan == "layer-fused" else plan)
+    verified, metrics = chunk_ppl._verify_device_evidence(manifest, **kwargs)
+    assert verified["kv_commits"] == 8 * layers
+    assert forwarded[0]["execution_plan"] == plan
+    assert forwarded[0]["expected_output_dir"].endswith(".plan_" + plan.replace("-", "_"))
+    if plan == "decoder-layer":
+        assert verified["htp_calls"] == 8 * (layers + 1)
+        assert metrics["decoder_layer"]["graph_executes"] == 8 * layers
+        assert metrics["decoder_layer"]["persistent_mem_registrations"] == {28: 7322, 36: 9414}[layers]
+        receipt = metrics["provenance"]["decoder_layer_build_receipt"]
+        assert len(receipt["contexts"]) == layers
+        assert len({item["binary"] for item in receipt["contexts"]}) == layers // 4
+    # New plan evidence cannot be consumed under historical filename semantics.
+    with pytest.raises(ValueError, match="policy-bound"):
+        chunk_ppl._verify_device_evidence(manifest, **{**kwargs, "decoder_execution_plan": "head-layer"})
+
+
+@pytest.mark.parametrize("tamper", [
+    "plan", "append_copies", "attention_copies", "integrated_calls", "missing_chunk",
+    "canary", "context_sha", "context_layer", "receipt_sha", "capacity", "timing_step",
+    "timing_total", "past_linear_counts",
+    "receipt_version", "shard_layers", "context_index", "context_index_bool",
+    "context_binary", "shared_context_bytes",
+    "unshared_registrations",
+])
+def test_decoder_layer_ppl_rejects_forged_or_partial_evidence(tmp_path, monkeypatch, tamper) -> None:
+    manifest = _chunk_manifest()
+    manifest["model"]["num_attention_heads"] = 32
+    manifest["weight_quantization"] = weight_quantization_contract(WEIGHT_PROFILE_ALL_FP16)
+    manifest["device_kv_interface"] = {"max_tokens": 1024}
+    logits_dir, runner_log, run_metrics, execution, manifest_path = _device_evidence(
+        tmp_path, manifest, policy="tq4-lm-wht", attention_backend="htp", kv_store="rpcmem",
+        kv_append_backend="htp", decoder_backend="htp", decoder_execution_plan="decoder-layer")
+    metrics = json.loads(run_metrics.read_text())
+    if tamper == "plan":
+        metrics["decoder_execution_plan"]["name"] = "layer-fused"
+    elif tamper == "append_copies":
+        metrics["kv_append_backend"]["adapter_input_copies"] = 1
+    elif tamper == "attention_copies":
+        metrics["attention_backend"]["adapter_output_copies"] = 1
+    elif tamper == "integrated_calls":
+        metrics["decoder_layer"]["graph_executes"] -= 1
+    elif tamper == "missing_chunk":
+        del metrics["outputs"]["chunk_007"]
+    elif tamper == "canary":
+        metrics["chunk_limit"] = 1
+    elif tamper == "context_sha":
+        metrics["provenance"]["decoder_layer_build_receipt"]["contexts"][0]["sha256"] = "8" * 64
+    elif tamper == "context_layer":
+        metrics["provenance"]["decoder_layer_build_receipt"]["contexts"][0]["layer"] = 1
+    elif tamper == "receipt_sha":
+        metrics["provenance"]["decoder_layer_build_receipt"]["sha256"] = "8" * 64
+    elif tamper == "receipt_version":
+        metrics["provenance"]["decoder_layer_build_receipt"]["schema_version"] = 1
+    elif tamper == "shard_layers":
+        metrics["provenance"]["decoder_layer_build_receipt"]["context_shard_layers"] = 1
+    elif tamper == "context_index":
+        metrics["provenance"]["decoder_layer_build_receipt"]["contexts"][4]["context_index"] = 0
+    elif tamper == "context_index_bool":
+        metrics["provenance"]["decoder_layer_build_receipt"]["contexts"][0]["context_index"] = False
+    elif tamper == "context_binary":
+        metrics["provenance"]["decoder_layer_build_receipt"]["contexts"][0]["binary"] = "decoder_layer_l000_r128.SM8850.bin"
+    elif tamper == "shared_context_bytes":
+        metrics["provenance"]["decoder_layer_build_receipt"]["contexts"][1]["bytes"] = 124
+    elif tamper == "unshared_registrations":
+        count = metrics["decoder_layer"]["persistent_mem_registrations"]
+        old_count = int(manifest["model"]["num_hidden_layers"]) * 266
+        runner_log.write_text(runner_log.read_text().replace(
+            f"persistent_mem_registrations={count}", f"persistent_mem_registrations={old_count}"))
+        metrics["decoder_layer"]["persistent_mem_registrations"] = old_count
+        metrics["provenance"]["runner_log"].update(
+            bytes=runner_log.stat().st_size, sha256=chunk_ppl.sha256_file(runner_log))
+    elif tamper == "capacity":
+        metrics["kv_capacity"] = "unknown"
+    elif tamper == "past_linear_counts":
+        execution["htp_calls"] = 1576
+        metrics["device_execution"] = execution
+    else:
+        old = "step=chunk_000 graph_executes=28" if tamper == "timing_step" else "execute_ns=80 persistent"
+        new = "step=unknown graph_executes=28" if tamper == "timing_step" else "execute_ns=81 persistent"
+        runner_log.write_text(runner_log.read_text().replace(old, new))
+        metrics["provenance"]["runner_log"].update(
+            bytes=runner_log.stat().st_size, sha256=chunk_ppl.sha256_file(runner_log))
+        if tamper == "timing_step":
+            metrics["decoder_layer"]["steps"][0]["step"] = "unknown"
+    run_metrics.write_text(json.dumps(metrics))
+    monkeypatch.setattr(chunk_ppl, "verify_device_log", lambda *_args, **_kwargs: execution)
+    with pytest.raises(RuntimeError):
+        chunk_ppl._verify_device_evidence(
+            manifest, manifest_path=manifest_path, policy="tq4-lm-wht", logits_dir=logits_dir,
+            runner_log=runner_log, run_metrics=run_metrics, attention_backend="htp",
+            kv_store="rpcmem", kv_append_backend="htp", decoder_backend="htp",
+            decoder_execution_plan="decoder-layer")
 
 
 def test_device_evidence_is_verified_and_bound_to_policy(tmp_path, monkeypatch) -> None:

@@ -135,6 +135,7 @@ RUNNER_SOURCE = ROOT / "device" / "runtime" / "turboquant_full_model.cpp"
 HTP_APPEND_SOURCE = ROOT / "device" / "tq_kv_append_htp.cpp"
 HTP_ATTENTION_SOURCE = ROOT / "device" / "tq_decode_attention_htp.cpp"
 HTP_DECODER_SOURCE = ROOT / "device" / "tq_decoder_resident_htp.cpp"
+HTP_DECODER_LAYER_SOURCE = ROOT / "device" / "tq_decoder_layer_htp.cpp"
 QNN_OPTIONS = {
     "weight_bits": 8,
     "activation_bits": 16,
@@ -1852,6 +1853,7 @@ def _compile_runner(sdk_root: Path, ndk_root: Path, output: Path) -> None:
             str(HTP_APPEND_SOURCE),
             str(HTP_ATTENTION_SOURCE),
             str(HTP_DECODER_SOURCE),
+            str(HTP_DECODER_LAYER_SOURCE),
             "-ldl",
             "-o",
             str(output),
@@ -2064,10 +2066,11 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'DECODER_BACKEND="${12:-cpu}"',
                 'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
                 'EXECUTION_PLAN="${13:-auto}"',
+                'if [ "$EXECUTION_PLAN" = encode-attention ]; then EXECUTION_PLAN=layer-fused; fi',
                 'if [ "$EXECUTION_PLAN" = auto ]; then '
                 'if [ "$KV_APPEND_BACKEND" = htp ] && [ "$ATTENTION_BACKEND" = htp ]; then '
                 'EXECUTION_PLAN=layer-layer; else EXECUTION_PLAN=head-layer; fi; fi',
-                'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|layer-fused) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
+                'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|layer-fused|decoder-layer) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
                 'BACKEND_ARGS=""',
                 'if [ "$KV_APPEND_BACKEND" = htp ]; then '
                 'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
@@ -2156,6 +2159,7 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
             'DECODER_BACKEND="${12:-cpu}"',
             'case "$DECODER_BACKEND" in cpu|htp) ;; *) echo "invalid decoder backend" >&2; exit 64 ;; esac',
             'EXECUTION_PLAN="${13:-auto}"',
+            'if [ "$EXECUTION_PLAN" = encode-attention ]; then EXECUTION_PLAN=layer-fused; fi',
             'if [ "$EXECUTION_PLAN" = auto ]; then '
             'if [ "$KV_APPEND_BACKEND" = htp ] && [ "$ATTENTION_BACKEND" = htp ]; then '
             'EXECUTION_PLAN=layer-layer; else EXECUTION_PLAN=head-layer; fi; fi',
@@ -2232,6 +2236,17 @@ def stage_artifacts(args: argparse.Namespace) -> None:
         path = artifact_dir / shard["binary"]
         if not path.exists() or sha256_file(path) != shard.get("context_sha256"):
             raise RuntimeError(f"run context first; stale/missing {path}")
+    decoder_layer_dir = getattr(args, "decoder_layer_dir", None)
+    layer_receipt = None
+    layer_source_dir = None
+    if decoder_layer_dir is not None:
+        if getattr(args, "attention_adapter_dir", None) is None:
+            raise ValueError("--decoder-layer-dir requires --attention-adapter-dir")
+        layer_source_dir = Path(decoder_layer_dir).expanduser().resolve()
+        layer_receipt = _validate_decoder_layer_receipt(
+            layer_source_dir, artifact_dir, manifest,
+            Path(args.attention_adapter_dir).expanduser().resolve(),
+        )
     plan = build_device_plan(manifest)
     env = QnnEnv.discover(args.sdk_root)
     ndk_root = Path(args.ndk_root or os.environ.get("ANDROID_NDK_ROOT", "")).expanduser()
@@ -2296,6 +2311,12 @@ def stage_artifacts(args: argparse.Namespace) -> None:
         append_skel = stage_dir / "kv_append/libOpPkgExample_v81skel.so"
         if append_skel.exists():
             shutil.copy2(attention_skel, append_skel)
+    if layer_receipt is not None and layer_source_dir is not None:
+        target_dir = stage_dir / "kv_attention/decoder_layer"
+        target_dir.mkdir(parents=True)
+        for name in sorted({item["binary"] for item in layer_receipt["contexts"]}):
+            shutil.copy2(layer_source_dir / name, target_dir / name)
+        shutil.copy2(layer_source_dir / "decoder_layer_receipt.json", target_dir / "decoder_layer_receipt.json")
     (stage_dir / "full_model.plan").write_text(plan)
     _compile_runner(env.sdk_root, ndk_root, stage_dir / "turboquant_full_model")
     for source in _runtime_files(env):
@@ -2368,6 +2389,68 @@ def _verify_stage(stage_dir: Path, artifact_dir: Path, remote_dir: str) -> dict[
         num_layers=num_layers,
     )
     return provenance
+
+
+def _validate_decoder_layer_receipt(
+    directory: Path, artifact_dir: Path, manifest: Mapping[str, object],
+    adapter_dir: Path,
+) -> dict[str, object]:
+    """Bind every integrated context to its immutable source model and bytes."""
+    receipt = json.loads((directory / "decoder_layer_receipt.json").read_text())
+    layers = int(manifest["model"]["num_hidden_layers"])
+    if (receipt.get("schema_version") != 2
+            or receipt.get("context_shard_layers") != 4
+            or receipt.get("status") != "BUILT_REQUIRES_HARDWARE_CORRECTNESS"
+            or receipt.get("source_manifest_sha256") != sha256_file(artifact_dir / "manifest.json")
+            or receipt.get("model_source_sha256") != sha256_file(ROOT / "device/tq_htp_decoder_layer_model.cpp")
+            or receipt.get("model") != manifest["model"]
+            or receipt.get("rows") != 128
+            or receipt.get("kv_state_contract") != "current_packed_split_io_slots_v1"
+            or receipt.get("state_layout_words") != 12
+            or receipt.get("debug_outputs") is not False):
+        raise RuntimeError("decoder-layer receipt has incompatible model/rows/debug contract")
+    from turboquant_qnn.runtime.device_kv import DeviceKVLayout
+
+    model = manifest["model"]
+    layout = DeviceKVLayout(layers, int(model["num_key_value_heads"]),
+                            int(model["head_dim"]), int(receipt["capacity"]))
+    if receipt.get("kv_state_bytes") != layout.total_bytes:
+        raise RuntimeError("decoder-layer state allocation differs from CURRENT_PACKED layout")
+    packages = receipt.get("op_package_runtime_sha256")
+    names = {"libOpPkgExample_arm.so", "libOpPkgExample_v81skel.so"}
+    if (not isinstance(packages, dict) or set(packages) != names
+            or any(packages[name] != sha256_file(adapter_dir / name) for name in names)):
+        raise RuntimeError("decoder-layer context and runtime op packages differ")
+    contexts = receipt.get("contexts", [])
+    if (receipt.get("requested_layers") != list(range(layers))
+            or not isinstance(contexts, list)
+            or [item.get("layer") for item in contexts] != list(range(layers))):
+        raise RuntimeError("decoder-layer receipt must contain every layer exactly once in order")
+    verified_shards: dict[str, tuple[str, int]] = {}
+    for layer, item in enumerate(contexts):
+        shard = layer // 4
+        name = f"decoder_layers_s{shard:03d}_r128.SM8850.bin"
+        if name not in verified_shards:
+            verified_shards[name] = (sha256_file(directory / name),
+                                     (directory / name).stat().st_size)
+        digest, size = verified_shards[name]
+        state_layout = [
+            1, layout.total_bytes,
+            layout.key_indices_offset + layer * layout.index_layer_stride,
+            layout.value_indices_offset + layer * layout.index_layer_stride,
+            layout.key_norms_offset + layer * layout.norm_layer_stride,
+            layout.value_norms_offset + layer * layout.norm_layer_stride,
+            layout.num_kv_heads, layout.max_tokens, layout.head_dim,
+            layout.index_head_stride, layout.norm_head_stride, 0,
+        ]
+        if (item.get("binary") != name
+                or item.get("context_index") != shard
+                or item.get("graph_name") != f"tq_decoder_layer_l{layer:03d}_r128"
+                or item.get("state_layout") != state_layout
+                or item.get("sha256") != digest
+                or item.get("bytes") != size):
+            raise RuntimeError(f"decoder-layer context inventory mismatch at layer {layer}")
+    return receipt
 
 
 def _validate_attention_build_receipt(
@@ -2734,12 +2817,12 @@ def _push_stage_files(
 
 
 _EXECUTION_PLAN_RE = re.compile(
-    r"^TQ_EXECUTION_PLAN name=(head-head|head-layer|layer-head|layer-layer|layer-fused) "
+    r"^TQ_EXECUTION_PLAN name=(head-head|head-layer|layer-head|layer-layer|layer-fused|decoder-layer) "
     r"kv_encode_granularity=(head|layer) attention_granularity=(head|layer) "
     r"kv_encode_executes_per_layer=(\d+) "
     r"(?:kv_encode_op_scope=(single-head|all-head) kv_encode_ops_per_graph=(\d+) )?"
     r"attention_executes_per_layer=(\d+) "
-    r"(?:fusion=(none|encode-append-attention) )?"
+    r"(?:fusion=(none|encode-append-attention|decoder-layer) )?"
     r"pid=(\d+)$",
     re.MULTILINE,
 )
@@ -2756,15 +2839,17 @@ def _parse_execution_plan(
      _pid) = matches[0]
     kv_heads = int(manifest["model"]["num_key_value_heads"])
     query_heads = int(manifest["model"]["num_attention_heads"])
+    layer_encode = requested.startswith("layer-") or requested == "decoder-layer"
     expected = {
         "name": requested,
-        "kv_encode_granularity": "layer" if requested.startswith("layer-") else "head",
+        "kv_encode_granularity": "layer" if layer_encode else "head",
         "attention_granularity": "head" if requested.endswith("-head") else "layer",
-        "kv_encode_executes_per_layer": 1 if requested.startswith("layer-") else kv_heads * 2,
-        "kv_encode_op_scope": "all-head" if requested.startswith("layer-") else "single-head",
+        "kv_encode_executes_per_layer": 1 if layer_encode else kv_heads * 2,
+        "kv_encode_op_scope": "all-head" if layer_encode else "single-head",
         "kv_encode_ops_per_graph": 1,
         "attention_executes_per_layer": query_heads if requested.endswith("-head") else 1,
-        "fusion": "encode-append-attention" if requested == "layer-fused" else "none",
+        "fusion": ("decoder-layer" if requested == "decoder-layer" else
+                   "encode-append-attention" if requested == "layer-fused" else "none"),
     }
     actual: dict[str, object] = {
         "name": name,
@@ -2772,7 +2857,7 @@ def _parse_execution_plan(
         "attention_granularity": attention_granularity,
         "kv_encode_executes_per_layer": int(append_executes),
         "kv_encode_op_scope": append_op_scope or (
-            "all-head" if requested.startswith("layer-") else "single-head"
+            "all-head" if layer_encode else "single-head"
         ),
         "kv_encode_ops_per_graph": (
             int(append_ops_per_graph) if append_ops_per_graph else 1
@@ -2842,12 +2927,12 @@ def _parse_kv_append_backend_summary(
         "adapter_rejected_calls": int(rejected),
         "granularity": granularity or (
             "cpu" if backend == "cpu" else
-            ("fused" if execution_plan == "layer-fused" else
+            ("fused" if execution_plan in ("layer-fused", "decoder-layer") else
              ("layer" if execution_plan.startswith("layer-") else "head"))
         ),
         "executes_per_logical_call": int(executes_per_call) if executes_per_call else (
             0 if backend == "cpu" else
-            (0 if execution_plan == "layer-fused" else
+            (0 if execution_plan in ("layer-fused", "decoder-layer") else
              1 if execution_plan.startswith("layer-") else
              int(manifest["model"]["num_key_value_heads"]) * 2)
         ),
@@ -2860,7 +2945,7 @@ def _parse_kv_append_backend_summary(
     appends = int(execution["kv_commits"])
     kv_heads = int(manifest["model"]["num_key_value_heads"])
     layer_append = execution_plan.startswith("layer-")
-    fused = execution_plan == "layer-fused"
+    fused = execution_plan in ("layer-fused", "decoder-layer")
     if backend == "htp":
         expected = {
             "htp_append_calls": appends,
@@ -2895,6 +2980,11 @@ def _parse_kv_append_backend_summary(
             summary["cpu_attention_calls"] + summary["htp_attention_calls"],
             appends,
         )
+    if execution_plan == "decoder-layer":
+        for field in ("adapter_input_copies", "adapter_input_copy_bytes",
+                      "adapter_transient_mem_registrations"):
+            if summary[field] != 0:
+                mismatched[field] = (summary[field], 0)
     if mismatched:
         raise RuntimeError(
             f"KV append backend counters differ from the executed schedule: {mismatched}"
@@ -2947,11 +3037,11 @@ def _parse_attention_backend_summary(
         "adapter_rejected_calls": int(rejected),
         "granularity": granularity or (
             "cpu" if backend == "cpu" else
-            ("fused" if execution_plan == "layer-fused" else
+            ("fused" if execution_plan in ("layer-fused", "decoder-layer") else
              ("head" if execution_plan.endswith("-head") else "layer"))
         ),
         "executes_per_logical_call": int(executes_per_call) if executes_per_call else (
-            0 if backend == "cpu" else
+            0 if backend == "cpu" or execution_plan == "decoder-layer" else
             ((int(manifest["model"]["num_attention_heads"]) if manifest else 1)
              if execution_plan.endswith("-head") else 1)
         ),
@@ -2965,13 +3055,14 @@ def _parse_attention_backend_summary(
         )
     calls = int(execution["kv_commits"])
     head_attention = execution_plan.endswith("-head")
-    fused = execution_plan == "layer-fused"
+    fused = execution_plan in ("layer-fused", "decoder-layer")
+    decoder_layer = execution_plan == "decoder-layer"
     query_heads = (
         int(manifest["model"]["num_attention_heads"])
         if manifest is not None
         else 1
     )
-    attention_executes_per_call = query_heads if head_attention else 1
+    attention_executes_per_call = 0 if decoder_layer else query_heads if head_attention else 1
     expected = {
         "htp_attention_calls": calls if backend == "htp" else 0,
         "cpu_attention_calls": calls if backend == "cpu" else 0,
@@ -2996,7 +3087,16 @@ def _parse_attention_backend_summary(
         for key, value in expected.items()
         if result[key] != value
     }
-    if backend == "htp":
+    if backend == "htp" and decoder_layer:
+        for field in ("adapter_input_copies", "adapter_input_copy_bytes",
+                      "adapter_output_copies", "adapter_output_copy_bytes"):
+            if result[field] != 0:
+                mismatched[field] = (result[field], 0)
+        if result["dispatch"] != "one_decoder_layer_graph":
+            mismatched["dispatch"] = (result["dispatch"], "one_decoder_layer_graph")
+        if result["adapter_persistent_mem_registrations"] <= 0:
+            mismatched["adapter_persistent_mem_registrations"] = (0, "positive")
+    elif backend == "htp":
         if (
             result["adapter_input_copies"] < calls
             or result["adapter_input_copy_bytes"] <= 0
@@ -3057,6 +3157,7 @@ def _parse_decoder_backend_summary(
     expected_backend: str,
     execution: Mapping[str, object],
     manifest: Mapping[str, object],
+    execution_plan: str = "head-layer",
 ) -> dict[str, object]:
     """Independently verify the Phase-5 resident decoder schedule."""
 
@@ -3133,11 +3234,12 @@ def _parse_decoder_backend_summary(
             or steps == 1
             else 2
         )
-        expected_linear = int(execution["htp_calls"])
+        decoder_layer = execution_plan == "decoder-layer"
+        expected_linear = steps if decoder_layer else int(execution["htp_calls"])
         expected = {
             "sessions_created": 1,
             "workspaces_created": expected_workspaces,
-            "graph_executes": commits * 8 + steps,
+            "graph_executes": steps if decoder_layer else commits * 8 + steps,
             "linear_graph_executes": expected_linear,
             "invocation_mem_registrations": 0,
             "host_hidden_loads": steps,
@@ -3151,8 +3253,8 @@ def _parse_decoder_backend_summary(
             raise RuntimeError(
                 f"resident decoder step marker count differs: {len(detail)} != {steps}"
             )
-        expected_linear_per_step = layers * 7 + 1
-        expected_glue_per_step = layers * 8 + 1
+        expected_linear_per_step = 1 if decoder_layer else layers * 7 + 1
+        expected_glue_per_step = 1 if decoder_layer else layers * 8 + 1
         seen_steps: set[str] = set()
         for step, rows, duration, linears, glue, detail_pid in detail:
             if (
@@ -3181,6 +3283,58 @@ def _parse_decoder_backend_summary(
             f"decoder backend counters differ from the executed schedule: {mismatched}"
         )
     return result
+
+
+_DECODER_LAYER_SUMMARY_RE = re.compile(
+    r"^DECODER_LAYER_SUMMARY graph_executes=(\d+) execute_ns=(\d+) "
+    r"persistent_mem_registrations=(\d+) invocation_mem_registrations=0 "
+    r"host_fallback=0 pid=(\d+)$", re.MULTILINE,
+)
+_DECODER_LAYER_TIMING_RE = re.compile(
+    r"^DECODER_LAYER_TIMING step=(\S+) graph_executes=(\d+) execute_ns=(\d+) "
+    r"scope=full_decoder_layer pid=(\d+)$", re.MULTILINE,
+)
+
+
+def _parse_decoder_layer_summary(
+    log: str, *, execution: Mapping[str, object],
+    manifest: Mapping[str, object], execution_plan: str,
+    capacity: int | None = None,
+) -> dict[str, object] | None:
+    lines = [line for line in log.splitlines() if line.startswith("DECODER_LAYER_SUMMARY ")]
+    timing_lines = [line for line in log.splitlines() if line.startswith("DECODER_LAYER_TIMING ")]
+    if execution_plan != "decoder-layer":
+        if lines or timing_lines:
+            raise RuntimeError("separate decoder plan emitted decoder-layer execution evidence")
+        return None
+    matches = _DECODER_LAYER_SUMMARY_RE.findall(log)
+    timings = _DECODER_LAYER_TIMING_RE.findall(log)
+    if len(lines) != 1 or len(matches) != 1 or len(timings) != len(timing_lines):
+        raise RuntimeError("decoder-layer requires exactly one valid summary and valid timing lines")
+    calls, elapsed, registrations, pid = map(int, matches[0])
+    layers = int(manifest["model"]["num_hidden_layers"])
+    heads = int(manifest["model"]["num_key_value_heads"])
+    if capacity is None or capacity <= 0 or capacity % 128:
+        raise RuntimeError("decoder-layer requires a chunk-aligned context capacity")
+    # Four past planes + all current slots per layer; hidden A/B, controls,
+    # query and context are six shared bindings per four-layer QNN context.
+    expected_registrations = layers * (4 + 4 * heads * (capacity // 128)) + 6 * ((layers + 3) // 4)
+    commits = int(execution["kv_commits"])
+    if (calls != commits or calls <= 0 or elapsed <= 0
+            or registrations != expected_registrations
+            or pid != int(execution["pid"]) or len(timings) * layers != calls
+            or sum(int(item[2]) for item in timings) != elapsed
+            or len({item[0] for item in timings}) != len(timings)
+            or any(int(item[1]) != layers or int(item[2]) <= 0 or int(item[3]) != pid for item in timings)):
+        raise RuntimeError("decoder-layer counters/timing differ from the executed schedule")
+    return {
+        "graph_executes": calls, "execute_ns": elapsed,
+        "persistent_mem_registrations": registrations,
+        "invocation_mem_registrations": 0, "host_fallback": False,
+        "scope": "full_decoder_layer", "pid": pid,
+        "steps": [{"step": name, "graph_executes": int(count), "execute_ns": int(ns)}
+                  for name, count, ns, _pid in timings],
+    }
 
 
 _ATTENTION_NUMERICS_RE = re.compile(
@@ -3357,6 +3511,8 @@ def _resolve_decoder_execution_plan(
     kv_append_backend: str,
     attention_backend: str,
 ) -> str:
+    if requested == "encode-attention":
+        return "layer-fused"
     if requested not in (
         "auto",
         "head-head",
@@ -3364,6 +3520,7 @@ def _resolve_decoder_execution_plan(
         "layer-head",
         "layer-layer",
         "layer-fused",
+        "decoder-layer",
     ):
         raise ValueError("invalid --decoder-execution-plan")
     if requested == "auto":
@@ -3373,6 +3530,20 @@ def _resolve_decoder_execution_plan(
             else "head-layer"
         )
     return requested
+
+
+def _run_result_paths(
+    artifact_dir: Path, stage_dir: Path, results_dir: Path | None,
+    output_tag: str,
+) -> tuple[Path, Path]:
+    """Keep opt-in run evidence outside the source artifact and immutable stage."""
+    if results_dir is not None:
+        destination = results_dir.expanduser().resolve()
+        if destination == stage_dir or destination.is_relative_to(stage_dir):
+            raise ValueError("--results-dir must be outside the immutable stage")
+        return destination, destination / (f"outputs_{output_tag}" if output_tag else "outputs")
+    suffix = f"-outputs-{output_tag}" if output_tag else "-outputs"
+    return artifact_dir, stage_dir.with_name(stage_dir.name + suffix)
 
 
 def run_device(args: argparse.Namespace) -> None:
@@ -3444,8 +3615,13 @@ def run_device(args: argparse.Namespace) -> None:
         kv_append_backend=kv_append_backend,
         attention_backend=attention_backend,
     )
-    if decoder_execution_plan == "layer-fused" and kv_mode != "tq4-lm-wht":
-        raise ValueError("layer-fused execution currently requires tq4-lm-wht")
+    if decoder_execution_plan in ("layer-fused", "decoder-layer") and kv_mode != "tq4-lm-wht":
+        raise ValueError(f"{decoder_execution_plan} execution currently requires tq4-lm-wht")
+    if decoder_execution_plan == "decoder-layer" and (
+        decoder_backend != "htp" or profile != EXECUTION_PROFILE_CHUNK_PPL_128
+        or manifest_weight_profile(manifest) != WEIGHT_PROFILE_ALL_FP16
+    ):
+        raise ValueError("decoder-layer requires HTP decoder and FP16 chunk128 artifact")
     if decoder_execution_plan != "head-layer" and (
         kv_append_backend != "htp" or attention_backend != "htp"
     ):
@@ -3501,11 +3677,8 @@ def run_device(args: argparse.Namespace) -> None:
             raise ValueError("bounded chunk diagnostic accepts only --chunk-limit 1")
         if profile != EXECUTION_PROFILE_CHUNK_PPL_128:
             raise ValueError("--chunk-limit requires a chunk_ppl_128 artifact")
-        if dump_intermediates:
-            raise ValueError(
-                "bounded chunk diagnostic uses its mandatory CPU shadow and "
-                "does not permit intermediate dumps"
-            )
+    if dump_intermediates and profile == EXECUTION_PROFILE_CHUNK_PPL_128 and chunk_limit is None:
+        raise ValueError("chunk_ppl_128 intermediate dumps require --chunk-limit 1")
     if decode_steps is not None and int(decode_steps) < 0:
         raise ValueError("--decode-steps must be non-negative")
     if decode_steps is not None and int(decode_steps) != int(
@@ -3533,6 +3706,16 @@ def run_device(args: argparse.Namespace) -> None:
         decoder_build_receipt = _validate_decoder_build_receipt(
             stage_dir, manifest, attention_build_receipt
         )
+    decoder_layer_receipt = None
+    if decoder_execution_plan == "decoder-layer":
+        decoder_layer_receipt = _validate_decoder_layer_receipt(
+            stage_dir / "kv_attention/decoder_layer", artifact_dir, manifest,
+            stage_dir / "kv_attention",
+        )
+        capacity = (active_tq4_capacity(manifest) if kv_capacity == "active"
+                    else int(manifest["device_kv_interface"]["max_tokens"]))
+        if decoder_layer_receipt.get("capacity") != capacity:
+            raise RuntimeError("decoder-layer context capacity differs from the selected KV allocation")
     if profile == EXECUTION_PROFILE_CHUNK_PPL_128:
         if performance:
             raise ValueError(
@@ -3630,6 +3813,13 @@ def run_device(args: argparse.Namespace) -> None:
         )
         log_name = f"device_run.{output_tag}.log"
         metrics_name = f"device_phase5_metrics.{output_tag}.json"
+    result_dir, pulled_dir = _run_result_paths(
+        artifact_dir, stage_dir, getattr(args, "results_dir", None), output_tag
+    )
+    if adb.suffix.lower() == ".exe":
+        _windows_path(pulled_dir)
+    result_dir.mkdir(parents=True, exist_ok=True)
+    runner_log_path = result_dir / log_name
     shell = (
         f"chmod +x {remote_dir}/turboquant_full_model {remote_dir}/run_device.sh && "
         f"{remote_dir}/run_device.sh{script_argument}"
@@ -3638,10 +3828,10 @@ def run_device(args: argparse.Namespace) -> None:
         completed = _adb(adb, "shell", shell, capture=True)
     except subprocess.CalledProcessError as error:
         log = (error.stdout or "") + (error.stderr or "")
-        (artifact_dir / log_name).write_text(log)
-        raise RuntimeError(f"S26 full-model runner failed; see {log_name}") from error
+        runner_log_path.write_text(log)
+        raise RuntimeError(f"S26 full-model runner failed; see {runner_log_path}") from error
     log = completed.stdout + completed.stderr
-    (artifact_dir / log_name).write_text(log)
+    runner_log_path.write_text(log)
     print(log, end="" if log.endswith("\n") else "\n")
     execution = verify_device_log(
         manifest,
@@ -3653,6 +3843,7 @@ def run_device(args: argparse.Namespace) -> None:
             else None
         ),
         chunk_limit=chunk_limit,
+        execution_plan=decoder_execution_plan,
     )
     execution_plan_evidence = _parse_execution_plan(
         log, decoder_execution_plan, manifest
@@ -3668,8 +3859,7 @@ def run_device(args: argparse.Namespace) -> None:
     else:
         # Windows adb.exe cannot address the WSL ext4 artifact directory. Keep
         # pulled outputs beside (not inside) the /mnt/<drive> immutable stage.
-        pulled_suffix = f"-outputs-{output_tag}" if output_tag else "-outputs"
-        pulled = stage_dir.with_name(stage_dir.name + pulled_suffix)
+        pulled = pulled_dir
         # A correctness comparison must never consume stale layer dumps left by a
         # previous schedule/backend run.  The remote output directory is cleared
         # by run_device.sh; mirror that replacement semantics locally.
@@ -3708,6 +3898,12 @@ def run_device(args: argparse.Namespace) -> None:
         expected_backend=decoder_backend,
         execution=execution,
         manifest=manifest,
+        execution_plan=decoder_execution_plan,
+    )
+    decoder_layer_summary = _parse_decoder_layer_summary(
+        log, execution=execution, manifest=manifest,
+        execution_plan=decoder_execution_plan,
+        capacity=int(decoder_layer_receipt["capacity"]) if decoder_layer_receipt else None,
     )
     attention_numerics = _parse_attention_numerics(
         log,
@@ -3735,7 +3931,6 @@ def run_device(args: argparse.Namespace) -> None:
         attention_shadow["coverage"] = shadow_coverage
     manifest_path = artifact_dir / "manifest.json"
     stage_provenance_path = stage_dir / "stage_provenance.json"
-    runner_log_path = artifact_dir / log_name
     metrics = {
         "device": device_identity,
         "kv_mode": kv_mode,
@@ -3747,6 +3942,7 @@ def run_device(args: argparse.Namespace) -> None:
         "kv_append_backend": kv_append_summary,
         "attention_backend": attention_summary,
         "decoder_backend": decoder_summary,
+        "decoder_layer": decoder_layer_summary,
         "decoder_execution_plan": execution_plan_evidence,
         "attention_numerics": attention_numerics,
         "attention_shadow": attention_shadow,
@@ -3779,6 +3975,7 @@ def run_device(args: argparse.Namespace) -> None:
             {
                 *pulled.glob("*_attention_context.f32"),
                 *pulled.glob("*_hidden.f32"),
+                *pulled.glob("*_layer_000_*.f32"),
             },
             key=lambda path: path.name,
         )
@@ -3807,7 +4004,19 @@ def run_device(args: argparse.Namespace) -> None:
             "geometry": decoder_build_receipt["geometry"],
             "contract": decoder_build_receipt["contract"],
         }
-    _atomic_json(artifact_dir / metrics_name, metrics)
+    if decoder_layer_receipt is not None:
+        receipt_path = stage_dir / "kv_attention/decoder_layer/decoder_layer_receipt.json"
+        metrics["provenance"]["decoder_layer_build_receipt"] = {
+            "path": receipt_path.relative_to(stage_dir).as_posix(),
+            "sha256": sha256_file(receipt_path),
+            "schema_version": decoder_layer_receipt["schema_version"],
+            "context_shard_layers": decoder_layer_receipt["context_shard_layers"],
+            "contexts": [
+                {key: item[key] for key in ("layer", "context_index", "graph_name", "binary", "sha256", "bytes")}
+                for item in decoder_layer_receipt["contexts"]
+            ],
+        }
+    _atomic_json(result_dir / metrics_name, metrics)
     print(
         "Phase 5 S26 deployment smoke passed: no host fallback, "
         f"{execution['htp_calls']} HTP calls, "
@@ -3916,10 +4125,18 @@ def parse_args() -> argparse.Namespace:
         "staged under kv_attention/ for Phase-4/5 HTP runs",
     )
     stage.add_argument("--force", action="store_true")
+    stage.add_argument(
+        "--decoder-layer-dir", type=Path,
+        help="offline full decoder-layer contexts and their SHA-bound build receipt",
+    )
     stage.set_defaults(func=stage_artifacts)
     run = subparsers.add_parser("run")
     run.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
     run.add_argument("--stage-dir", type=Path, required=True)
+    run.add_argument(
+        "--results-dir", type=Path,
+        help="write this run's logs, metrics, and pulled tensors/KV snapshot here; defaults retain historical paths",
+    )
     run.add_argument("--adb", type=Path, default=Path("/mnt/c/adb/adb.exe"))
     run.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
     run.add_argument(
@@ -3945,7 +4162,7 @@ def parse_args() -> argparse.Namespace:
     )
     run.add_argument(
         "--decoder-execution-plan",
-        choices=("auto", "head-head", "head-layer", "layer-head", "layer-layer", "layer-fused"),
+        choices=("auto", "head-head", "head-layer", "layer-head", "layer-layer", "layer-fused", "encode-attention", "decoder-layer"),
         default="auto",
         help=(
             "KV encode-and-append / attention graph dispatch granularity; "

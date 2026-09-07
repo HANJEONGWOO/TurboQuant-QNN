@@ -1,0 +1,72 @@
+// Process-local adapter for one precompiled QNN graph per decoder layer.
+#ifndef TQ_DECODER_LAYER_API_H_
+#define TQ_DECODER_LAYER_API_H_
+
+#include "tq_decoder_resident_api.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct TqDecoderLayerCounters {
+  uint64_t sessions_created;
+  uint64_t contexts_loaded;
+  uint64_t graph_executes;
+  uint64_t graph_execute_ns;
+  uint64_t persistent_mem_registrations;
+  uint64_t mem_registration_ns;
+  uint64_t invocation_mem_registrations;
+  uint64_t host_intermediate_copies;
+  uint64_t rejected_calls;
+} TqDecoderLayerCounters;
+
+// Borrow the append-owned runtime. The caller must shut this adapter down
+// before releasing that runtime or its workspace/KV allocations. No lease is
+// transferred, and this adapter never creates/frees a backend or device.
+uint32_t tq_decoder_layer_htp_configure_shared(
+    const void* qnn_provider, void* backend_handle, void* device_handle,
+    const char* system_library, char* error_message,
+    uint64_t error_message_bytes);
+
+// Bind four complete per-layer past KV planes, and preregister every fixed-row
+// current output slot directly in the original CURRENT_PACKED allocation.
+// Each head output is fully written; no graph in-place alias is required.
+// FP32 hidden ping-pong regions are registered once. Context files are
+// decoder_layers_sNNN_rR.SM8850.bin, with four consecutive layer graphs
+// per context shard. Identical IO bindings are shared within a shard. Even layers
+// read hidden_a/write hidden_b; odd layers do the reverse, so an even layer
+// count leaves the final hidden state in hidden_a. Prepare may load a prefix
+// of layers for a layer-0 correctness diagnostic.
+uint32_t tq_decoder_layer_htp_prepare(
+    const char* context_directory, uint32_t layers, uint32_t rows,
+    const TqDecoderWorkspaceDescriptor* workspace,
+    const TqKvBufferDescriptor* kv, char* error_message,
+    uint64_t error_message_bytes);
+
+// Only position/sequence_length are written by this adapter. Position must
+// equal sequence_metadata[layer].committed_tokens; an already committed slot
+// is never overwritten. Exactly one execute is submitted on a valid call.
+// Position must be aligned to the prepared row count. Every output memhandle
+// is selected from prepare-time registrations; execute never registers memory.
+// The caller owns logical KV commit, and must not commit or
+// consume outputs after failure. Uncommitted KV slots may be partially written.
+uint32_t tq_decoder_layer_htp_execute(
+    uint32_t rows, uint32_t layer, uint32_t position,
+    uint32_t sequence_length, char* error_message,
+    uint64_t error_message_bytes);
+
+// Return a borrowed view of an exposed output from the selected layer. Debug
+// contexts expose additional intermediate outputs; querying an absent output
+// fails rather than returning stale workspace contents. Valid after execute.
+uint32_t tq_decoder_layer_htp_output(
+    uint32_t layer, const char* name, TqDecoderResidentTensor* tensor,
+    char* error_message, uint64_t error_message_bytes);
+
+void tq_decoder_layer_htp_counters(TqDecoderLayerCounters* counters);
+void tq_decoder_layer_htp_reset_counters(void);
+void tq_decoder_layer_htp_shutdown(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif  // TQ_DECODER_LAYER_API_H_

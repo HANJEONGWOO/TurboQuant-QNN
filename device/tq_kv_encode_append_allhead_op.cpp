@@ -13,6 +13,7 @@
 #include "HTP/core/intrinsics.h"
 #include "HTP/core/qhpi.h"
 #include "qhpi_example_utils.h"
+#include "tq_tq4_raw_kernels.h"
 
 #include <cmath>
 #include <cstddef>
@@ -191,6 +192,42 @@ uint32_t tqKvEncodeAppendAllHeadTq4Impl(
       rows > max_tokens - position) {
     return 1;
   }
+  const TqTq4RawGeometry geometry = {
+      rows, kv_heads, kv_heads, head_dim, max_tokens, position, -1};
+  return tqKvEncodeAppendAllHeadTq4Raw(
+      runtime, &geometry, transforms, key, value, packed_key, packed_value,
+      key_norm, value_norm);
+}
+
+uint32_t tqKvEncodeAppendAllHeadTq4Raw(
+    QHPI_RuntimeHandle* runtime, const TqTq4RawGeometry* geometry,
+    const float* const* transforms, const float* key, const float* value,
+    uint8_t* packed_key, uint8_t* packed_value, Float16* key_norm,
+    Float16* value_norm, const TqTq4RawCurrent* current) {
+  if (geometry == nullptr || transforms == nullptr || key == nullptr ||
+      value == nullptr ||
+      (current == nullptr && (packed_key == nullptr || packed_value == nullptr ||
+                             key_norm == nullptr || value_norm == nullptr))) return 1;
+  for (uint32_t index = 0; index < 6; ++index) {
+    if (transforms[index] == nullptr) return 1;
+  }
+  const uint32_t rows = geometry->rows;
+  const uint32_t kv_heads = geometry->kv_heads;
+  const uint32_t head_dim = geometry->head_dim;
+  const uint32_t max_tokens = geometry->max_tokens;
+  const uint32_t position = geometry->position;
+  if (rows == 0 || kv_heads == 0 || head_dim == 0 ||
+      head_dim > TQ_EA_MAX_DIM || (head_dim & (head_dim - 1)) != 0 ||
+      position > max_tokens || rows > max_tokens - position) return 1;
+  if (current != nullptr) {
+    if (kv_heads != 8) return 1;
+    for (uint32_t head = 0; head < kv_heads; ++head) {
+      if (current->packed_key[head] == nullptr ||
+          current->packed_value[head] == nullptr ||
+          current->key_norm[head] == nullptr ||
+          current->value_norm[head] == nullptr) return 1;
+    }
+  }
   const uint32_t num_slices = qhpi_num_slices(runtime);
   const uint32_t slice = qhpi_slice_number(runtime);
   if (num_slices == 0 || slice >= num_slices) return 1;
@@ -213,13 +250,21 @@ uint32_t tqKvEncodeAppendAllHeadTq4Impl(
           packed_bytes;
       const size_t norm_index =
           static_cast<size_t>(head) * max_tokens + position + row;
+      uint8_t* key_output = current == nullptr ? packed_key + packed_base :
+          current->packed_key[head] + static_cast<size_t>(row) * packed_bytes;
+      uint8_t* value_output = current == nullptr ? packed_value + packed_base :
+          current->packed_value[head] + static_cast<size_t>(row) * packed_bytes;
+      Float16* key_norm_output = current == nullptr ? key_norm + norm_index :
+          current->key_norm[head] + row;
+      Float16* value_norm_output = current == nullptr ? value_norm + norm_index :
+          current->value_norm[head] + row;
       uint32_t status = encode_tq4_vector(
           key + input_base, transforms[0], transforms[1], boundaries[0],
-          head_dim, packed_key + packed_base, key_norm + norm_index);
+          head_dim, key_output, key_norm_output);
       if (status != QHPI_Success) return status;
       status = encode_tq4_vector(
           value + input_base, transforms[3], transforms[4], boundaries[1],
-          head_dim, packed_value + packed_base, value_norm + norm_index);
+          head_dim, value_output, value_norm_output);
       if (status != QHPI_Success) return status;
     }
   }

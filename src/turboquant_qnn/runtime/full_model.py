@@ -80,6 +80,8 @@ FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/tq_decode_attention_htp.cpp",
     "device/tq_decoder_resident_htp.cpp",
     "device/tq_decoder_resident_api.h",
+    "device/tq_decoder_layer_htp.cpp",
+    "device/tq_decoder_layer_api.h",
     "device/turboquant_custom_op_api.h",
 )
 CHUNK_PPL_CALIBRATION_SOURCE_SCHEMA = 1
@@ -1877,16 +1879,20 @@ def parse_plan(text: str) -> dict[str, str]:
 
 
 def expected_execution(
-    manifest: Mapping[str, object], *, chunk_limit: int | None = None
+    manifest: Mapping[str, object], *, chunk_limit: int | None = None,
+    execution_plan: str = "head-layer",
 ) -> tuple[list[tuple], list[tuple]]:
-    events = expected_event_stream(manifest, chunk_limit=chunk_limit)
+    events = expected_event_stream(
+        manifest, chunk_limit=chunk_limit, execution_plan=execution_plan
+    )
     htp = [event[1:] for event in events if event[0] == "HTP"]
     kv = [event[1:] for event in events if event[0] == "KV"]
     return htp, kv
 
 
 def expected_event_stream(
-    manifest: Mapping[str, object], *, chunk_limit: int | None = None
+    manifest: Mapping[str, object], *, chunk_limit: int | None = None,
+    execution_plan: str = "head-layer",
 ) -> list[tuple]:
     """Return the exact CPU-KV/HTP interleaving required by the native runner."""
 
@@ -1904,6 +1910,13 @@ def expected_event_stream(
             else "decode"
         )
         for layer in range(int(model["num_hidden_layers"])):
+            if execution_plan == "decoder-layer":
+                events.append((
+                    "HTP", step, str(layer), "decoder_layer",
+                    f"tq_decoder_layer_l{layer:03d}_r{rows}",
+                ))
+                events.append(("KV", step, layer, prior, prior + rows))
+                continue
             for op in ("q_proj", "k_proj", "v_proj"):
                 graph = graphs[decoder_graph_key(shape, layer, op)]
                 events.append(
@@ -1930,6 +1943,7 @@ def verify_device_log(
     expected_kv_mode: str | None = None,
     expected_output_dir: str | None = None,
     chunk_limit: int | None = None,
+    execution_plan: str = "head-layer",
 ) -> dict[str, object]:
     validate_full_model_manifest(manifest)
     if "HOST_" in log:
@@ -1953,6 +1967,16 @@ def verify_device_log(
         match for line in lines if (match := _CONTEXT_MMAP_RE.fullmatch(line))
     ]
     shards = manifest["context_shards"]
+    if execution_plan == "decoder-layer":
+        if (manifest_execution_profile(manifest) != EXECUTION_PROFILE_CHUNK_PPL_128
+                or manifest_weight_profile(manifest) != WEIGHT_PROFILE_ALL_FP16
+                or expected_kv_mode != "tq4-lm-wht"):
+            raise ValueError("decoder-layer requires FP16 chunk128 TQ4 execution")
+        lm_key = lm_head_graph_key("prefill")
+        shards = [shard for shard in shards if lm_key in shard["graph_keys"]]
+        if len(shards) != 1 or shards[0]["graph_keys"] != [lm_key]:
+            raise ValueError("decoder-layer requires one isolated LM-head context")
+        shards = [{**shards[0], "index": 0}]
     expected_configs = [(int(shard["index"]), pid) for shard in shards]
     actual_configs = [
         (int(match.group(1)), int(match.group(2))) for match in config_matches
@@ -1973,7 +1997,7 @@ def verify_device_log(
     ]
     if actual_mmaps != expected_mmaps:
         raise RuntimeError(f"file-backed context mmap markers differ: {actual_mmaps}")
-    graph_count = len(manifest["graphs"])
+    graph_count = sum(len(shard["graph_keys"]) for shard in shards)
     all_ready = (
         f"FULL_MODEL_CONTEXTS_READY count={len(shards)} graphs={graph_count} pid={pid}"
     )
@@ -2000,7 +2024,7 @@ def verify_device_log(
     _validate_chunk_limit(manifest, chunk_limit)
     expected_steps = execution_steps(manifest, chunk_limit=chunk_limit)
     expected_htp, expected_kv = expected_execution(
-        manifest, chunk_limit=chunk_limit
+        manifest, chunk_limit=chunk_limit, execution_plan=execution_plan
     )
     verified_htp_calls = 0
     verified_kv_commits = 0
@@ -2210,7 +2234,7 @@ def verify_device_log(
                 )
             )
     if not performance_mode and actual_events != expected_event_stream(
-        manifest, chunk_limit=chunk_limit
+        manifest, chunk_limit=chunk_limit, execution_plan=execution_plan
     ):
         raise RuntimeError("HTP and CPU KV events are not interleaved in decoder execution order")
 
@@ -2712,13 +2736,19 @@ def assert_minimal_stage(
 ) -> None:
     actual = {str(value) for value in paths}
     allowed = expected_stage_files(num_layers)
-    optional_groups = (optional_stage_files(), optional_attention_stage_files())
+    decoder_layer_files = {
+        f"kv_attention/decoder_layer/decoder_layers_s{shard:03d}_r128.SM8850.bin"
+        for shard in range((num_layers + 3) // 4)
+    } | {"kv_attention/decoder_layer/decoder_layer_receipt.json"}
+    optional_groups = (
+        optional_stage_files(), optional_attention_stage_files(), decoder_layer_files,
+    )
     shared = optional_shared_htp_stage_files()
     optional = set().union(*optional_groups, shared)
     unexpected = sorted(actual - allowed - optional)
     if unexpected:
         raise ValueError(f"forbidden non-runtime artifact in Phase-5 stage: {unexpected}")
-    labels = ("KV-append", "decode-attention")
+    labels = ("KV-append", "decode-attention", "decoder-layer")
     for label, group in zip(labels, optional_groups):
         present_optional = actual & group
         if present_optional and present_optional != group:
@@ -2732,6 +2762,8 @@ def assert_minimal_stage(
         raise ValueError("HTP adapter stage is missing the process-cwd V81 package")
     if (actual & shared) and not any_adapter:
         raise ValueError("stage carries an orphan process-cwd HTP op package")
+    if actual & decoder_layer_files and not optional_attention_stage_files().issubset(actual):
+        raise ValueError("decoder-layer stage requires the unified attention adapter")
     if require_complete and actual - optional != allowed:
         missing = sorted(allowed - actual)
         raise ValueError(f"Phase-5 stage is incomplete; missing={missing}")

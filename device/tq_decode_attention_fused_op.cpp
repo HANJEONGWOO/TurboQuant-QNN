@@ -19,6 +19,7 @@
 #include "HTP/core/intrinsics.h"
 #include "HTP/core/qhpi.h"
 #include "qhpi_example_utils.h"
+#include "tq_tq4_raw_kernels.h"
 
 #ifndef TQ_ATTN_PROFILE
 #define TQ_ATTN_PROFILE 0
@@ -551,6 +552,72 @@ uint32_t tqDecodeAttentionTq4Impl(
       vnorm_tokens != max_tokens || vnorm_channels != 1) {
     return 1;
   }
+  const TqTq4RawGeometry geometry = {
+      rows, query_heads, kv_heads, head_dim, max_tokens, query_position,
+      query_head_selector};
+  const float* transforms[] = {k_signs_in, k_signs_out, k_codebook,
+                               v_signs_in, v_signs_out, v_codebook};
+  return tqDecodeAttentionTq4Raw(
+      runtime, &geometry, transforms, query, packed_k, packed_v, k_norm,
+      v_norm, context,
+#if TQ_ATTN_PROFILE
+      profile, total_started
+#else
+      nullptr, 0
+#endif
+  );
+}
+
+uint32_t tqDecodeAttentionTq4Raw(
+    QHPI_RuntimeHandle* runtime, const TqTq4RawGeometry* geometry,
+    const float* const* transforms, const float* query,
+    const uint8_t* packed_k, const uint8_t* packed_v,
+    const Float16* k_norm, const Float16* v_norm, float* context,
+    float* profile, uint64_t total_started,
+    const TqTq4RawCurrent* current) {
+  if (geometry == nullptr || transforms == nullptr || query == nullptr ||
+      packed_k == nullptr || packed_v == nullptr || k_norm == nullptr ||
+      v_norm == nullptr || context == nullptr) return 1;
+  for (uint32_t index = 0; index < 6; ++index) {
+    if (transforms[index] == nullptr) return 1;
+  }
+  const float* k_signs_in = transforms[0];
+  const float* k_signs_out = transforms[1];
+  const float* k_codebook = transforms[2];
+  const float* v_signs_in = transforms[3];
+  const float* v_signs_out = transforms[4];
+  const float* v_codebook = transforms[5];
+  const uint32_t rows = geometry->rows;
+  const uint32_t query_heads = geometry->query_heads;
+  const uint32_t kv_heads = geometry->kv_heads;
+  const uint32_t head_dim = geometry->head_dim;
+  const uint32_t max_tokens = geometry->max_tokens;
+  const uint32_t query_position = geometry->position;
+  const int32_t query_head_selector = geometry->query_head_selector;
+  if (rows == 0 || kv_heads == 0 || query_heads == 0 ||
+      query_heads % kv_heads != 0 || head_dim == 0 ||
+      head_dim > TQ_ATTN_MAX_DIM || (head_dim & (head_dim - 1)) != 0 ||
+      query_position > max_tokens || rows > max_tokens - query_position ||
+      query_head_selector < -1 ||
+      (query_head_selector >= 0 &&
+       static_cast<uint32_t>(query_head_selector) >= query_heads)) return 1;
+  if (current != nullptr) {
+    if (kv_heads != 8) return 1;
+    for (uint32_t head = 0; head < kv_heads; ++head) {
+      if (current->packed_key[head] == nullptr ||
+          current->packed_value[head] == nullptr ||
+          current->key_norm[head] == nullptr ||
+          current->value_norm[head] == nullptr) return 1;
+    }
+  }
+  const uint32_t packed_bytes = head_dim / 2;
+#if TQ_ATTN_PROFILE
+  if (profile == nullptr) return 1;
+  static_cast<void>(runtime);
+#else
+  static_cast<void>(profile);
+  static_cast<void>(total_started);
+#endif
   const uint32_t groups = query_heads / kv_heads;
   if (groups > TQ_ATTN_MAX_GQA_GROUP) return 1;
   const uint32_t group_begin = query_head_selector < 0
@@ -620,19 +687,32 @@ uint32_t tqDecodeAttentionTq4Impl(
               static_cast<size_t>(token) * packed_bytes;
           const size_t norm_offset =
               static_cast<size_t>(kv_head) * norm_head_stride + token;
+          // Current vectors are read after quantization from this invocation's
+          // fully written outputs, even if QNN materializes them internally.
+          // Past vectors are read-only graph inputs; no prior/tail copy is
+          // needed and no alias between QNN input/output buffers is assumed.
+          const bool use_current = current != nullptr && token >= query_position;
+          const size_t read_packed_offset = use_current ?
+              static_cast<size_t>(token - query_position) * packed_bytes : packed_offset;
+          const size_t read_norm_offset = use_current ?
+              token - query_position : norm_offset;
+          const uint8_t* read_k = use_current ? current->packed_key[kv_head] : packed_k;
+          const uint8_t* read_v = use_current ? current->packed_value[kv_head] : packed_v;
+          const Float16* read_kn = use_current ? current->key_norm[kv_head] : k_norm;
+          const Float16* read_vn = use_current ? current->value_norm[kv_head] : v_norm;
           float key[TQ_ATTN_MAX_DIM];
           float value[TQ_ATTN_MAX_DIM];
 #if TQ_ATTN_PROFILE
           uint64_t stage_started = tq_ticks();
 #endif
           for (uint32_t channel = 0; channel < head_dim; ++channel) {
-            const uint8_t k_byte = packed_k[packed_offset + channel / 2];
+            const uint8_t k_byte = read_k[read_packed_offset + channel / 2];
             const uint8_t k_index =
                 (channel & 1u) == 0 ? k_byte & 0x0f : k_byte >> 4;
             key[channel] = k_codebook[k_index] * k_signs_out[channel];
           }
           tq_fwht(key, head_dim);
-          const float k_scale = static_cast<float>(k_norm[norm_offset]);
+          const float k_scale = static_cast<float>(read_kn[read_norm_offset]);
           if (!std::isfinite(k_scale)) return 2;
           // Reconstruction is not complete until the inverse input sign and
           // per-vector norm have been applied.  Keep both operations in the
@@ -675,13 +755,13 @@ uint32_t tqDecodeAttentionTq4Impl(
           stage_started = tq_ticks();
 #endif
           for (uint32_t channel = 0; channel < head_dim; ++channel) {
-            const uint8_t v_byte = packed_v[packed_offset + channel / 2];
+            const uint8_t v_byte = read_v[read_packed_offset + channel / 2];
             const uint8_t v_index =
                 (channel & 1u) == 0 ? v_byte & 0x0f : v_byte >> 4;
             value[channel] = v_codebook[v_index] * v_signs_out[channel];
           }
           tq_fwht(value, head_dim);
-          const float v_scale = static_cast<float>(v_norm[norm_offset]);
+          const float v_scale = static_cast<float>(read_vn[read_norm_offset]);
           if (!std::isfinite(v_scale)) return 2;
           for (uint32_t channel = 0; channel < head_dim; ++channel) {
             value[channel] *= v_signs_in[channel] * v_scale;

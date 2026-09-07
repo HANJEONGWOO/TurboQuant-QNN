@@ -45,6 +45,8 @@ ATTENTION_MODEL = ROOT / "device/tq_htp_decode_attention_model.cpp"
 ALLHEAD_APPEND_OP = ROOT / "device/tq_kv_encode_append_allhead_op.cpp"
 LAYER_APPEND_MODEL = ROOT / "device/tq_htp_kv_encode_append_allhead_model.cpp"
 FUSED_EA_ATTENTION_OP = ROOT / "device/tq_encode_append_attention_fused_op.cpp"
+STATE_EA_ATTENTION_OP = ROOT / "device/tq_encode_append_attention_state_op.cpp"
+TQ4_RAW_KERNEL_HEADER = ROOT / "device/tq_tq4_raw_kernels.h"
 FUSED_EA_ATTENTION_MODEL = ROOT / "device/tq_htp_encode_append_attention_model.cpp"
 DECODER_OP = ROOT / "device/tq_decoder_resident_op.cpp"
 DECODER_MODEL = ROOT / "device/tq_htp_decoder_resident_model.cpp"
@@ -125,6 +127,7 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         'static constexpr auto sg_opNameTqAttentionFp16 = "TqDecodeAttentionFp16";\n'
         'static constexpr auto sg_opNameTqAttentionTq4 = "TqDecodeAttentionTq4";\n'
         'static constexpr auto sg_opNameTqEncodeAppendAttentionTq4 = "TqEncodeAppendAttentionTq4";\n'
+        'static constexpr auto sg_opNameTqEncodeAppendAttentionTq4Chunk = "TqEncodeAppendAttentionTq4Chunk";\n'
         'static constexpr auto sg_opNameTqDecoderRmsNorm = "TqDecoderRmsNorm";\n'
         'static constexpr auto sg_opNameTqDecoderHeadNormRope = "TqDecoderHeadNormRope";\n'
         'static constexpr auto sg_opNameTqDecoderCastF16F32 = "TqDecoderCastF16F32";\n'
@@ -137,13 +140,14 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         'static std::array<const char *, 4> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton}};',
-        'static std::array<const char *, 18> sg_opNames{\n'
+        'static std::array<const char *, 19> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton, sg_opNameTqKvAppendFp16,\n'
         '     sg_opNameTqKvAppendTq4, sg_opNameTqAttentionFp16,\n'
         '     sg_opNameTqKvEncodeAppendAllHeadFp16,\n'
         '     sg_opNameTqKvEncodeAppendAllHeadTq4,\n'
         '     sg_opNameTqAttentionTq4, sg_opNameTqEncodeAppendAttentionTq4,\n'
+        '     sg_opNameTqEncodeAppendAttentionTq4Chunk,\n'
         '     sg_opNameTqDecoderRmsNorm,\n'
         '     sg_opNameTqDecoderHeadNormRope, sg_opNameTqDecoderCastF16F32,\n'
         '     sg_opNameTqDecoderCastF32F16, sg_opNameTqDecoderResidualRmsNorm,\n'
@@ -184,6 +188,10 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 13 ||
         opConfig.v1.numOfOutputs != 5)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqEncodeAppendAttentionTq4Chunk) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 16 ||
+        opConfig.v1.numOfOutputs != 33)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderRmsNorm) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 3 ||
         opConfig.v1.numOfOutputs != 1)
@@ -223,6 +231,7 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "extern void register_tq_kv_encode_append_allhead_ops();\n"
         "extern void register_tq_decode_attention_ops();\n"
         "extern void register_tq_encode_append_attention_ops();\n"
+        "extern void register_tq_encode_append_attention_state_ops();\n"
         "extern void register_tq_decoder_resident_ops();",
     )
     text = text.replace(
@@ -233,6 +242,7 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "  register_tq_kv_encode_append_allhead_ops();\n"
         "  register_tq_decode_attention_ops();\n"
         "  register_tq_encode_append_attention_ops();\n"
+        "  register_tq_encode_append_attention_state_ops();\n"
         "  register_tq_decoder_resident_ops();\n"
         "  return THIS_PKG_NAME_STR;",
     )
@@ -244,6 +254,8 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         "TqDecodeAttentionFp16",
         "TqDecodeAttentionTq4",
         "TqEncodeAppendAttentionTq4",
+        "TqEncodeAppendAttentionTq4Chunk",
+        "register_tq_encode_append_attention_state_ops",
         "register_tq_decode_attention_ops",
         "TqDecoderRmsNorm",
         "TqDecoderHeadNormRope",
@@ -257,6 +269,10 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
 
 def patch_v81_strict_qfloat_flags(path: Path) -> None:
     text = path.read_text()
+    text = text.replace(
+        "OP_SOURCES = $(wildcard *.cpp)",
+        "OP_SOURCES = $(filter-out tq_decode_attention_scalar_oracle.cpp,$(wildcard *.cpp))",
+    )
     needle = "$(WORK)/hexagon-v81/%.o: %.cpp | $(WORK)/hexagon-v81"
     if text.count(needle) != 1:
         raise RuntimeError("QAIRT V81 qfloat build-flags anchor changed")
@@ -284,6 +300,8 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     shutil.copy2(APPEND_TQ4_OP, build / APPEND_TQ4_OP.name)
     shutil.copy2(ALLHEAD_APPEND_OP, build / ALLHEAD_APPEND_OP.name)
     shutil.copy2(FUSED_EA_ATTENTION_OP, build / FUSED_EA_ATTENTION_OP.name)
+    shutil.copy2(STATE_EA_ATTENTION_OP, build / STATE_EA_ATTENTION_OP.name)
+    shutil.copy2(TQ4_RAW_KERNEL_HEADER, build / TQ4_RAW_KERNEL_HEADER.name)
     shutil.copy2(DECODER_OP, build / DECODER_OP.name)
     attention_text = ATTENTION_OP.read_text()
     if args.profile:
@@ -316,6 +334,14 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
         cwd=build,
         env=env,
     )
+    if getattr(args, "build_x86", False):
+        # Build before adding the standalone scalar oracle source below; it
+        # deliberately must not be linked into the production package.
+        run(["make", "htp_x86", *overrides], cwd=build, env=env)
+        shutil.copy2(
+            build / "build/x86_64-linux-clang/libQnnHtpOpPackageExample.so",
+            output / "libOpPkgExample_x86.so",
+        )
     # Keep a V81 scalar-oracle object beside the production artifacts.  It is
     # deliberately compiled, but never linked into the package, and provides a
     # toolchain-level check that the compile-time fallback remains buildable.
@@ -334,6 +360,21 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
         build / "build/aarch64-android/libQnnHtpOpPackageExample.so",
         output / "libOpPkgExample_arm.so",
     )
+    package_names = ["libOpPkgExample_arm.so", "libOpPkgExample_v81skel.so"]
+    if getattr(args, "build_x86", False):
+        package_names.append("libOpPkgExample_x86.so")
+    package_receipt = {
+        "schema_version": 1,
+        "profile_instrumented": bool(args.profile),
+        "artifact_sha256": {name: sha256(output / name) for name in package_names},
+        "source_sha256": {
+            path.name: sha256(path)
+            for path in sorted((*build.glob("*.cpp"), *build.glob("*.h")))
+            if path.name != "tq_decode_attention_scalar_oracle.cpp"
+        },
+    }
+    (output / "op_package_build_receipt.json").write_text(
+        json.dumps(package_receipt, indent=2, sort_keys=True) + "\n")
 
 
 def capacity_for(
@@ -562,6 +603,12 @@ def build_models(args: argparse.Namespace, output: Path, plan: dict[str, str]) -
         )
 
 
+def runtime_shared_libraries(output: Path) -> list[Path]:
+    """The optional x86 package is an offline tool, never an Android artifact."""
+    return sorted(path for path in output.glob("*.so")
+                  if path.is_file() and path.name != "libOpPkgExample_x86.so")
+
+
 def build_adapter(args: argparse.Namespace) -> None:
     plan_path = args.plan.resolve()
     output = args.output_dir.resolve()
@@ -573,9 +620,7 @@ def build_adapter(args: argparse.Namespace) -> None:
     plan = read_plan(plan_path)
     build_package(args, output)
     build_models(args, output, plan)
-    all_artifacts = sorted(
-        path for path in output.glob("*.so") if path.is_file()
-    )
+    all_artifacts = runtime_shared_libraries(output)
     head_append_names = {
         f"libqnn_{prefix}_{label}.so"
         for prefix in ("tqkv", "tq4")
@@ -655,6 +700,8 @@ def build_adapter(args: argparse.Namespace) -> None:
                 HEAD_APPEND_TQ4_MODEL,
                 ALLHEAD_APPEND_OP,
                 FUSED_EA_ATTENTION_OP,
+                STATE_EA_ATTENTION_OP,
+                TQ4_RAW_KERNEL_HEADER,
                 ATTENTION_MODEL,
                 LAYER_APPEND_MODEL,
                 FUSED_EA_ATTENTION_MODEL,
@@ -2392,6 +2439,8 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--hexagon-tools-version", default="19.0.07")
     build.add_argument("--ndk-root", default=os.environ.get("ANDROID_NDK_ROOT", "/home/hjw/android-ndk-r26c"))
     build.add_argument("--profile", action="store_true")
+    build.add_argument("--build-x86", action="store_true",
+                       help="also build the host op package for offline decoder-layer contexts")
     build.add_argument(
         "--kv-capacity",
         choices=("active", "plan"),

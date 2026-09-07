@@ -31,6 +31,7 @@ build_op_package() {
   cp "$QNN_ROOT/examples/QNN/OpPackage/HTP/QHPI"/*.h "$build/"
   cp "$QNN_ROOT/examples/QNN/OpPackage/HTP/Makefile" "$build/"
   cp "$REPO/device/tq_decode_attention_fused_op.cpp" "$build/"
+  cp "$REPO/device/tq_tq4_raw_kernels.h" "$build/"
 
   python3 - "$build/Makefile" <<'PY'
 from pathlib import Path

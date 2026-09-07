@@ -68,7 +68,15 @@ All five cases are runtime-selectable without rebuilding the runner:
 --decoder-execution-plan layer-head
 --decoder-execution-plan layer-layer
 --decoder-execution-plan layer-fused
+--decoder-execution-plan encode-attention
+--decoder-execution-plan decoder-layer
 ```
+
+`encode-attention` aliases `layer-fused`. The opt-in `decoder-layer` plan
+requires prebuilt full-layer contexts and an FP16-linear/TQ4 chunk128 HTP
+decoder run. Stage them with `stage --decoder-layer-dir DIR`; write new run
+evidence outside the immutable artifact with `run --results-dir DIR`.
+See [decoder-layer.md](decoder-layer.md) for its graph scope and reproduction.
 
 `auto` is the default. It selects `layer-layer` for both FP16 and TQ4 whenever
 append and attention both use HTP, and retains `head-layer` for CPU-backed or
@@ -103,7 +111,13 @@ device/tq_decoder_resident_htp.cpp        resident decoder adapter/workspace
 device/tq_decoder_resident_op.cpp         resident decoder custom ops
 device/tq_htp_decoder_resident_model.cpp  decoder glue graph models
 device/tq_decoder_resident_api.h          resident workspace ABI
+device/tq_htp_decoder_layer_model.cpp     complete native FP16/TQ4 decoder-layer graph
+device/tq_encode_append_attention_state_op.cpp  typed past/current-chunk KV op
+device/tq_tq4_raw_kernels.h               shared TQ4 arithmetic entry points
+device/tq_decoder_layer_htp.cpp           precompiled layer contexts and persistent bindings
+device/tq_decoder_layer_api.h             integrated layer adapter API
 device/turboquant_custom_op_api.h         KV/attention ABI
+scripts/runtime/decoder_layer.py          offline full-layer context builder
 ```
 
 The active Python implementation lives under `turboquant_qnn.runtime`.
