@@ -8,6 +8,34 @@
 #include <cstdint>
 #include <limits>
 
+// The production package builder explicitly injects this option (default 1).
+// Bare-source/host-shim builds retain the original automatic placement unless
+// their build command selects DDR. Never silently fall back on missing SDK
+// headers: DDR graph preparation requires the property registration below.
+#ifndef TQ_EA_DDR_ONLY
+#define TQ_EA_DDR_ONLY 0
+#endif
+#if TQ_EA_DDR_ONLY != 0 && TQ_EA_DDR_ONLY != 1
+#error "TQ_EA_DDR_ONLY must be 0 or 1"
+#endif
+
+#if TQ_EA_DDR_ONLY && !defined(PREPARE_DISABLED)
+#include <cstring>
+#include <tuple>
+#include <utility>
+// QHPI example helpers and legacy prepare headers spell this same string
+// macro differently. Preserve the caller's definition without relaxing errors.
+#pragma push_macro("THIS_PKG_NAME_STR")
+#undef THIS_PKG_NAME_STR
+#include "HTP/core/tensor_info.h"
+#pragma pop_macro("THIS_PKG_NAME_STR")
+#endif
+
+// Compile-time diagnostics only: normal packages incur no logging overhead.
+#if defined(TQ_EA_RUNTIME_DIAGNOSTIC) && defined(__hexagon__)
+#include "HTP/core/log.h"
+#endif
+
 namespace {
 constexpr uint32_t kKvHeads = 8;
 
@@ -42,6 +70,14 @@ extern "C" uint32_t tqEncodeAppendAttentionTq4ChunkImpl(
   for (uint32_t index = 0; index < num_outputs; ++index) {
     if (outputs[index] == nullptr || qhpi_tensor_raw_data(outputs[index]) == nullptr) return 1;
   }
+#if defined(TQ_EA_RUNTIME_DIAGNOSTIC) && defined(__hexagon__)
+  if (qhpi_slice_number(runtime) == 0) {
+    rawlog("TQ_EA_RUNTIME slices=%u resources=%u query_mem=%u past_mem=%u current_mem=%u context_mem=%u\n",
+         qhpi_num_slices(runtime), qhpi_thread_resources(runtime),
+         qhpi_tensor_placement(inputs[0]), qhpi_tensor_placement(inputs[3]),
+         qhpi_tensor_placement(outputs[0]), qhpi_tensor_placement(outputs[32]));
+  }
+#endif
   const QHPI_Shape query_shape = qhpi_tensor_shape(inputs[0]);
   const QHPI_Shape past_shape = qhpi_tensor_shape(inputs[3]);
   if (query_shape.rank != 4 || query_shape.dims[0] != 1 ||
@@ -110,8 +146,13 @@ extern "C" uint32_t tqEncodeAppendAttentionTq4ChunkImpl(
       value_norm, context, nullptr, 0, &current);
 }
 
+#if TQ_EA_DDR_ONLY
+#define TQ_CHUNK_MEMORY QHPI_MemLoc_DDR_Only
+#else
+#define TQ_CHUNK_MEMORY QHPI_MemLoc_DDR_OR_TCM
+#endif
 #define TQ_CHUNK_SIG(type) \
-  {type, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_OR_TCM}
+  {type, QHPI_Layout_Flat4, QHPI_Storage_Direct, TQ_CHUNK_MEMORY}
 #define TQ_CHUNK_SIG8(type) \
   TQ_CHUNK_SIG(type), TQ_CHUNK_SIG(type), TQ_CHUNK_SIG(type), TQ_CHUNK_SIG(type), \
   TQ_CHUNK_SIG(type), TQ_CHUNK_SIG(type), TQ_CHUNK_SIG(type), TQ_CHUNK_SIG(type)
@@ -128,6 +169,7 @@ static QHPI_Tensor_Signature_v1 chunk_outputs[] = {
     TQ_CHUNK_SIG(QHPI_Float32)};
 #undef TQ_CHUNK_SIG8
 #undef TQ_CHUNK_SIG
+#undef TQ_CHUNK_MEMORY
 
 static QHPI_Kernel_v1 chunk_kernel = {
     .function_name = THIS_PKG_NAME_STR "::tqEncodeAppendAttentionTq4ChunkImpl",
@@ -158,4 +200,19 @@ static QHPI_OpInfo_v1 chunk_op = {
 
 void register_tq_encode_append_attention_state_ops() {
   qhpi_register_ops_v1(1, &chunk_op, THIS_PKG_NAME_STR);
+#if TQ_EA_DDR_ONLY && !defined(PREPARE_DISABLED)
+  // A DDR-only kernel signature is a matcher, not a sufficient placement
+  // directive: the centralized QNN pass otherwise inserts TCM conversions.
+  // This prepare-only API exists in x86 QNN and Android libQnnHtpPrepare,
+  // but not in the runtime-only V81 skel.
+  DefProperties::TensorInfoBuilder properties(
+      THIS_PKG_NAME_STR,
+      DefProperties::Op("TqEncodeAppendAttentionTq4Chunk"));
+  properties.num_outputs = 33;
+  // NameSet's individual bitmap is only 32 bits. Its trailing-range form
+  // covers all 33 outputs and 16 inputs without an index>=32 assertion.
+  properties.is_flat.set_at_and_above(0);
+  properties.is_main_memory.set_at_and_above(0);
+  (void)hnnx::register_tensor_properties(THIS_PKG_NAME_STR, std::move(properties));
+#endif
 }

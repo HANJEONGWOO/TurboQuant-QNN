@@ -3,12 +3,12 @@
 //
 // Unlike TqKvAppend{Fp16,Tq4}, which accepts one K-or-V head vector, these
 // kernels accept the complete K and V tensors for one decoder layer and write
-// the application-owned CURRENT_PACKED layer planes directly.  The graph has
-// exactly one custom-op node.  Position is an explicit scalar because the
-// output tensors cover the complete persistent KV plane.
+// fully written current-chunk/head outputs directly into their final slots.
+// The graph has exactly one custom-op node. No output represents a complete
+// cache plane: QNN may use detached output buffers without clobbering history.
 //
 // Input K/V layout: [1, rows, kv_heads, head_dim] (the runner's native order).
-// Output layout:    [1, kv_heads, max_tokens, packed_width].
+// Output layout:    one [1, 1, rows, packed_width] region per plane/head.
 // =============================================================================
 #include "HTP/core/intrinsics.h"
 #include "HTP/core/qhpi.h"
@@ -19,14 +19,43 @@
 #include <cstddef>
 #include <cstdint>
 
+// Production package builds opt into the prepare-side placement declaration.
+// Bare-source scalar shims need only the QHPI execution interface. Missing
+// prepare headers must fail a production build, never silently skip placement.
+#ifndef TQ_USE_TENSOR_PROPERTIES
+#define TQ_USE_TENSOR_PROPERTIES 0
+#endif
+#if TQ_USE_TENSOR_PROPERTIES != 0 && TQ_USE_TENSOR_PROPERTIES != 1
+#error "TQ_USE_TENSOR_PROPERTIES must be 0 or 1"
+#endif
+#if TQ_USE_TENSOR_PROPERTIES && !defined(PREPARE_DISABLED)
+#include <cstring>
+#include <tuple>
+#include <utility>
+// The legacy prepare header also defines the QHPI example package-name macro.
+#pragma push_macro("THIS_PKG_NAME_STR")
+#undef THIS_PKG_NAME_STR
+#include "HTP/core/tensor_info.h"
+#pragma pop_macro("THIS_PKG_NAME_STR")
+#endif
+
 #ifndef TQ_EA_MAX_DIM
 #define TQ_EA_MAX_DIM 256
 #endif
 
 namespace {
+constexpr uint32_t kSlotKvHeads = 8;
+
+bool slot_shape(const QHPI_Tensor* tensor, uint32_t a, uint32_t b,
+                uint32_t c, uint32_t d) {
+  if (tensor == nullptr || qhpi_tensor_raw_data(tensor) == nullptr) return false;
+  const QHPI_Shape shape = qhpi_tensor_shape(tensor);
+  return shape.rank == 4 && shape.dims[0] == a && shape.dims[1] == b &&
+         shape.dims[2] == c && shape.dims[3] == d;
+}
 
 bool scalar_i32(const QHPI_Tensor* tensor, int32_t* value) {
-  if (tensor == nullptr || value == nullptr) return false;
+  if (!slot_shape(tensor, 1, 1, 1, 1) || value == nullptr) return false;
   const auto* raw =
       static_cast<const int32_t*>(qhpi_tensor_raw_data(tensor));
   if (raw == nullptr) return false;
@@ -97,43 +126,35 @@ extern "C" {
 uint32_t tqKvEncodeAppendAllHeadFp16Impl(
     QHPI_RuntimeHandle* runtime, uint32_t num_outputs, QHPI_Tensor** outputs,
     uint32_t num_inputs, const QHPI_Tensor* const* inputs) {
-  if (num_inputs != 3 || num_outputs != 2) return 1;
+  if (num_inputs != 3 || num_outputs != 16 || inputs == nullptr ||
+      outputs == nullptr || inputs[0] == nullptr) return 1;
+  const QHPI_Shape input_shape = qhpi_tensor_shape(inputs[0]);
+  if (input_shape.rank != 4 || input_shape.dims[1] == 0 ||
+      input_shape.dims[1] > 128 || input_shape.dims[3] == 0 ||
+      input_shape.dims[3] > TQ_EA_MAX_DIM) return 1;
+  const uint32_t rows = static_cast<uint32_t>(input_shape.dims[1]);
+  const uint32_t head_dim = static_cast<uint32_t>(input_shape.dims[3]);
+  if (!slot_shape(inputs[0], 1, rows, kSlotKvHeads, head_dim) ||
+      !slot_shape(inputs[1], 1, rows, kSlotKvHeads, head_dim)) return 1;
   const float* key =
       static_cast<const float*>(qhpi_tensor_raw_data(inputs[0]));
   const float* value =
       static_cast<const float*>(qhpi_tensor_raw_data(inputs[1]));
-  auto* packed_key =
-      static_cast<Float16*>(qhpi_tensor_raw_data(outputs[0]));
-  auto* packed_value =
-      static_cast<Float16*>(qhpi_tensor_raw_data(outputs[1]));
-  if (key == nullptr || value == nullptr || packed_key == nullptr ||
-      packed_value == nullptr) {
-    return 1;
-  }
-
-  const QHPI_Shape input_shape = qhpi_tensor_shape(inputs[0]);
-  const QHPI_Shape output_shape = qhpi_tensor_shape(outputs[0]);
-  const uint32_t rows = static_cast<uint32_t>(input_shape.dims[1]);
-  const uint32_t kv_heads = static_cast<uint32_t>(input_shape.dims[2]);
-  const uint32_t head_dim = static_cast<uint32_t>(input_shape.dims[3]);
-  const uint32_t max_tokens = static_cast<uint32_t>(output_shape.dims[2]);
   int32_t position_i32 = 0;
   if (!scalar_i32(inputs[2], &position_i32) || position_i32 < 0) return 1;
-  const uint32_t position = static_cast<uint32_t>(position_i32);
-  if (rows == 0 || kv_heads == 0 || head_dim == 0 ||
-      position > max_tokens || rows > max_tokens - position) {
-    return 1;
-  }
+  for (uint32_t index = 0; index < num_outputs; ++index)
+    if (!slot_shape(outputs[index], 1, 1, rows, head_dim)) return 1;
   const uint32_t num_slices = qhpi_num_slices(runtime);
   const uint32_t slice = qhpi_slice_number(runtime);
   if (num_slices == 0 || slice >= num_slices) return 1;
 
   for (uint32_t row = 0; row < rows; ++row) {
-    for (uint32_t head = slice; head < kv_heads; head += num_slices) {
+    for (uint32_t head = slice; head < kSlotKvHeads; head += num_slices) {
+      auto* packed_key = static_cast<Float16*>(qhpi_tensor_raw_data(outputs[head]));
+      auto* packed_value = static_cast<Float16*>(qhpi_tensor_raw_data(outputs[8 + head]));
       const size_t input_base =
-          (static_cast<size_t>(row) * kv_heads + head) * head_dim;
-      const size_t output_base =
-          (static_cast<size_t>(head) * max_tokens + position + row) * head_dim;
+          (static_cast<size_t>(row) * kSlotKvHeads + head) * head_dim;
+      const size_t output_base = static_cast<size_t>(row) * head_dim;
       for (uint32_t channel = 0; channel < head_dim; ++channel) {
         float k = key[input_base + channel];
         float v = value[input_base + channel];
@@ -151,52 +172,49 @@ uint32_t tqKvEncodeAppendAllHeadFp16Impl(
 uint32_t tqKvEncodeAppendAllHeadTq4Impl(
     QHPI_RuntimeHandle* runtime, uint32_t num_outputs, QHPI_Tensor** outputs,
     uint32_t num_inputs, const QHPI_Tensor* const* inputs) {
-  if (num_inputs != 9 || num_outputs != 4) return 1;
+  if (num_inputs != 9 || num_outputs != 32 || inputs == nullptr ||
+      outputs == nullptr || inputs[0] == nullptr) return 1;
+  const QHPI_Shape input_shape = qhpi_tensor_shape(inputs[0]);
+  if (input_shape.rank != 4 || input_shape.dims[1] == 0 ||
+      input_shape.dims[1] > 128 || input_shape.dims[3] == 0 ||
+      input_shape.dims[3] > TQ_EA_MAX_DIM) return 1;
+  const uint32_t rows = static_cast<uint32_t>(input_shape.dims[1]);
+  const uint32_t head_dim = static_cast<uint32_t>(input_shape.dims[3]);
+  if (head_dim < 2 || (head_dim & (head_dim - 1)) != 0 ||
+      !slot_shape(inputs[0], 1, rows, kSlotKvHeads, head_dim) ||
+      !slot_shape(inputs[1], 1, rows, kSlotKvHeads, head_dim)) return 1;
   const float* key =
       static_cast<const float*>(qhpi_tensor_raw_data(inputs[0]));
   const float* value =
       static_cast<const float*>(qhpi_tensor_raw_data(inputs[1]));
   const float* transforms[6];
   for (uint32_t index = 0; index < 6; ++index) {
+    if (!slot_shape(inputs[2 + index], 1, 1, 1,
+                    index % 3 == 2 ? 16u : head_dim)) return 1;
     transforms[index] =
         static_cast<const float*>(qhpi_tensor_raw_data(inputs[2 + index]));
     if (transforms[index] == nullptr) return 1;
   }
-  auto* packed_key =
-      static_cast<uint8_t*>(qhpi_tensor_raw_data(outputs[0]));
-  auto* packed_value =
-      static_cast<uint8_t*>(qhpi_tensor_raw_data(outputs[1]));
-  auto* key_norm =
-      static_cast<Float16*>(qhpi_tensor_raw_data(outputs[2]));
-  auto* value_norm =
-      static_cast<Float16*>(qhpi_tensor_raw_data(outputs[3]));
-  if (key == nullptr || value == nullptr || packed_key == nullptr ||
-      packed_value == nullptr || key_norm == nullptr || value_norm == nullptr) {
-    return 1;
-  }
-
-  const QHPI_Shape input_shape = qhpi_tensor_shape(inputs[0]);
-  const QHPI_Shape output_shape = qhpi_tensor_shape(outputs[0]);
-  const uint32_t rows = static_cast<uint32_t>(input_shape.dims[1]);
-  const uint32_t kv_heads = static_cast<uint32_t>(input_shape.dims[2]);
-  const uint32_t head_dim = static_cast<uint32_t>(input_shape.dims[3]);
-  const uint32_t max_tokens = static_cast<uint32_t>(output_shape.dims[2]);
-  if (head_dim == 0 || head_dim > TQ_EA_MAX_DIM ||
-      (head_dim & (head_dim - 1)) != 0) {
-    return 1;
-  }
   int32_t position_i32 = 0;
   if (!scalar_i32(inputs[8], &position_i32) || position_i32 < 0) return 1;
-  const uint32_t position = static_cast<uint32_t>(position_i32);
-  if (rows == 0 || kv_heads == 0 || position > max_tokens ||
-      rows > max_tokens - position) {
-    return 1;
+  TqTq4RawCurrent current{};
+  for (uint32_t head = 0; head < kSlotKvHeads; ++head) {
+    if (!slot_shape(outputs[head], 1, 1, rows, head_dim / 2) ||
+        !slot_shape(outputs[8 + head], 1, 1, rows, head_dim / 2) ||
+        !slot_shape(outputs[16 + head], 1, 1, rows, 1) ||
+        !slot_shape(outputs[24 + head], 1, 1, rows, 1)) return 1;
+    current.packed_key[head] = static_cast<uint8_t*>(qhpi_tensor_raw_data(outputs[head]));
+    current.packed_value[head] = static_cast<uint8_t*>(qhpi_tensor_raw_data(outputs[8 + head]));
+    current.key_norm[head] = static_cast<Float16*>(qhpi_tensor_raw_data(outputs[16 + head]));
+    current.value_norm[head] = static_cast<Float16*>(qhpi_tensor_raw_data(outputs[24 + head]));
   }
+  // Placement at the absolute position is enforced by the prepared output
+  // bindings; this kernel sees only the current chunk, never historical slots.
   const TqTq4RawGeometry geometry = {
-      rows, kv_heads, kv_heads, head_dim, max_tokens, position, -1};
+      rows, kSlotKvHeads, kSlotKvHeads, head_dim, rows, 0, -1};
   return tqKvEncodeAppendAllHeadTq4Raw(
-      runtime, &geometry, transforms, key, value, packed_key, packed_value,
-      key_norm, value_norm);
+      runtime, &geometry, transforms, key, value, nullptr, nullptr,
+      nullptr, nullptr, &current);
 }
 
 uint32_t tqKvEncodeAppendAllHeadTq4Raw(
@@ -280,11 +298,13 @@ static QHPI_Tensor_Signature_v1 allhead_fp16_inputs[] = {
      QHPI_MemLoc_DDR_Only},
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct,
      QHPI_MemLoc_DDR_Only}};
+#define TQ_APPEND_SLOT_SIG(type) \
+  {type, QHPI_Layout_Flat4, QHPI_Storage_Direct, QHPI_MemLoc_DDR_Only}
+#define TQ_APPEND_SLOT_SIG8(type) \
+  TQ_APPEND_SLOT_SIG(type), TQ_APPEND_SLOT_SIG(type), TQ_APPEND_SLOT_SIG(type), TQ_APPEND_SLOT_SIG(type), \
+  TQ_APPEND_SLOT_SIG(type), TQ_APPEND_SLOT_SIG(type), TQ_APPEND_SLOT_SIG(type), TQ_APPEND_SLOT_SIG(type)
 static QHPI_Tensor_Signature_v1 allhead_fp16_outputs[] = {
-    {QHPI_Float16, QHPI_Layout_Flat4, QHPI_Storage_Direct,
-     QHPI_MemLoc_DDR_Only},
-    {QHPI_Float16, QHPI_Layout_Flat4, QHPI_Storage_Direct,
-     QHPI_MemLoc_DDR_Only}};
+    TQ_APPEND_SLOT_SIG8(QHPI_Float16), TQ_APPEND_SLOT_SIG8(QHPI_Float16)};
 
 static QHPI_Tensor_Signature_v1 allhead_tq4_inputs[] = {
     {QHPI_Float32, QHPI_Layout_Flat4, QHPI_Storage_Direct,
@@ -306,14 +326,10 @@ static QHPI_Tensor_Signature_v1 allhead_tq4_inputs[] = {
     {QHPI_Int32, QHPI_Layout_Flat4, QHPI_Storage_Direct,
      QHPI_MemLoc_DDR_Only}};
 static QHPI_Tensor_Signature_v1 allhead_tq4_outputs[] = {
-    {QHPI_QUINT8, QHPI_Layout_Flat4, QHPI_Storage_Direct,
-     QHPI_MemLoc_DDR_Only},
-    {QHPI_QUINT8, QHPI_Layout_Flat4, QHPI_Storage_Direct,
-     QHPI_MemLoc_DDR_Only},
-    {QHPI_Float16, QHPI_Layout_Flat4, QHPI_Storage_Direct,
-     QHPI_MemLoc_DDR_Only},
-    {QHPI_Float16, QHPI_Layout_Flat4, QHPI_Storage_Direct,
-     QHPI_MemLoc_DDR_Only}};
+    TQ_APPEND_SLOT_SIG8(QHPI_QUINT8), TQ_APPEND_SLOT_SIG8(QHPI_QUINT8),
+    TQ_APPEND_SLOT_SIG8(QHPI_Float16), TQ_APPEND_SLOT_SIG8(QHPI_Float16)};
+#undef TQ_APPEND_SLOT_SIG8
+#undef TQ_APPEND_SLOT_SIG
 
 static QHPI_Kernel_v1 allhead_kernels[] = {
     {.function_name = THIS_PKG_NAME_STR "::tqKvEncodeAppendAllHeadFp16Impl",
@@ -325,7 +341,7 @@ static QHPI_Kernel_v1 allhead_kernels[] = {
      .variable_outputs = false,
      .min_inputs = 3,
      .input_signature = allhead_fp16_inputs,
-     .min_outputs = 2,
+     .min_outputs = 16,
      .output_signature = allhead_fp16_outputs,
      .cost_function = nullptr,
      .sync_block_size = 0,
@@ -341,7 +357,7 @@ static QHPI_Kernel_v1 allhead_kernels[] = {
      .variable_outputs = false,
      .min_inputs = 9,
      .input_signature = allhead_tq4_inputs,
-     .min_outputs = 4,
+     .min_outputs = 32,
      .output_signature = allhead_tq4_outputs,
      .cost_function = nullptr,
      .sync_block_size = 0,
@@ -369,4 +385,19 @@ static QHPI_OpInfo_v1 allhead_ops[] = {
 
 void register_tq_kv_encode_append_allhead_ops() {
   qhpi_register_ops_v1(2, allhead_ops, THIS_PKG_NAME_STR);
+#if TQ_USE_TENSOR_PROPERTIES && !defined(PREPARE_DISABLED)
+  // DDR_Only in a QHPI signature constrains matching; it does not tell QNN's
+  // placement pass to keep tensors out of TCM. Declare placement explicitly
+  // for the 32-output TQ4 op. Keep the already validated FP16 path unchanged.
+  // This API is exported by x86 and Android libQnnHtpPrepare, not the V81 skel.
+  DefProperties::TensorInfoBuilder properties(
+      THIS_PKG_NAME_STR,
+      DefProperties::Op("TqKvEncodeAppendAllHeadTq4"));
+  properties.num_outputs = 32;
+  // The trailing range covers all outputs AND inputs, beyond the bitmap's
+  // individual 32-operand limit. Do not replace this with per-index flags.
+  properties.is_flat.set_at_and_above(0);
+  properties.is_main_memory.set_at_and_above(0);
+  (void)hnnx::register_tensor_properties(THIS_PKG_NAME_STR, std::move(properties));
+#endif
 }

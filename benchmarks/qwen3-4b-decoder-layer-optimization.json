@@ -1,0 +1,1139 @@
+{
+  "schema_version": 1,
+  "status": "PASS",
+  "complete": true,
+  "scope": "Completed Qwen3-4B chunk128 decoder-layer optimization validation: separate layer-0 diagnostics, correctness-qualified three-plan full-model results, matched historical canary and CPU/append-state regression checks.",
+  "recorded_date": "2026-09-08",
+  "task_root": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908",
+  "path_resolution": "Absolute paths are external evidence; other paths are repository-relative.",
+  "diagnostic_conditions": {
+    "model": "Qwen/Qwen3-4B",
+    "device": "S26 Ultra SM-S948N",
+    "soc": "SM8850",
+    "htp_arch": "V81",
+    "qairt": "2.48.0.260626",
+    "linear_path": "HTP all_fp16_v1",
+    "kv_policy": "tq4-lm-wht",
+    "contract": "CURRENT_PACKED",
+    "batch": 1,
+    "rows": 128,
+    "capacity": 1024,
+    "context_graph_layers": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "executed_layer": 0,
+    "invocation_positions": [
+      0,
+      128,
+      128
+    ],
+    "invocation_roles": [
+      "first_chunk",
+      "second_chunk",
+      "second_chunk_retry"
+    ],
+    "sequence_lengths": [
+      128,
+      256,
+      256
+    ],
+    "profiled": true,
+    "qnn_profile_level": 2,
+    "repetitions": 1,
+    "timing_boundary": "Host monotonic wall time around one full decoder-layer graphExecute; includes QNN/RPC/runtime overhead, not pure DSP kernel time.",
+    "comparison_limit": "Single-run, profiled, layer-0 diagnostic; not a 36-layer speed, energy, memory, TPOT or PPL result."
+  },
+  "diagnostic": {
+    "change": "Constrain Chunk encode-attention tensors to DDR and publish QHPI tensor properties; regenerate context with those properties. Attention arithmetic is unchanged.",
+    "baseline": {
+      "context": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-minimal-4b-sharded/decoder_layers_s000_r128.SM8850.bin",
+        "sha256": "354fe738c07ae5b481102bdbccf925204f6d3f807c21a119e9f1229874fba8e3"
+      },
+      "v81_package": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-baseline/libOpPkgExample_v81skel.so",
+        "sha256": "0fdf8b4c14b5437b5318ecc19133d3f328bbd6e1a460b4e177bcce8606453ea6"
+      },
+      "raw_log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/baseline-layer0-profile.log",
+        "sha256": "c659a017ff30d7889d0d24775c75050bdd7a1894b435815882b6c19036352a62"
+      },
+      "analysis": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/baseline-layer0-profile.json",
+        "sha256": "dcb7891eb0fb4ceb65d75512546ac76ba383b6c28453cf0c10e5eb0c6b43a2a1"
+      }
+    },
+    "ddr_properties": {
+      "context": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/contexts-ddr-properties-shard0/decoder_layers_s000_r128.SM8850.bin",
+        "sha256": "e8d87de7c59b2c7e7222e9b4050de42a25804f3d215c088aa445013e74669eb7"
+      },
+      "v81_package": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-ddr-properties/libOpPkgExample_v81skel.so",
+        "sha256": "76cbf4fd3e265e193115d24d3ac1b8edd64ad392d4a9cd95697724d8213b3fb6"
+      },
+      "raw_log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/ddr-properties-shard0.log",
+        "sha256": "be56bf67e505f7f5fb94cb4c93b441c9e4b3105f893dc6f4ad63e2c31c89843b"
+      },
+      "analysis": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/ddr-properties-shard0.json",
+        "sha256": "13eaa7de2913b77bdf340ae03a164909b3de48cf339186de82086e7d67d8f79a"
+      }
+    },
+    "context_bytes_each": 808503296,
+    "measurements": [
+      {
+        "invocation_index": 0,
+        "position": 0,
+        "baseline_graph_wall_ns": 2084129791,
+        "candidate_graph_wall_ns": 1255743646,
+        "graph_wall_reduction_percent": 39.74734,
+        "baseline_encode_attention_cycles": 1806940459,
+        "candidate_encode_attention_cycles": 488192547,
+        "encode_attention_cycle_reduction_percent": 72.982367,
+        "baseline_accelerator_cycles": 2194380409,
+        "candidate_accelerator_cycles": 861907567,
+        "baseline_accelerator_excluding_wait_us": 2035647,
+        "candidate_accelerator_excluding_wait_us": 1215447
+      },
+      {
+        "invocation_index": 1,
+        "position": 128,
+        "baseline_graph_wall_ns": 3892460884,
+        "candidate_graph_wall_ns": 1760881354,
+        "graph_wall_reduction_percent": 54.761746,
+        "baseline_encode_attention_cycles": 4893620497,
+        "candidate_encode_attention_cycles": 1294051751,
+        "encode_attention_cycle_reduction_percent": 73.556353,
+        "baseline_accelerator_cycles": 5275235688,
+        "candidate_accelerator_cycles": 1678392141,
+        "baseline_accelerator_excluding_wait_us": 3871464,
+        "candidate_accelerator_excluding_wait_us": 1742152
+      },
+      {
+        "invocation_index": 2,
+        "position": 128,
+        "baseline_graph_wall_ns": 3870032499,
+        "candidate_graph_wall_ns": 1757333437,
+        "graph_wall_reduction_percent": 54.591249,
+        "baseline_encode_attention_cycles": 4848661762,
+        "candidate_encode_attention_cycles": 1306309639,
+        "encode_attention_cycle_reduction_percent": 73.058347,
+        "baseline_accelerator_cycles": 5233313066,
+        "candidate_accelerator_cycles": 1691869213,
+        "baseline_accelerator_excluding_wait_us": 3848164,
+        "candidate_accelerator_excluding_wait_us": 1736173
+      }
+    ],
+    "event_interpretation": {
+      "source": "QAIRT 2.48 QnnProfile.h and HTP/QnnHtpProfile.h",
+      "encode_attention": "Leaf event type=404, unit=3 (cycles), identifier=encode_attention:OpId_48 (cycles).",
+      "accelerator_cycles": "Inclusive parent type=3003, unit=3; reported separately, never added to leaf cycles.",
+      "accelerator_excluding_wait": "Type=3012, unit=1 (microseconds).",
+      "warning": "Cycles and host nanoseconds have distinct clocks/boundaries; do not convert cycles using an assumed fixed frequency or sum inclusive parent and child events."
+    },
+    "correctness": {
+      "result": "PASS",
+      "coverage": "Both baseline and candidate probe logs report first_hidden=BYTE_EXACT_REFERENCE, untouched previous/tail/metadata bytes, BYTE_EXACT retry, rejected-capacity state unchanged and committed-write rejection.",
+      "graph_executes_each": 3,
+      "persistent_mem_registrations_each": 266,
+      "limitation": "This is first-hidden reference parity and local KV-state/replay validation, not all-layer/logit parity or WikiText PPL."
+    },
+    "interpretation": "DDR/tensor-property placement is a demonstrated optimization candidate under these controlled graph-grouping conditions. The exact cache, compiler scheduling or memory mechanism is not isolated."
+  },
+  "controls": {
+    "cost_callback": {
+      "result": "NO_MATERIAL_IMPROVEMENT_DEMONSTRATED",
+      "context_control": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/cost-estimate-context-controls.json",
+        "sha256": "fd4750c32b4c0d3c7f40c62f6bbb5631d1e35a0263fafab28b78ef21e2dc9249"
+      },
+      "raw_log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/cost-estimate-layer0.log",
+        "sha256": "f95b1c8fc7152e4b7a554f7e4b4d017d09bcc0690d641547da7abb5627d19ff5"
+      },
+      "graph_wall_ns": [
+        2061362968,
+        3879889946,
+        3919809218
+      ],
+      "execution_context_graph_count": 1,
+      "single_graph_context_comparison": "Frozen baseline and cost candidate are byte-identical: 202131192 bytes, SHA256 3a8b1aa5f263cc82cf6e46427da8a09b265230e4f425e3d76f26afb0b40846d2.",
+      "four_graph_context_comparison": "Original minimal shard0 and cost candidate are byte-identical: 808503296 bytes, SHA256 354fe738c07ae5b481102bdbccf925204f6d3f807c21a119e9f1229874fba8e3.",
+      "limitation": "The cost-only run used one graph/context, so its timing is diagnostic, not the primary controlled 4-graph comparison. Byte identity establishes no serialized-context change, not whether the callback was invoked."
+    },
+    "runtime_slices": {
+      "result": "SIX_SLICE_GUARD_PASS",
+      "passed_guard": "qhpi_num_slices(runtime) == 6",
+      "passed_log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/slices6-layer0.log",
+        "sha256": "7e499bda2b997b5528b587f061a436629f66e81ce10e3fc282d989e2c744e07d"
+      },
+      "failed_guards": [
+        {
+          "predicate": "== 1",
+          "status": 1100,
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/slices1-layer0.log",
+          "sha256": "ac000b1b07301df58bec62fc442c023d6ebb9dccf92bc46e184e80a960908722"
+        },
+        {
+          "predicate": "== 2",
+          "status": 1100,
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/slices2-layer0.log",
+          "sha256": "d99359c1d143d03f2443b56c07d53216fd61ac5db92d327af1ac55c213fc95c3"
+        },
+        {
+          "predicate": "== 4",
+          "status": 1100,
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/slices4-layer0.log",
+          "sha256": "f6a7f21ee43f5169f8ae9b8c0b79f5997bceaa541fb21db3dd10ac540b6abe4c"
+        },
+        {
+          "predicate": "== 8",
+          "status": 1100,
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/slices8-layer0.log",
+          "sha256": "cf6a33deb30720ab9170d900687a2300e58ccdde04d8634ba2b83cce44b1ba69"
+        },
+        {
+          "predicate": "> 8",
+          "status": 1100,
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/slices-over8-layer0.log",
+          "sha256": "4ce45a5ed6cff1248c47636d5896361eeac8d6752a8f9316ea945f45652303c6"
+        }
+      ],
+      "limitation": "Observed only in the guarded integrated layer-0 diagnostic. Graph-level event 8001 reports 8 HVX threads but is not the per-op slice count. Standalone attention slice count and parallelism as the slowdown root cause remain unproven."
+    }
+  },
+  "excluded_full_model_run": {
+    "status": "INVALID_CORRECTNESS_EXCLUDED_FROM_PERFORMANCE_BASELINE",
+    "plan": "layer-layer",
+    "rows": 128,
+    "chunks": 8,
+    "input_tokens": 1024,
+    "target_count": 1023,
+    "measured_ppl": 42606.645494166616,
+    "summed_nll_fp32": 10904.940124511719,
+    "historical_ppl": 11.001205053580117,
+    "reason": "The original current Layer-Layer full-8 run catastrophically fails PPL correctness; its timing cannot be used as a valid speed baseline. Historical receipts are preserved without restamping.",
+    "ppl": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/baseline-layer-layer-full8/ppl.json",
+      "sha256": "510ed30253c8e5388585911b09a169f5eb1fa373fb74e7db9737577749a0a4df"
+    },
+    "raw_runner_log": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/baseline-layer-layer-full8/device_run.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer.log",
+      "sha256": "7e6709658b3a84b38473b69da2ccbc9bf0fa9d2e50cfb95f1d7823e12dbd1dec"
+    },
+    "metrics": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/baseline-layer-layer-full8/device_phase5_metrics.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer.json",
+      "sha256": "8b4cb3086240f9c98421a1a9cc1badbf04129359328f76f2a260affa48bb2ea0"
+    },
+    "raw_logits": "Eight chunk_000..007_logits.f32 files and their exact SHA256 values are enumerated in the hash-bound ppl.json logits array.",
+    "historical_receipt": {
+      "path": "benchmarks/qwen3-4b-phase5-tq4-htp-decoder-ppl.json",
+      "sha256": "52b538e244d375a13ad7985b14c31d1590f58e04016033ccdbe038cb287a98b1"
+    }
+  },
+  "final_candidate": {
+    "status": "PASS",
+    "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized",
+    "build_receipt": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/op_package_build_receipt.json",
+      "sha256": "8e7cb93e1e2a458fff7d473a06e29a7c8431070e138940c9245af43f337be2de"
+    },
+    "compile_definitions": {
+      "TQ_EA_DDR_ONLY": 1,
+      "TQ_USE_TENSOR_PROPERTIES": 1
+    },
+    "profile_instrumented": false,
+    "artifact_sha256": {
+      "libOpPkgExample_arm.so": "f54cc35eb9d0165df6dec2e0f245569a0e0c486dc6ede5f0c7f812782de1583a",
+      "libOpPkgExample_v81skel.so": "354644eef95521ecc05a28fed8f959698a0f00d58c0291ee084b84c8cd177109",
+      "libOpPkgExample_x86.so": "85ade2212f25986426e7c015e4a1522f7a65a780f4a79089ed9ac96ab8f5205f"
+    },
+    "chunk_op_source": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/oppkg_build/tq_encode_append_attention_state_op.cpp",
+      "sha256": "a83c9a6b2da5e327b47c1797a89b7dcfb2753b5a0b8fffccb7b4a3197f3da3a6"
+    },
+    "limitation": "This final package contains baseline state-safety repairs and differs from the earlier DDR diagnostic package. Fresh LL, EA and Decoder-Layer full-model results and the recorded CPU/HTP regression canaries pass below. Completion is scoped to the measured Qwen3-4B chunk128 workload, not other models or integrated single-token decode."
+  },
+  "full_model_results": {
+    "status": "PASS",
+    "complete": true,
+    "conditions": {
+      "model": "Qwen/Qwen3-4B",
+      "device": "S26 Ultra SM-S948N",
+      "soc": "SM8850",
+      "htp_arch": "V81",
+      "qairt": "2.48.0.260626",
+      "layers": 36,
+      "query_heads": 32,
+      "kv_heads": 8,
+      "head_dim": 128,
+      "batch": 1,
+      "linear_profile": "all_fp16_v1",
+      "kv_policy": "tq4-lm-wht",
+      "contract": "CURRENT_PACKED",
+      "kv_store": "rpcmem",
+      "capacity": 1024,
+      "decoder_backend": "htp",
+      "kv_append_backend": "htp",
+      "attention_backend": "htp",
+      "teacher_forced": true,
+      "chunks": 8,
+      "rows_per_chunk": 128,
+      "input_tokens": 1024,
+      "target_count": 1023,
+      "measurement_repetitions": 1,
+      "profiled": false,
+      "cpu_shadow_calls": 0,
+      "intermediate_dumps": false,
+      "timing_scope": "full_step_including_final_norm_lm_head",
+      "qnn_timer": "host_graph_execute_wall",
+      "exclusions": [
+        "Context/slot preparation",
+        "Embedding/hidden loading",
+        "Final logits file writes"
+      ],
+      "interpretation": "Full-step and summed QNN times cover the same workload and include final RMSNorm/LM head for every plan. Host graphExecute wall is not pure DSP time or autoregressive TPOT. Final common-stage provenance is identical for LL, EA and Decoder-Layer; loaded graph sets still differ by plan."
+    },
+    "plans": {
+      "layer-layer": {
+        "status": "PASS",
+        "runtime_plan": "layer-layer",
+        "pid": 27267,
+        "evidence": {
+          "independent_validation": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/layer-layer-full8-independent-validation.json",
+            "sha256": "81ab3d3ac0abb620254f093d7b39f84ebff551a8619eef643822ccb0131f3b5a"
+          },
+          "raw_log": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-layer-layer-full8/device_run.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer.log",
+            "sha256": "d943a3ae834bf9a5f1ced60cdc0b38b5b1f7f2047fa530e9528e7d2c787ec01e"
+          },
+          "metrics": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-layer-layer-full8/device_phase5_metrics.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer.json",
+            "sha256": "80bf2b07fa4b877ba6e729bc8cd3ef17f3014550fe587d5def94f5b50f5773f6"
+          },
+          "ppl": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-layer-layer-full8/ppl.json",
+            "sha256": "27c67b93d50cae969464061a1abc58710021fccee32a78da5bba65ad45110e04"
+          },
+          "postprocess_recovery": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/layer-layer-postprocess-recovery.json",
+            "sha256": "5f46bdfc9317234478426454f1a2a6f3e07860ad9cda8e14df5e4c8eb789fcac",
+            "original_execution_reused": true,
+            "native_executions_during_recovery": 0,
+            "raw_log_bytes_unchanged": true,
+            "canonical_stage_identity_outputs_counters_and_timing_validation": "PASS"
+          },
+          "historical_ppl_receipt": {
+            "path": "benchmarks/qwen3-4b-phase5-tq4-htp-decoder-ppl.json",
+            "sha256": "52b538e244d375a13ad7985b14c31d1590f58e04016033ccdbe038cb287a98b1"
+          },
+          "historical_current_scorer_validation": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/reference-ppl-rescored.json",
+            "sha256": "24713222d42c9a7c9ff83937773a7ecb96f3133d721d382aa434e116621cb300"
+          }
+        },
+        "correctness": {
+          "perplexity": 11.001205053580117,
+          "summed_nll_fp32": 2453.1589279174805,
+          "ppl_and_nll_equal_historical_reference": true,
+          "all_eight_logit_sha256_equal_historical_reference": true,
+          "all_eight_logit_direct_cmp_equal_historical_reference": true,
+          "whole_cache_direct_cmp_equal_historical_reference": true,
+          "whole_cache_bytes": 38930944,
+          "whole_cache_sha256": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b",
+          "logits_and_cache_equal_protected_original_pull": true
+        },
+        "timing": {
+          "scope": "full_step_including_final_norm_lm_head",
+          "timer": "host_graph_execute_wall",
+          "metrics_equal_independent_raw_log_parser": true,
+          "full_eight_step_duration_ns": 1015279991800,
+          "all_qnn_execute_ns": 1013593101223,
+          "outside_qnn_ns": 1686890577,
+          "logits_recover_argmax_ns": 577706250,
+          "cpu_shadow_ns": 0,
+          "qnn_calls": 4912,
+          "components_ns": {
+            "projection": 57077024220,
+            "mlp": 86389471155,
+            "lm_head": 694576249,
+            "glue": 275783400705,
+            "append": 9724680097,
+            "attention": 583923948797,
+            "integrated": 0
+          },
+          "per_step_duration_ns": [
+            60100458571,
+            84653544031,
+            100788060534,
+            116930810476,
+            136949542812,
+            154297065827,
+            170307244310,
+            191253265239
+          ],
+          "per_step_qnn_execute_ns": [
+            59933075922,
+            84399162523,
+            100590205958,
+            116753915527,
+            136744268425,
+            154081675504,
+            170086142077,
+            191004655287
+          ],
+          "limitations": [
+            "Host graphExecute wall time includes QNN/dispatch/wait overhead; it is not DSP-only execution cycles.",
+            "A 1024-token teacher-forced chunk128 workload is not single-token autoregressive TPOT.",
+            "One observation is not a three-run median or an estimate of measurement variance.",
+            "Context preparation, embedding/hidden loading and final logits file writes are outside the decoder-step timer.",
+            "No energy or complete system/HTP memory measurement is inferred."
+          ],
+          "component_calls": {
+            "append": 288,
+            "attention": 288,
+            "glue": 2312,
+            "integrated": 0,
+            "lm_head": 8,
+            "mlp": 864,
+            "projection": 1152
+          },
+          "encode_and_append_plus_attention_ns": 593648628894
+        },
+        "append_registration": {
+          "persistent_handles": 9225,
+          "transient_handles": 0,
+          "graph_executes": 288,
+          "kv_output_staging_copies": 0
+        }
+      },
+      "encode-attention": {
+        "status": "PASS",
+        "runtime_plan": "layer-fused",
+        "pid": 27577,
+        "evidence": {
+          "independent_validation": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/encode-attention-full8-independent-validation.json",
+            "sha256": "5d97b148d8871fbb50ca3c4fbf5ca6829db10639b4f5649d8d33b1abf77d56c7"
+          },
+          "raw_log": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-encode-attention-full8/device_run.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_fused.log",
+            "sha256": "36352603ad7cebd1855c0161f20fdc31433bb5490a2ff13fc798e20cd4497572"
+          },
+          "metrics": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-encode-attention-full8/device_phase5_metrics.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_fused.json",
+            "sha256": "d78f1a1fc006415d5ba0c57e615c48b0d18c072ac4d413cf6c617306e3641ecd"
+          },
+          "ppl": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-encode-attention-full8/ppl.json",
+            "sha256": "839fce713dae1c6aa72c26680259b0c5d7160b1d18568e21c79f6a62b52ec686"
+          },
+          "repaired_layer_layer_comparison": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/layer-layer-full8-independent-validation.json",
+            "sha256": "81ab3d3ac0abb620254f093d7b39f84ebff551a8619eef643822ccb0131f3b5a"
+          },
+          "historical_ppl_receipt": {
+            "path": "benchmarks/qwen3-4b-phase5-tq4-htp-decoder-ppl.json",
+            "sha256": "52b538e244d375a13ad7985b14c31d1590f58e04016033ccdbe038cb287a98b1"
+          },
+          "historical_current_scorer_validation": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/reference-ppl-rescored.json",
+            "sha256": "24713222d42c9a7c9ff83937773a7ecb96f3133d721d382aa434e116621cb300"
+          }
+        },
+        "correctness": {
+          "perplexity": 11.001205053580117,
+          "summed_nll_fp32": 2453.1589279174805,
+          "ppl_and_nll_equal_historical_reference": true,
+          "all_eight_logit_sha256_equal_historical_reference": true,
+          "all_eight_logit_direct_cmp_equal_historical_reference": true,
+          "whole_cache_direct_cmp_equal_historical_reference": true,
+          "whole_cache_bytes": 38930944,
+          "whole_cache_sha256": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+        },
+        "timing": {
+          "scope": "full_step_including_final_norm_lm_head",
+          "timer": "host_graph_execute_wall",
+          "metrics_equal_independent_raw_log_parser": true,
+          "full_eight_step_duration_ns": 1005587819043,
+          "all_qnn_execute_ns": 1003845852506,
+          "outside_qnn_ns": 1741966537,
+          "logits_recover_argmax_ns": 517781823,
+          "cpu_shadow_ns": 0,
+          "qnn_calls": 4624,
+          "components_ns": {
+            "projection": 57855265202,
+            "mlp": 86064461909,
+            "lm_head": 729396406,
+            "glue": 276092930719,
+            "append": 0,
+            "attention": 583103798270,
+            "integrated": 0
+          },
+          "component_interpretation": "The attention bucket contains fused Encode-and-Append plus Attention. append=0 means included in the fused call, not free work.",
+          "per_step_duration_ns": [
+            60761270914,
+            81980850438,
+            100697621003,
+            116152450477,
+            134003717709,
+            151811692702,
+            171785876601,
+            188394339199
+          ],
+          "per_step_qnn_execute_ns": [
+            60609887103,
+            81731233267,
+            100470349652,
+            115944554750,
+            133777668499,
+            151598049999,
+            171564273371,
+            188149835865
+          ],
+          "reduction_percent_vs_repaired_layer_layer": {
+            "decoder_step_sum": 0.9546305290441734,
+            "all_qnn_execute_sum": 0.9616530247925837,
+            "encode_and_append_plus_attention": 1.7762747374058019
+          },
+          "limitations": [
+            "Host graphExecute wall time includes QNN/dispatch/wait overhead; it is not DSP-only execution cycles.",
+            "A 1024-token teacher-forced chunk128 workload is not single-token autoregressive TPOT.",
+            "One observation is not a three-run median or an estimate of variance; the approximately 1 percent total reduction is an observed result, not a statistically established effect.",
+            "Context preparation, embedding/hidden loading and final logits file writes are outside the decoder-step timer.",
+            "No energy or complete system/HTP memory measurement is inferred."
+          ],
+          "component_calls": {
+            "append": 0,
+            "attention": 288,
+            "glue": 2312,
+            "integrated": 0,
+            "lm_head": 8,
+            "mlp": 864,
+            "projection": 1152
+          },
+          "encode_and_append_plus_attention_ns": 583103798270
+        },
+        "append_registration": {
+          "persistent_handles": 9,
+          "transient_handles": 0,
+          "graph_executes": 0,
+          "kv_output_staging_copies": 0,
+          "interpretation": "Actual cache writes occur in the fused attention adapter."
+        },
+        "fused_attention_registration": {
+          "persistent_handles": 9373,
+          "plane_reregistrations": 0,
+          "graph_executes": 288,
+          "kv_output_staging_copies": 0,
+          "dense_kv_materialization_bytes": 0
+        }
+      },
+      "decoder-layer": {
+        "status": "PASS",
+        "runtime_plan": "decoder-layer",
+        "pid": 27776,
+        "evidence": {
+          "independent_validation": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/decoder-layer-full8-independent-validation.json",
+            "sha256": "aa5da3a24db9236dfe236b75a49645cad2779efd97d92433b5677d52194fde6a"
+          },
+          "raw_log": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-full8/device_run.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer.log",
+            "sha256": "1b9bbbbadfdd68f6e1439f66a2ba2ab6b0ad91f9aeca52f3111f9b85c53fd3d9"
+          },
+          "metrics": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-full8/device_phase5_metrics.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer.json",
+            "sha256": "b3a6846fa1705afd083416287575328e9d3416ffc72715b8436f0b847e900246"
+          },
+          "ppl": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-full8/ppl.json",
+            "sha256": "70561a3b699dcdbd51af8b0800b27dd31ed5c20766e6dbf8b25a50a241680887"
+          },
+          "repaired_layer_layer_comparison": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/layer-layer-full8-independent-validation.json",
+            "sha256": "81ab3d3ac0abb620254f093d7b39f84ebff551a8619eef643822ccb0131f3b5a"
+          },
+          "encode_attention_comparison": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/encode-attention-full8-independent-validation.json",
+            "sha256": "5d97b148d8871fbb50ca3c4fbf5ca6829db10639b4f5649d8d33b1abf77d56c7"
+          },
+          "historical_ppl_receipt": {
+            "path": "benchmarks/qwen3-4b-phase5-tq4-htp-decoder-ppl.json",
+            "sha256": "52b538e244d375a13ad7985b14c31d1590f58e04016033ccdbe038cb287a98b1"
+          },
+          "historical_current_scorer_validation": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/reference-ppl-rescored.json",
+            "sha256": "24713222d42c9a7c9ff83937773a7ecb96f3133d721d382aa434e116621cb300"
+          }
+        },
+        "correctness": {
+          "perplexity": 11.001205053580117,
+          "summed_nll_fp32": 2453.1589279174805,
+          "ppl_and_nll_equal_historical_reference": true,
+          "all_eight_logit_sha256_equal_historical_reference": true,
+          "all_eight_logit_direct_cmp_equal_historical_reference": true,
+          "whole_cache_direct_cmp_equal_historical_reference": true,
+          "whole_cache_bytes": 38930944,
+          "whole_cache_sha256": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+        },
+        "timing": {
+          "scope": "full_step_including_final_norm_lm_head",
+          "timer": "host_graph_execute_wall",
+          "metrics_equal_independent_raw_log_parser": true,
+          "full_eight_step_duration_ns": 942039155630,
+          "all_qnn_execute_ns": 941456628082,
+          "outside_qnn_ns": 582527548,
+          "logits_recover_argmax_ns": 517198228,
+          "cpu_shadow_ns": 0,
+          "qnn_calls": 304,
+          "components_ns": {
+            "projection": 0,
+            "mlp": 0,
+            "lm_head": 692663645,
+            "glue": 302188022,
+            "append": 0,
+            "attention": 0,
+            "integrated": 940461776415
+          },
+          "component_interpretation": "Projection, MLP, per-layer glue, Encode-and-Append and Attention execute inside 288 integrated decoder-layer graphs and cannot be separately attributed by host timers. The remaining 8 glue calls are final normalization, and the 8 LM-head calls remain outside integrated layers. Zero separate columns do not mean zero work.",
+          "per_step_duration_ns": [
+            50012707845,
+            73396760649,
+            90405127986,
+            108084644178,
+            127842955212,
+            144863201663,
+            164718059156,
+            182715698941
+          ],
+          "per_step_qnn_execute_ns": [
+            49956375920,
+            73327510075,
+            90339161422,
+            108019585322,
+            127776911772,
+            144769106355,
+            164623098432,
+            182644878784
+          ],
+          "reduction_percent_vs_repaired_layer_layer": {
+            "decoder_step_sum": 7.21385595712869,
+            "all_qnn_execute_sum": 7.1169064838701335
+          },
+          "reduction_percent_vs_encode_attention": {
+            "decoder_step_sum": 6.3195538181317845,
+            "all_qnn_execute_sum": 6.215020390655757
+          },
+          "limitations": [
+            "Host graphExecute wall time includes QNN/dispatch/wait overhead; it is not DSP-only execution cycles.",
+            "A 1024-token teacher-forced chunk128 workload is not single-token autoregressive TPOT.",
+            "One observation is not a three-run median or an estimate of measurement variance.",
+            "Context preparation, embedding/hidden loading and final logits file writes are outside the decoder-step timer.",
+            "No energy or complete system/HTP memory measurement is inferred."
+          ],
+          "component_calls": {
+            "append": 0,
+            "attention": 0,
+            "glue": 8,
+            "integrated": 288,
+            "lm_head": 8,
+            "mlp": 0,
+            "projection": 0
+          },
+          "encode_and_append_plus_attention_ns": null,
+          "encode_and_append_plus_attention_interpretation": "Included in integrated decoder-layer graphs; host timers cannot separately measure this subgraph."
+        },
+        "decoder_layer_registration": {
+          "metrics_equal_independent_raw_log_parser": true,
+          "scope": "integrated_decoder_layer_adapter",
+          "persistent_handles": 9414,
+          "invocation_handles": 0,
+          "graph_executes": 288,
+          "host_fallback": false
+        }
+      }
+    }
+  },
+  "hardware_slot_probes": {
+    "status": "PASS",
+    "passed": 6,
+    "failed": 0,
+    "scope": "State-safe layer-wise Encode-and-Append current-slot adapter, not a complete decoder-layer or attention benchmark.",
+    "conditions": {
+      "device": "S26 Ultra SM-S948N",
+      "layers": 2,
+      "kv_heads": 8,
+      "head_dim": 128,
+      "capacity": 1024,
+      "kv_store": "rpcmem",
+      "committed_chunks": 2,
+      "positions": "0 and rows",
+      "prepared_row_shapes_per_run": 1
+    },
+    "checks": {
+      "whole_allocation_comparisons_per_run": 4,
+      "whole_allocation_byte_exact": true,
+      "graph_executes_per_run": 4,
+      "transient_mem_registrations": 0,
+      "kv_output_staging_copies": 0,
+      "unprepared_position_rejected": true,
+      "unprepared_position_bytes_unchanged": true
+    },
+    "cases": [
+      {
+        "mode": "fp16",
+        "rows": 1,
+        "status": "PASS",
+        "allocation_bytes": 8388992,
+        "log": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/verified-final-layer-slots-fp16-r1.log",
+          "sha256": "47b6602febd25e3977569efc42d3aec42177fa363370f322d5b83aa53e289a2e"
+        },
+        "model_library": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libqnn_tqea_layer_fp16_decode.so",
+          "sha256": "9ea8a1ebe33beb56a726cf2cfecfa5bf1163bd276c4e9c3e572fd4cbf16d97f1"
+        }
+      },
+      {
+        "mode": "fp16",
+        "rows": 16,
+        "status": "PASS",
+        "allocation_bytes": 8388992,
+        "log": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/verified-final-layer-slots-fp16-r16.log",
+          "sha256": "10d5494cf50e57da28f22190d986ecb680b8523c4d5ebb88d9f7f8a73422dd1e"
+        },
+        "model_library": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libqnn_tqea_layer_fp16_prefill_r16.so",
+          "sha256": "309efdd61e38433b34673cd2c9e633f591a295727528c606c63b4e9cb4c31379"
+        }
+      },
+      {
+        "mode": "fp16",
+        "rows": 128,
+        "status": "PASS",
+        "allocation_bytes": 8388992,
+        "log": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/verified-final-layer-slots-fp16-r128.log",
+          "sha256": "b733f2b95f1238428d41a77095b036834902e55ae52077bd4a410ccdbed1a527"
+        },
+        "model_library": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libqnn_tqea_layer_fp16_prefill_r128.so",
+          "sha256": "cf656263c54c04258445c37f046139f76e4b1698012a927f7340d6c5ae299103"
+        }
+      },
+      {
+        "mode": "tq4",
+        "rows": 1,
+        "status": "PASS",
+        "allocation_bytes": 2163072,
+        "log": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/verified-final-layer-slots-tq4-r1.log",
+          "sha256": "3422b0a76835a7eacd9f970082463a81142195b6ea3c75c95f3cf930a4049100"
+        },
+        "model_library": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libqnn_tqea_layer_tq4_decode.so",
+          "sha256": "966b0b1f24ec9a75872d3f59588a3d363e7d0e0667380c1549831216627d3d1a"
+        }
+      },
+      {
+        "mode": "tq4",
+        "rows": 16,
+        "status": "PASS",
+        "allocation_bytes": 2163072,
+        "log": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/verified-final-layer-slots-tq4-r16.log",
+          "sha256": "fa5ed034650d7d3e49d2f4f54ee50eddaffa997e8b5d5c3100661de1da6339bd"
+        },
+        "model_library": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libqnn_tqea_layer_tq4_prefill_r16.so",
+          "sha256": "bbc7e61e2af68c4dd461d594b7f86c12341c4a750c929572615db1b3db877c9d"
+        }
+      },
+      {
+        "mode": "tq4",
+        "rows": 128,
+        "status": "PASS",
+        "allocation_bytes": 2163072,
+        "log": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/verified-final-layer-slots-tq4-r128.log",
+          "sha256": "94890155065657e3463fcbeeb2edf0493273348f9e068c9321ff2822345dc23b"
+        },
+        "model_library": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libqnn_tqea_layer_tq4_prefill_r128.so",
+          "sha256": "4e9a2d9814924bee769ec5a844313ac98fb03ce76eb969fce9155b159a4abc57"
+        }
+      }
+    ],
+    "evidence": {
+      "probe": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/tq_kv_append_layer_slots_probe",
+        "sha256": "ef42c9d3128c65dc352bb9afbd7eacdb3e5ad8a3339265b166277d3c43c73b87"
+      },
+      "probe_source": {
+        "path": "device/tq_kv_append_layer_slots_probe.cpp",
+        "sha256": "e6159ada99c34cb88d2b1119624accf3bdd3bf5f27416c7cd14cff0e6b5d562e"
+      },
+      "adapter_source": {
+        "path": "device/tq_kv_append_htp.cpp",
+        "sha256": "9ee50e260c8b9215a72b482acb517a33c2101f8712329c50f40f95ea7ff4da09"
+      },
+      "slot_api_header": {
+        "path": "device/tq_kv_append_slots_api.h",
+        "sha256": "eaa0d1943261535db7cefa71b93fb292ce8fce95e0623e572f87987b57015234"
+      },
+      "arm_package": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libOpPkgExample_arm.so",
+        "sha256": "f54cc35eb9d0165df6dec2e0f245569a0e0c486dc6ede5f0c7f812782de1583a"
+      },
+      "v81_package": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/libOpPkgExample_v81skel.so",
+        "sha256": "354644eef95521ecc05a28fed8f959698a0f00d58c0291ee084b84c8cd177109"
+      },
+      "package_build_receipt": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/op_package_build_receipt.json",
+        "sha256": "8e7cb93e1e2a458fff7d473a06e29a7c8431070e138940c9245af43f337be2de"
+      },
+      "built_kernel_source": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/adapter-optimized/oppkg_build/tq_kv_encode_append_allhead_op.cpp",
+        "sha256": "e3b69b67039b9bbe10ee7eb45e146e57cf00b6c7b91acb5a715f8f0597596ea5"
+      },
+      "post_run_device_artifact_sha256": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/verified-final-layer-slots-device-sha256.txt",
+        "sha256": "70c33c67a8cb1e0b6c7b2362ff64ab256fc9a0c94a30db7b31401de95b762d45"
+      }
+    },
+    "limitations": [
+      "Each probe executes one fixed row shape twice; these logs alone do not prove a mixed prefill16-to-decode1 execution schedule.",
+      "Probe logs do not print library digests; their deployment is bound by the separate post-run device SHA256 record.",
+      "This is a two-layer append-state regression test, not full-model PPL, attention correctness, energy or performance evidence."
+    ],
+    "artifact_binding": {
+      "status": "MATCH",
+      "remote_files_checked": 9,
+      "scope": "Post-run device SHA256 matches retained final ARM/V81 packages, six row-shape model libraries and the probe executable.",
+      "earlier_probe_logs": "Earlier optimized-* logs used source-equivalent prior model-library binaries and are excluded from this final-artifact claim; verified-final-* logs are new executions after final-model deployment."
+    }
+  },
+  "cpu_decoder_regression_canary": {
+    "schema_version": 1,
+    "status": "PASS",
+    "scope": "CPU decoder regression against its own historical CPU output, not CPU-versus-HTP parity",
+    "pid": 27982,
+    "ppl_eligible": false,
+    "diagnostic_only": true,
+    "conditions": {
+      "model": "Qwen3-4B",
+      "decoder_backend": "cpu",
+      "linear_profile": "HTP all_fp16_v1",
+      "kv_append_backend": "htp",
+      "attention_backend": "htp",
+      "kv_policy": "tq4-lm-wht",
+      "kv_store": "rpcmem",
+      "capacity": 1024,
+      "current_plan": "layer-layer",
+      "historical_plan": "head-layer",
+      "chunk_limit": 1,
+      "rows": 128,
+      "cpu_attention_algorithm": "two-pass",
+      "attention_shadow_reference": "two-pass",
+      "performance": false,
+      "dump_intermediates": false,
+      "same_complete_stage_provenance_as_final_layer_layer": true
+    },
+    "evidence": {
+      "independent_validation": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/cpu-decoder-canary-independent-validation.json",
+        "sha256": "1197b480f091d41b04a17adf2234ba8aab712f1086db4cc54c76bc0be4dd40d5"
+      },
+      "raw_log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-cpu-decoder-canary/device_run.chunk_canary_1.tq4-lm-wht.htp_attention.canary_chunk1.plan_layer_layer.log",
+        "sha256": "5295beea74b51d42d37e4fbccef29350fa15e1cc8c32b137f7a9965e4e5b0b32"
+      },
+      "metrics": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-cpu-decoder-canary/device_phase5_metrics.chunk_canary_1.tq4-lm-wht.htp_attention.canary_chunk1.plan_layer_layer.json",
+        "sha256": "c30fa571f0c70d229ba12fbf920d9de2ec45564d918a2446661bf117093cbed4"
+      },
+      "historical_cpu_metrics": {
+        "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_phase5_metrics.chunk_canary_1.tq4-lm-wht.htp_attention.canary_chunk1.json",
+        "sha256": "37c8ce3216760692ca51a3e995e890a7e379d2f1afdef3f78aaae834c4b840a8"
+      },
+      "historical_cpu_raw_log": {
+        "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/device_run.chunk_canary_1.tq4-lm-wht.htp_attention.canary_chunk1.log",
+        "sha256": "ebbd6e9ea0479b7468634811bd43bfade675bd5d60c9cb196338a85d3bfe602f"
+      },
+      "historical_cpu_vs_htp_receipt": {
+        "path": "/home/hjw/git/TurboQuant-QNN/benchmarks/qwen3-4b-phase5-tq4-resident-decoder-canary.json",
+        "sha256": "6db1291b5504cba283fe9fe6906ec8962706ba7971dbbaa068bb381dfb6acf04",
+        "original_verdict_unchanged": "FAIL"
+      }
+    },
+    "correctness": {
+      "logits_direct_cmp_to_historical_cpu": "BYTE_EXACT",
+      "logits_bytes": 77791232,
+      "logits_sha256": "521e268719185be81e4634f031022047ea4d1b0dcd0d91fd02a4b3f8e8ab1a1e",
+      "whole_cache_direct_cmp_to_historical_cpu": "BYTE_EXACT",
+      "whole_cache_bytes": 38930944,
+      "whole_cache_sha256": "a602200629faad56b2936f8257dc82f8cff4db18a58cd7a2e237fed6633aa733",
+      "canonical_device_log_output_counter_decoder_and_plan_parsers": "PASS",
+      "canonical_automatic_shadow_parsers": "PASS",
+      "historical_and_current_attention_numerics_match": true,
+      "shadow_calls": 36,
+      "shadow_sequence_length": 128,
+      "shadow_worst_relative_rms": 0.00000126768,
+      "shadow_minimum_cosine": 1,
+      "shadow_worst_normalized_max_abs": 0.00000314404,
+      "shadow_worst_max_abs": 0.000038147,
+      "append_graph_executes": 36,
+      "attention_graph_executes": 36,
+      "append_persistent_handles": 1161,
+      "append_transient_handles": 0,
+      "host_fallback": false
+    },
+    "limitation": "Only the first 128-token chunk was evaluated. This proves CPU-path regression safety for the canary, not full WikiText PPL, long-context CPU correctness, or restored CPU-versus-HTP parity."
+  },
+  "final_stage_provenance": {
+    "stage": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/stage-optimized/stage_provenance.json",
+      "sha256": "aa82e573ebce16cedb7e749504fff9242be1dadb6f64c9405447bf0f99e6e31f"
+    },
+    "runner": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/stage-optimized/turboquant_full_model",
+      "sha256": "ba5abacc41f4b7604b4d0b4de71d3ba645fd6edbe3ff141d5d245a4afac936b0"
+    },
+    "runner_native_source_sha256": "ce361012a60f987a62cd61d5068f8e165fd2a771c20468b33d7f59b5290dc4f8",
+    "native_source_matches_current_repository": true,
+    "source_manifest_file_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284",
+    "decoder_context_receipt": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/stage-optimized/kv_attention/decoder_layer/decoder_layer_receipt.json",
+      "sha256": "05a965b9ad46a304b1e5bd01d78d016484b4b901d1b1e279570f9cf8fc117080"
+    },
+    "context_note": "The decoder-layer receipt binds the new nine four-graph context binaries. All three completed plans record this same staged receipt; only Decoder-Layer executes those context graphs.",
+    "host_tests": {
+      "status": "PASS",
+      "passed": 707,
+      "skipped": 8,
+      "subtests_passed": 69,
+      "duration_seconds": 82.45,
+      "log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/host-suite-final-handoff.log",
+        "sha256": "d357d01a524238789e748f90b8e75730b45d5d694904668834e36ff0becee515"
+      }
+    }
+  },
+  "six_slice_causal_control": {
+    "audit": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/decoder-layer-six-slice-control-audit.json",
+      "sha256": "efdd9f65380bbf748b3fb995453e0ebf27ffb106483c00a0faeee2ab5b7098ea"
+    },
+    "result": "ORIGINAL_AND_DDR_SIX_SLICE_GUARDS_PASS",
+    "scope": "Layer 0, rows128, positions0/128 plus retry; original and DDR variants both use six op runtime slices.",
+    "interpretation": "The diagnostic DDR improvement cannot be explained by a change in observed op slice count in this scope.",
+    "limitations": [
+      "Original deployed-package binding was not recorded contemporaneously; audit documents its weaker retained-build attribution.",
+      "Guard runs used different profiling flags and are not timing comparisons.",
+      "Equal slice count does not isolate clock, scheduling or memory effects; neither all layers nor standalone attention slice counts are proven.",
+      "Diagnostic guard binaries are excluded from production."
+    ]
+  },
+  "historical_canary_comparison": {
+    "status": "PASS_MATCHED_CONTROLS_BYTE_EXACT_HISTORICAL_N1",
+    "evidence": {
+      "independent_validation": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/decoder-layer-canary-before-after.json",
+        "sha256": "80630f6bfcc102aaa7e34b2ddffa14441d814885c345523a2585797647e0134d"
+      },
+      "historical_audit": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/probe/historical-decoder-layer-canary-audit.json",
+        "bytes": 13239,
+        "sha256": "62b9646416f6393556d5520554b04d4969f434b5c569c4d9bad759e175e17b4f"
+      },
+      "historical_metrics": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-minimal-results-20260907/sharded-decoder-layer/device_phase5_metrics.chunk_canary_1.tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer.json",
+        "bytes": 63839,
+        "sha256": "8d632afc0a8d05e4a49f607a9eaa0bec0bc22794d695d202f3157f0bb45deffb"
+      },
+      "historical_runner_log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-minimal-results-20260907/sharded-decoder-layer/device_run.chunk_canary_1.tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer.log",
+        "bytes": 27617,
+        "sha256": "766234a1ff1d9edc53bb7d6773dfaf1a4821055c8189c81417dfb2baee55a5d5"
+      },
+      "current_metrics": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-canary/device_phase5_metrics.chunk_canary_1.tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer.json",
+        "bytes": 65077,
+        "sha256": "b5136643aad6b5f73c07980a9bb99486ac61e3fccf8c6580c1f7c056906c38bc"
+      },
+      "current_runner_log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-canary/device_run.chunk_canary_1.tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer.log",
+        "bytes": 28170,
+        "sha256": "1902dd695c6d91b56842f2af6dda26834d2bd7aa1be78060f7a17cba42ed74f6"
+      },
+      "current_stage_provenance": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/stage-optimized/stage_provenance.json",
+        "bytes": 42669,
+        "sha256": "aa82e573ebce16cedb7e749504fff9242be1dadb6f64c9405447bf0f99e6e31f"
+      }
+    },
+    "conditions": {
+      "model": "Qwen/Qwen3-4B",
+      "linear_profile": "all_fp16_v1",
+      "kv_policy": "tq4-lm-wht",
+      "contract": "CURRENT_PACKED",
+      "kv_store": "rpcmem",
+      "layers": 36,
+      "rows": 128,
+      "input_tokens": 128,
+      "diagnostic_target_count": 127,
+      "position": 0,
+      "kv_capacity": 1024,
+      "context_count": 9,
+      "graphs_per_context": 4,
+      "token_mode": "teacher",
+      "cpu_shadow_calls": 36,
+      "cpu_shadow_reference": "two-pass",
+      "performance": false,
+      "profiled": false,
+      "dump_intermediates": false,
+      "ppl_eligible": false,
+      "measurement_repetitions": 1
+    },
+    "comparisons": {
+      "decoder_step_including_cpu_shadow_final_norm_lm_head": {
+        "before_ns": 96384791838,
+        "after_ns": 70099044765,
+        "reduction_ns": 26285747073,
+        "reduction_percent": 27.271674889520032,
+        "speedup_ratio": 1.3749801036678935
+      },
+      "integrated_36_decoder_layer_graph_executes_only": {
+        "before_ns": 77500254970,
+        "after_ns": 49727685609,
+        "reduction_ns": 27772569361,
+        "reduction_percent": 35.83545547269572,
+        "speedup_ratio": 1.5584931013956853
+      }
+    },
+    "current_only_diagnostic_timing": {
+      "schema_version": 1,
+      "scope": "full_step_including_final_norm_lm_head",
+      "timer": "host_graph_execute_wall",
+      "plan": "decoder-layer",
+      "profiled": false,
+      "steps": [
+        {
+          "step": "chunk_000",
+          "rows": 128,
+          "duration_ns": 70099044765,
+          "qnn_execute_ns": 49865478838,
+          "qnn_calls": 38,
+          "components": {
+            "projection": {
+              "ns": 0,
+              "calls": 0
+            },
+            "mlp": {
+              "ns": 0,
+              "calls": 0
+            },
+            "lm_head": {
+              "ns": 100375052,
+              "calls": 1
+            },
+            "glue": {
+              "ns": 37418177,
+              "calls": 1
+            },
+            "append": {
+              "ns": 0,
+              "calls": 0
+            },
+            "attention": {
+              "ns": 0,
+              "calls": 0
+            },
+            "integrated": {
+              "ns": 49727685609,
+              "calls": 36
+            }
+          },
+          "outside_qnn_ns": 20233565927,
+          "cpu_shadow_ns": 20173111867,
+          "logits_recover_argmax_ns": 47803021,
+          "diagnostic_dump_enabled": false
+        }
+      ],
+      "qnn_execute_ns": 49865478838,
+      "duration_ns": 70099044765
+    },
+    "correctness": {
+      "outputs": {
+        "chunk_000_logits.f32": {
+          "before": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-minimal-results-20260907/sharded-decoder-layer/outputs_tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer/chunk_000_logits.f32",
+            "bytes": 77791232,
+            "sha256": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8"
+          },
+          "after": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-canary/outputs_tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer/chunk_000_logits.f32",
+            "bytes": 77791232,
+            "sha256": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8"
+          },
+          "direct_cmp_exit_code": 0,
+          "status": "BYTE_EXACT"
+        },
+        "tq_cache_tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer.bin": {
+          "before": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-minimal-results-20260907/sharded-decoder-layer/outputs_tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer/tq_cache_tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer.bin",
+            "bytes": 38930944,
+            "sha256": "2031dd357c87fcd87e1451d6a9a0445198947438935434cb434a82468dafddf6"
+          },
+          "after": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-canary/outputs_tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer/tq_cache_tq4-lm-wht.htp_attention.htp_decoder.canary_chunk1.plan_decoder_layer.bin",
+            "bytes": 38930944,
+            "sha256": "2031dd357c87fcd87e1451d6a9a0445198947438935434cb434a82468dafddf6"
+          },
+          "direct_cmp_exit_code": 0,
+          "status": "BYTE_EXACT"
+        }
+      },
+      "shadow_metrics_identical": true
+    },
+    "parser_validation": {
+      "module": {
+        "path": "/home/hjw/git/TurboQuant-QNN/src/turboquant_qnn/runtime/decoder_timing.py",
+        "bytes": 9139,
+        "sha256": "e8e1b44124fa525330c1d446de1b67f79ee3a79a8b7ab5a58062b1778dbb135f"
+      },
+      "independently_reparsed_new_log_matches_metrics": true,
+      "expected_graph_calls": 38,
+      "integrated_graph_calls": 36,
+      "final_norm_graph_calls": 1,
+      "lm_head_graph_calls": 1
+    },
+    "limitations": [
+      "One historical run before and one current run after; not randomized, repeated or same-session controlled. No confidence interval or universal speedup claim.",
+      "Thermal state, DVFS and process ordering are uncontrolled.",
+      "Runner instrumentation and ABI/state-safety fixes also changed; this end-to-end comparison does not isolate DDR placement alone. Use the controlled layer-0 DDR diagnostic for causal attribution.",
+      "Both decoder-step times include automatic two-pass CPU shadow. The original run predates separate CPU-shadow/total-QNN timers; exact historical shadow subtraction is unavailable.",
+      "Integrated graph comparison excludes final norm and LM head on both sides. New 38-call total is a separate diagnostic, not substituted into that comparison.",
+      "Position-0 128-token chunk/prefill canary, not M=1 decode/TPOT or 1024-token eight-chunk PPL workload.",
+      "Result does not establish energy or memory improvements."
+    ]
+  },
+  "pending": [],
+  "unmeasured_or_not_claimed": [
+    "Energy and complete system/HTP memory were not measured; no improvement is claimed.",
+    "Integrated decoder-layer M=1 autoregressive decode/TPOT and mixed prefill-to-decode schedules were not measured in this optimization campaign.",
+    "Other models, including Qwen3-1.7B, and other integrated row shapes are outside this completed Qwen3-4B chunk128 scope.",
+    "The FP16-KV append-slot probes validate state safety only; they are not a full-model FP16-KV three-plan performance comparison.",
+    "Measurements use one observation per plan and one historical/current canary each; no variance, statistical significance or universal speedup is established."
+  ]
+}

@@ -3,6 +3,9 @@
 #include "QnnModel.hpp"
 #include "QnnOpDef.h"
 
+#include <string>
+#include <vector>
+
 #ifndef TQ_FUSED_ROWS
 #define TQ_FUSED_ROWS 1
 #endif
@@ -78,6 +81,9 @@ QNN_API ModelError_t QnnModel_composeGraphs(
                                    TQ_FUSED_HEAD_DIM / 2};
   static uint32_t norm_dims[] = {1, TQ_FUSED_KV_HEADS,
                                  TQ_FUSED_MAX_TOKENS, 1};
+  static_assert(TQ_FUSED_KV_HEADS == 8, "split-current TQ4 op requires eight KV heads");
+  static uint32_t current_packed_dims[] = {1, 1, TQ_FUSED_ROWS, TQ_FUSED_HEAD_DIM / 2};
+  static uint32_t current_norm_dims[] = {1, 1, TQ_FUSED_ROWS, 1};
 
   VALIDATE(model.addTensor("query", tensor("query", QNN_TENSOR_TYPE_APP_WRITE,
                                             QNN_DATATYPE_FLOAT_32, query_dims)), error);
@@ -85,6 +91,14 @@ QNN_API ModelError_t QnnModel_composeGraphs(
                                           QNN_DATATYPE_FLOAT_32, kv_new_dims)), error);
   VALIDATE(model.addTensor("value", tensor("value", QNN_TENSOR_TYPE_APP_WRITE,
                                             QNN_DATATYPE_FLOAT_32, kv_new_dims)), error);
+  for (const char* name : {"past_packed_k", "past_packed_v"}) {
+    VALIDATE(model.addTensor(name, tensor(name, QNN_TENSOR_TYPE_APP_WRITE,
+        QNN_DATATYPE_UFIXED_POINT_8, packed_dims)), error);
+  }
+  for (const char* name : {"past_norm_k", "past_norm_v"}) {
+    VALIDATE(model.addTensor(name, tensor(name, QNN_TENSOR_TYPE_APP_WRITE,
+        QNN_DATATYPE_FLOAT_16, norm_dims)), error);
+  }
   static const char* transform_names[] = {
       "k_signs_in", "k_signs_out", "k_codebook",
       "v_signs_in", "v_signs_out", "v_codebook"};
@@ -96,30 +110,37 @@ QNN_API ModelError_t QnnModel_composeGraphs(
                         index % 3 == 2 ? codebook_dims : sign_dims)),
              error);
   }
-  for (const char* name : {"position", "layer", "sequence_length",
+  for (const char* name : {"position", "sequence_length",
                            "query_head_selector"}) {
     VALIDATE(model.addTensor(name, tensor(name, QNN_TENSOR_TYPE_APP_WRITE,
                                           QNN_DATATYPE_INT_32, scalar_dims)), error);
   }
 
   const char* inputs[] = {
-      "query", "key", "value", "k_signs_in", "k_signs_out", "k_codebook",
-      "v_signs_in", "v_signs_out", "v_codebook", "position", "layer",
+      "query", "key", "value", "past_packed_k", "past_packed_v",
+      "past_norm_k", "past_norm_v", "k_signs_in", "k_signs_out", "k_codebook",
+      "v_signs_in", "v_signs_out", "v_codebook", "position",
       "sequence_length", "query_head_selector"};
-  Qnn_Tensor_t outputs[] = {
-      tensor("packed_k", QNN_TENSOR_TYPE_APP_READ,
-             QNN_DATATYPE_UFIXED_POINT_8, packed_dims),
-      tensor("packed_v", QNN_TENSOR_TYPE_APP_READ,
-             QNN_DATATYPE_UFIXED_POINT_8, packed_dims),
-      tensor("norm_k", QNN_TENSOR_TYPE_APP_READ,
-             QNN_DATATYPE_FLOAT_16, norm_dims),
-      tensor("norm_v", QNN_TENSOR_TYPE_APP_READ,
-             QNN_DATATYPE_FLOAT_16, norm_dims),
-      tensor("context", QNN_TENSOR_TYPE_APP_READ,
-             QNN_DATATYPE_FLOAT_32, query_dims)};
+  // Only fully overwritten current slots are graph outputs. QNN is free to
+  // materialize output buffers; old cache/tail bytes are never copied back.
+  std::vector<std::string> names;
+  std::vector<Qnn_Tensor_t> outputs;
+  names.reserve(32);
+  outputs.reserve(33);
+  for (const char* plane : {"packed_k", "packed_v", "norm_k", "norm_v"}) {
+    const bool packed = plane[0] == 'p';
+    for (uint32_t head = 0; head < 8; ++head) {
+      names.push_back(std::string("current_") + plane + "_h00" + std::to_string(head));
+      outputs.push_back(tensor(names.back().c_str(), QNN_TENSOR_TYPE_APP_READ,
+          packed ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_FLOAT_16,
+          packed ? current_packed_dims : current_norm_dims));
+    }
+  }
+  outputs.push_back(tensor("context", QNN_TENSOR_TYPE_APP_READ,
+                           QNN_DATATYPE_FLOAT_32, query_dims));
   VALIDATE(model.addNode(QNN_OPCONFIG_VERSION_1, "tq_fused_ea_attention",
-                         "examples.OpPackage", "TqEncodeAppendAttentionTq4",
-                         nullptr, 0, inputs, 13, outputs, 5), error);
+                         "examples.OpPackage", "TqEncodeAppendAttentionTq4Chunk",
+                         nullptr, 0, inputs, 16, outputs.data(), 33), error);
   QnnModel* models[] = {&model};
   VALIDATE(getGraphInfoFromModels(*models, 1, graphsInfo), error);
   *numGraphsInfo = 1;

@@ -77,7 +77,9 @@ CALIBRATION_POLICIES = ("fp16", "tq4-lm-wht")
 FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/runtime/turboquant_full_model.cpp",
     "device/tq_kv_append_htp.cpp",
+    "device/tq_kv_append_slots_api.h",
     "device/tq_decode_attention_htp.cpp",
+    "device/tq_encode_append_attention_slots.h",
     "device/tq_decoder_resident_htp.cpp",
     "device/tq_decoder_resident_api.h",
     "device/tq_decoder_layer_htp.cpp",
@@ -1946,9 +1948,12 @@ def verify_device_log(
     execution_plan: str = "head-layer",
 ) -> dict[str, object]:
     validate_full_model_manifest(manifest)
-    if "HOST_" in log:
-        raise RuntimeError("device log contains a forbidden HOST_ fallback marker")
     lines = log.splitlines()
+    # This exact native timing token is not a fallback. Remove only its
+    # start-of-line spelling, never its payload: HOST_ anywhere else still
+    # invalidates execution evidence, including on the same timing line.
+    if any("HOST_" in line.removeprefix("DECODER_HOST_TIMING ") for line in lines):
+        raise RuntimeError("device log contains a forbidden HOST_ fallback marker")
     pid_lines = [line for line in lines if line.startswith("FULL_MODEL_PID pid=")]
     if len(pid_lines) != 1:
         raise RuntimeError("expected exactly one FULL_MODEL_PID marker")

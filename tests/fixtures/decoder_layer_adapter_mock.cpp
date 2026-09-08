@@ -17,8 +17,65 @@ struct MockState {
   std::map<Qnn_MemHandle_t, Qnn_ContextHandle_t> active;
   std::set<Qnn_ContextHandle_t> freed_contexts;
   std::map<QnnSystemContext_Handle_t, Qnn_ContextHandle_t> metadata_contexts;
+  std::string profile_failure;
+  uint32_t profiles_created = 0;
+  uint32_t profiles_freed = 0;
+  uint32_t graph_calls = 0;
+  std::set<Qnn_ProfileHandle_t> profiles;
 };
 MockState mock;
+
+Qnn_ErrorHandle_t profile_create_mock(Qnn_BackendHandle_t, QnnProfile_Level_t level,
+                                     Qnn_ProfileHandle_t* profile) {
+  assert(level == QNN_PROFILE_LEVEL_BASIC || level == QNN_PROFILE_LEVEL_DETAILED);
+  *profile = reinterpret_cast<Qnn_ProfileHandle_t>(uintptr_t{5000} + ++mock.profiles_created);
+  assert(mock.profiles.insert(*profile).second);
+  return mock.profile_failure == "create" ? QNN_COMMON_ERROR_GENERAL : QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t profile_free_mock(Qnn_ProfileHandle_t profile) {
+  assert(mock.profiles.erase(profile) == 1);
+  ++mock.profiles_freed;
+  // A backend can report an error after destroying its state. The adapter
+  // must fail closed without attempting a second free during unwinding.
+  return mock.profile_failure == "free" ? QNN_COMMON_ERROR_GENERAL : QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t profile_events_mock(Qnn_ProfileHandle_t profile,
+                                     const QnnProfile_EventId_t** ids, uint32_t* count) {
+  assert(mock.profiles.count(profile) == 1);
+  static const QnnProfile_EventId_t events[] = {100};
+  *ids = events;
+  *count = mock.profile_failure == "excess" ? ProfileEvents::kMaximumEvents + 1 : 1;
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t profile_children_mock(QnnProfile_EventId_t id,
+                                       const QnnProfile_EventId_t** ids, uint32_t* count) {
+  static const QnnProfile_EventId_t child[] = {101};
+  static const QnnProfile_EventId_t ancestor[] = {100};
+  *ids = id == 100 ? child : ancestor;
+  *count = id == 100 || mock.profile_failure == "cycle" ? 1 : 0;
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t profile_data_mock(QnnProfile_EventId_t id, QnnProfile_EventData_t* data) {
+  assert(id == 100 || id == 101);
+  data->type = id == 100 ? QNN_PROFILE_EVENTTYPE_EXECUTE : QNN_PROFILE_EVENTTYPE_NODE;
+  data->unit = QNN_PROFILE_EVENTUNIT_MICROSEC;
+  data->value = id == 100 ? 1000 : 900;
+  data->identifier = id == 100 ? "graph\n\"root\"\\tail" : "node\t\001\177";
+  return mock.profile_failure == "event_data" ? QNN_COMMON_ERROR_GENERAL : QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t graph_execute_mock(Qnn_GraphHandle_t graph, const Qnn_Tensor_t*, uint32_t,
+                                     Qnn_Tensor_t*, uint32_t, Qnn_ProfileHandle_t profile,
+                                     Qnn_SignalHandle_t) {
+  assert(graph != nullptr);
+  assert((g_config.profile_level == 0 && profile == nullptr) || mock.profiles.count(profile) == 1);
+  ++mock.graph_calls;
+  return mock.profile_failure == "graph" ? QNN_COMMON_ERROR_GENERAL : QNN_SUCCESS;
+}
 
 int fd_mock(void* allocation) {
   return mock.fds.emplace(allocation, static_cast<int>(mock.fds.size()) + 10).first->second;
@@ -170,6 +227,82 @@ void shared_teardown(bool inject_failure) {
   assert(g_counters.persistent_mem_registrations == successful);
   assert(mock.context_frees == 1 && mock.metadata_frees == 1);
 }
+
+void profiling_environment() {
+  assert(unsetenv("TQ_DECODER_LAYER_PROFILE") == 0);
+  assert(profile_level_from_environment() == 0);
+  for (const auto* value : {"basic", "detailed"}) {
+    assert(setenv("TQ_DECODER_LAYER_PROFILE", value, 1) == 0);
+    assert(profile_level_from_environment() ==
+           (std::strcmp(value, "basic") == 0 ? QNN_PROFILE_LEVEL_BASIC : QNN_PROFILE_LEVEL_DETAILED));
+  }
+  for (const auto* value : {"", "off", "BASIC", "detailed\ninject"}) {
+    assert(setenv("TQ_DECODER_LAYER_PROFILE", value, 1) == 0);
+    bool rejected = false;
+    try { (void)profile_level_from_environment(); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
+  }
+  assert(unsetenv("TQ_DECODER_LAYER_PROFILE") == 0);
+  assert(profile_json_string(nullptr) == "null");
+  bool rejected = false;
+  try { (void)profile_json_string(std::string(1025, 'a').c_str()); }
+  catch (const std::runtime_error&) { rejected = true; }
+  assert(rejected);
+}
+
+void profiling_execute(const std::string& failure) {
+  g_config.qnn.graphExecute = graph_execute_mock;
+  g_config.profile_level = failure == "disabled" ? 0 : QNN_PROFILE_LEVEL_DETAILED;
+  if (g_config.profile_level != 0) {
+    g_config.qnn.profileCreate = profile_create_mock;
+    g_config.qnn.profileFree = profile_free_mock;
+    g_config.qnn.profileGetEvents = profile_events_mock;
+    g_config.qnn.profileGetSubEvents = profile_children_mock;
+    g_config.qnn.profileGetEventData = profile_data_mock;
+  }
+  mock.profile_failure = failure;
+  alignas(8) uint8_t controls[128]{};
+  uint8_t metadata[128]{};
+  g_session = std::make_unique<Session>();
+  g_session->rows = 128;
+  g_session->kv.max_tokens = 256;
+  g_session->kv.sequence_metadata = metadata;
+  g_session->control.data = controls;
+  g_session->control.bytes = sizeof(controls);
+  for (uint32_t index = 0; index < 2; ++index) {
+    auto layer = std::make_unique<Layer>();
+    layer->graph = reinterpret_cast<Qnn_GraphHandle_t>(uintptr_t{6000} + index);
+    layer->slot_outputs.resize(2);
+    g_session->layers.push_back(std::move(layer));
+  }
+  char error[1024]{};
+  const auto status = tq_decoder_layer_htp_execute(128, 0, 0, 128, error, sizeof(error));
+  const bool successful = failure == "disabled" || failure == "tree";
+  assert((status == TQ_STATUS_OK) == successful);
+  assert(g_session->next_layer == (successful ? 1U : 0U));
+  assert(g_session->layers[0]->output_valid == successful);
+  assert(mock.profiles.empty());
+  assert(mock.profiles_created == mock.profiles_freed);
+  assert(mock.graph_calls == (failure == "create" ? 0U : 1U));
+  assert(g_counters.graph_executes == mock.graph_calls);
+  // Profiling failure must not advance metadata or expose graph outputs. A
+  // subsequent retry is allowed because uncommitted slots may be overwritten.
+  for (const auto value : metadata) assert(value == 0);
+  if (!successful) {
+    assert(error[0] != '\0');
+    mock.profile_failure = "tree";
+    assert(tq_decoder_layer_htp_execute(128, 0, 0, 128, error, sizeof(error)) == TQ_STATUS_OK);
+  }
+  assert(tq_decoder_layer_htp_execute(128, 1, 0, 128, error, sizeof(error)) == TQ_STATUS_OK);
+  const uint32_t committed = 128;
+  std::memcpy(metadata, &committed, sizeof(committed));
+  std::memcpy(metadata + kLayerMetadataBytes, &committed, sizeof(committed));
+  assert(tq_decoder_layer_htp_execute(128, 0, 128, 256, error, sizeof(error)) == TQ_STATUS_OK);
+  assert(mock.profiles.empty() && mock.profiles_created == mock.profiles_freed);
+  assert(g_counters.graph_executes == mock.graph_calls);
+  g_session.reset();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -179,6 +312,8 @@ int main(int argc, char** argv) {
   if (selected == "dedup") dedup_contract();
   else if (selected == "normal_teardown") shared_teardown(false);
   else if (selected == "partial_prepare_failure") shared_teardown(true);
+  else if (selected == "profile_environment") profiling_environment();
+  else if (selected.rfind("profile_", 0) == 0) profiling_execute(selected.substr(8));
   else return 2;
   assert(mock.active.empty() && mock.metadata_contexts.empty());
   assert(g_counters.invocation_mem_registrations == 0);

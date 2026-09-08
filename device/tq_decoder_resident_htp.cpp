@@ -16,6 +16,7 @@
 #include "QnnTensor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -253,6 +254,7 @@ struct ConstantLayout {
 
 struct Counters {
   TqDecoderResidentCounters value{};
+  uint64_t graph_execute_ns = 0;
 };
 
 Config g_config;
@@ -791,9 +793,19 @@ uint32_t execute(RowSession* row, const char* graph_name,
     }
     set_tensor_handle(&output_tensors[index], outputs[index]);
   }
+  const auto execute_started = std::chrono::steady_clock::now();
   const Qnn_ErrorHandle_t status = g_config.qnn.graphExecute(
       info->graph, input_tensors.data(), info->numInputTensors,
       output_tensors.data(), info->numOutputTensors, nullptr, nullptr);
+  const auto execute_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - execute_started).count();
+  if (execute_elapsed < 0 ||
+      !checked_add(g_counters.graph_execute_ns,
+                   static_cast<uint64_t>(execute_elapsed),
+                   &g_counters.graph_execute_ns)) {
+    *error = "decoder graphExecute timer overflow or clock regression";
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
   if (status != QNN_SUCCESS) {
     *error = std::string("QnnGraph_execute(decoder) failed for ") + graph_name +
              " rc=" + std::to_string(static_cast<unsigned long long>(status));
@@ -1133,6 +1145,11 @@ extern "C" uint32_t tq_decoder_resident_htp_final_norm(
 extern "C" void tq_decoder_resident_htp_counters(
     TqDecoderResidentCounters* counters) {
   if (counters != nullptr) *counters = g_counters.value;
+}
+
+extern "C" void tq_decoder_resident_htp_timings(uint64_t* graph_execute_ns) {
+  if (graph_execute_ns != nullptr)
+    *graph_execute_ns = g_counters.graph_execute_ns;
 }
 
 extern "C" void tq_decoder_resident_htp_reset_counters(void) {

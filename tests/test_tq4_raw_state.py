@@ -80,6 +80,7 @@ int main() {
     signs_out[i]=i%5==0?-1.f:1.f;
   }
   for(int i=0;i<16;++i) codebook[i]=float(i-7.5f)/16.f;
+  const float* transforms[]={signs_in,signs_out,codebook,signs_in,signs_out,codebook};
   int32_t position=0,sequence=rows,selector=-1,local_layer=0;
   QHPI_Tensor q=tensor(query.data(),1,rows,qh,dim);
   QHPI_Tensor k=tensor(key.data(),1,rows,kh,dim),v=tensor(value.data(),1,rows,kh,dim);
@@ -122,13 +123,15 @@ int main() {
     QHPI_RuntimeHandle runtime{1,0};
     bind(false);
     std::fill(context.begin(),context.end(),73.f);
-    const QHPI_Tensor* append_inputs[]={&k,&v,&si,&ss,&cb,&si,&ss,&cb,&p};
-    assert(tqKvEncodeAppendAllHeadTq4Impl(&runtime,4,original_out,9,append_inputs)==0);
+    const TqTq4RawGeometry reference_geometry{rows,qh,kh,dim,cap,0,-1};
+    assert(tqKvEncodeAppendAllHeadTq4Raw(&runtime,&reference_geometry,transforms,
+        key.data(),value.data(),old.data()+pk,old.data()+pv,
+        reinterpret_cast<Float16*>(old.data()+nk),
+        reinterpret_cast<Float16*>(old.data()+nv))==0);
     assert(tqEncodeAppendAttentionTq4ChunkImpl(&runtime,33,outputs,16,inputs)==1);
     assert(std::memcmp(old.data(),state.data(),total)==0);
     for(float x:context) assert(x==73.f);
     const TqTq4RawGeometry geometry{rows,qh,kh,dim,cap,0,-1};
-    const float* transforms[]={signs_in,signs_out,codebook,signs_in,signs_out,codebook};
     float profile[9]={1.f,19200000.f};
     assert(tqDecodeAttentionTq4Raw(&runtime,&geometry,transforms,query.data(),
         state.data()+pk,state.data()+pv,
@@ -156,7 +159,16 @@ int main() {
         QHPI_RuntimeHandle runtime{slices,0};
         for(uint32_t slice=0;slice<slices;++slice) {
           runtime.slice=slice;
-          assert(tqEncodeAppendAttentionTq4Impl(&runtime,5,original_out,13,original)==0);
+          const TqTq4RawGeometry reference_geometry{
+              rows,qh,kh,dim,cap,static_cast<uint32_t>(position),-1};
+          assert(tqKvEncodeAppendAllHeadTq4Raw(&runtime,&reference_geometry,transforms,
+              key.data(),value.data(),old.data()+pk,old.data()+pv,
+              reinterpret_cast<Float16*>(old.data()+nk),
+              reinterpret_cast<Float16*>(old.data()+nv))==0);
+          assert(tqDecodeAttentionTq4Raw(&runtime,&reference_geometry,transforms,
+              query.data(),old.data()+pk,old.data()+pv,
+              reinterpret_cast<const Float16*>(old.data()+nk),
+              reinterpret_cast<const Float16*>(old.data()+nv),expected.data(),nullptr,0)==0);
           assert(tqEncodeAppendAttentionTq4ChunkImpl(&runtime,33,outputs,16,inputs)==0);
         }
         // Check context BEFORE simulating any QNN output materialization.
@@ -200,8 +212,9 @@ int main() {
 
 
 @pytest.mark.parametrize("profiled", [False, True])
+@pytest.mark.parametrize("ddr_only", [False, True])
 def test_raw_state_matches_original_math_and_preserves_allocation(
-    tmp_path: Path, profiled: bool,
+    tmp_path: Path, profiled: bool, ddr_only: bool,
 ) -> None:
     compiler = shutil.which("clang++") or shutil.which("g++")
     if compiler is None:
@@ -216,13 +229,15 @@ def test_raw_state_matches_original_math_and_preserves_allocation(
     binary = tmp_path / "kernel_test"
     sources = ["tq_kv_encode_append_allhead_op.cpp", "tq_decode_attention_fused_op.cpp",
                "tq_encode_append_attention_fused_op.cpp", "tq_encode_append_attention_state_op.cpp"]
-    subprocess.run(
+    built = subprocess.run(
         [compiler, "-std=c++20", "-O2", "-ffp-contract=off", "-fno-fast-math",
          f"-DTQ_ATTN_PROFILE={int(profiled)}",
+         f"-DTQ_EA_DDR_ONLY={int(ddr_only)}", "-DPREPARE_DISABLED",
          '-DTHIS_PKG_NAME_STR="test"', "-I", str(tmp_path), "-I", str(ROOT / "device"),
          *(str(ROOT / "device" / source) for source in sources), str(harness),
-         "-o", str(binary)], check=True, capture_output=True, text=True,
+         "-o", str(binary)], capture_output=True, text=True,
     )
+    assert built.returncode == 0, built.stdout + built.stderr
     run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
     expected = "CHUNK_STATE_PROFILE_GUARD_PASS" if profiled else "CHUNK_STATE_SCALAR_PARITY_PASS"
     assert expected in run.stdout

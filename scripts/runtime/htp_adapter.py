@@ -170,11 +170,11 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqKvEncodeAppendAllHeadFp16) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 3 ||
-        opConfig.v1.numOfOutputs != 2)
+        opConfig.v1.numOfOutputs != 16)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqKvEncodeAppendAllHeadTq4) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 9 ||
-        opConfig.v1.numOfOutputs != 4)
+        opConfig.v1.numOfOutputs != 32)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqAttentionFp16) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 7 ||
@@ -185,9 +185,9 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         opConfig.v1.numOfOutputs != {outputs})
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqEncodeAppendAttentionTq4) {{
-    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 13 ||
-        opConfig.v1.numOfOutputs != 5)
-      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+    // Retired whole-plane output ABI cannot preserve previously committed KV
+    // when QNN materializes outputs. Old model libraries must fail closed.
+    return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqEncodeAppendAttentionTq4Chunk) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 16 ||
         opConfig.v1.numOfOutputs != 33)
@@ -284,7 +284,16 @@ def patch_v81_strict_qfloat_flags(path: Path) -> None:
     path.write_text(text)
 
 
+def decoder_attention_memory(args: argparse.Namespace) -> str:
+    """One explicit source-level option shared by all package targets."""
+    memory = getattr(args, "decoder_attention_memory", "ddr")
+    if memory not in ("ddr", "auto"):
+        raise ValueError("decoder attention memory must be ddr or auto")
+    return memory
+
+
 def build_package(args: argparse.Namespace, output: Path) -> None:
+    memory = decoder_attention_memory(args)
     qnn = Path(args.sdk_root)
     hexagon = Path(args.hexagon_root)
     build = output / "oppkg_build"
@@ -298,9 +307,16 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     patch_v81_strict_qfloat_flags(build / "Makefile")
     shutil.copy2(APPEND_FP16_OP, build / APPEND_FP16_OP.name)
     shutil.copy2(APPEND_TQ4_OP, build / APPEND_TQ4_OP.name)
-    shutil.copy2(ALLHEAD_APPEND_OP, build / ALLHEAD_APPEND_OP.name)
+    (build / ALLHEAD_APPEND_OP.name).write_text(
+        "#define TQ_USE_TENSOR_PROPERTIES 1\n" + ALLHEAD_APPEND_OP.read_text()
+    )
     shutil.copy2(FUSED_EA_ATTENTION_OP, build / FUSED_EA_ATTENTION_OP.name)
-    shutil.copy2(STATE_EA_ATTENTION_OP, build / STATE_EA_ATTENTION_OP.name)
+    # Keep the injected option in the hashed build source, not only in a
+    # transient compiler command. x86, ARM and V81 must share this signature.
+    (build / STATE_EA_ATTENTION_OP.name).write_text(
+        f"#define TQ_EA_DDR_ONLY {int(memory == 'ddr')}\n"
+        + STATE_EA_ATTENTION_OP.read_text()
+    )
     shutil.copy2(TQ4_RAW_KERNEL_HEADER, build / TQ4_RAW_KERNEL_HEADER.name)
     shutil.copy2(DECODER_OP, build / DECODER_OP.name)
     attention_text = ATTENTION_OP.read_text()
@@ -366,6 +382,11 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     package_receipt = {
         "schema_version": 1,
         "profile_instrumented": bool(args.profile),
+        "decoder_attention_memory": memory,
+        "compile_definitions": {
+            "TQ_EA_DDR_ONLY": int(memory == "ddr"),
+            "TQ_USE_TENSOR_PROPERTIES": 1,
+        },
         "artifact_sha256": {name: sha256(output / name) for name in package_names},
         "source_sha256": {
             path.name: sha256(path)
@@ -610,6 +631,7 @@ def runtime_shared_libraries(output: Path) -> list[Path]:
 
 
 def build_adapter(args: argparse.Namespace) -> None:
+    memory = decoder_attention_memory(args)
     plan_path = args.plan.resolve()
     output = args.output_dir.resolve()
     if output.exists() and args.force:
@@ -644,6 +666,8 @@ def build_adapter(args: argparse.Namespace) -> None:
             "row_shapes": [1, 16, 128],
         },
         "contract": {
+            "decoder_attention_memory": memory,
+            "tq4_layer_append_tensor_properties": "flat_ddr",
             "dispatch": "one_layer_all_heads_one_graph_execute",
             "dispatch_plans": [
                 "head-head", "head-layer", "layer-head", "layer-layer",
@@ -2441,6 +2465,10 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--profile", action="store_true")
     build.add_argument("--build-x86", action="store_true",
                        help="also build the host op package for offline decoder-layer contexts")
+    build.add_argument(
+        "--decoder-attention-memory", choices=("ddr", "auto"), default="ddr",
+        help="decoder-layer Chunk op placement: DDR (default) or original automatic DDR/TCM; requires rebuilding its contexts",
+    )
     build.add_argument(
         "--kv-capacity",
         choices=("active", "plan"),

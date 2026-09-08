@@ -123,11 +123,11 @@ def test_default_execution_plan_selects_layer_layer_for_joint_htp() -> None:
 
 def test_layer_fused_plan_is_one_graph_one_op_and_remains_flag_selectable() -> None:
     model = (ROOT / "device/tq_htp_encode_append_attention_model.cpp").read_text()
-    op = (ROOT / "device/tq_encode_append_attention_fused_op.cpp").read_text()
+    op = (ROOT / "device/tq_encode_append_attention_state_op.cpp").read_text()
     runner = (ROOT / "device/runtime/turboquant_full_model.cpp").read_text()
     assert model.count("model.addNode") == 1
-    assert '"TqEncodeAppendAttentionTq4"' in model
-    assert "tqKvEncodeAppendAllHeadTq4Impl" in op
-    assert "tqDecodeAttentionTq4Impl" in op
+    assert '"TqEncodeAppendAttentionTq4Chunk"' in model
+    assert "tqKvEncodeAppendAllHeadTq4Raw" in op
+    assert "tqDecodeAttentionTq4Raw" in op
     assert 'decoder_execution_plan == "layer-fused"' in runner
     assert "tq_encode_append_attention_htp" in runner

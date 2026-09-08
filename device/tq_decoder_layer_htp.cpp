@@ -5,6 +5,7 @@
 #include "QnnContext.h"
 #include "QnnInterface.h"
 #include "QnnMem.h"
+#include "QnnProfile.h"
 #include "QnnTensor.h"
 #include "System/QnnSystemInterface.h"
 
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -50,6 +52,8 @@ struct Configuration {
   RpcAlloc rpc_alloc = nullptr;
   RpcFree rpc_free = nullptr;
   RpcFd rpc_fd = nullptr;
+  // Opt-in diagnostic only; zero leaves the production execution unprofiled.
+  QnnProfile_Level_t profile_level = 0;
   bool configured = false;
 };
 Configuration g_config;
@@ -109,6 +113,143 @@ void check(Qnn_ErrorHandle_t status, const char* operation) {
   require(status == QNN_SUCCESS,
           std::string(operation) + " failed rc=" +
               std::to_string(static_cast<unsigned long long>(status)));
+}
+
+QnnProfile_Level_t profile_level_from_environment() {
+  const char* level = std::getenv("TQ_DECODER_LAYER_PROFILE");
+  if (level == nullptr) return 0;
+  if (std::strcmp(level, "basic") == 0) return QNN_PROFILE_LEVEL_BASIC;
+  if (std::strcmp(level, "detailed") == 0) return QNN_PROFILE_LEVEL_DETAILED;
+  throw std::runtime_error("TQ_DECODER_LAYER_PROFILE must be basic or detailed, or unset");
+}
+
+// Identifiers are SDK-owned, NUL-terminated byte strings. Escape non-ASCII
+// bytes too so an unexpected identifier cannot inject a log line or invalid
+// JSON. Do not silently truncate evidence when a diagnostic limit is exceeded.
+std::string profile_json_string(const char* identifier) {
+  if (identifier == nullptr) return "null";
+  constexpr size_t kMaximumIdentifierBytes = 1024;
+  const size_t length = strnlen(identifier, kMaximumIdentifierBytes + 1);
+  require(length <= kMaximumIdentifierBytes, "decoder-layer profile identifier exceeds limit");
+  std::string output = "\"";
+  constexpr char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < length; ++i) {
+    const auto value = static_cast<unsigned char>(identifier[i]);
+    if (value == '\"' || value == '\\') {
+      output += '\\';
+      output += static_cast<char>(value);
+    } else if (value < 0x20 || value >= 0x7f) {
+      output += "\\u00";
+      output += hex[value >> 4];
+      output += hex[value & 15];
+    } else {
+      output += static_cast<char>(value);
+    }
+  }
+  output += '\"';
+  return output;
+}
+
+struct ExecuteProfile {
+  Qnn_ProfileHandle_t handle = nullptr;
+  ExecuteProfile() = default;
+  ExecuteProfile(const ExecuteProfile&) = delete;
+  ExecuteProfile& operator=(const ExecuteProfile&) = delete;
+  ~ExecuteProfile() {
+    if (handle != nullptr) {
+      const auto status = g_config.qnn.profileFree(handle);
+      if (status != QNN_SUCCESS)
+        std::fprintf(stderr, "DECODER_LAYER_PROFILE_ERROR operation=profileFree rc=%llu\n",
+                     static_cast<unsigned long long>(status));
+    }
+  }
+  void create() {
+    if (g_config.profile_level == 0) return;
+    require(g_config.qnn.profileCreate != nullptr && g_config.qnn.profileFree != nullptr &&
+                g_config.qnn.profileGetEvents != nullptr &&
+                g_config.qnn.profileGetSubEvents != nullptr &&
+                g_config.qnn.profileGetEventData != nullptr,
+            "decoder-layer profiling requested but QNN profile APIs are unavailable");
+    // Separate from the constructor so a failed create returning a non-null
+    // handle still has a live RAII owner during stack unwinding.
+    check(g_config.qnn.profileCreate(g_config.backend, g_config.profile_level, &handle),
+          "decoder-layer profileCreate");
+    require(handle != nullptr, "decoder-layer profileCreate returned null");
+  }
+  void close() {
+    if (handle == nullptr) return;
+    const auto released = handle;
+    // A backend error does not prove the handle remains valid. Never retry a
+    // free during unwinding and risk a double release of SDK-owned storage.
+    handle = nullptr;
+    check(g_config.qnn.profileFree(released), "decoder-layer profileFree");
+  }
+};
+
+struct ProfileEvents {
+  static constexpr uint32_t kMaximumEvents = 16384;
+  static constexpr uint32_t kMaximumDepth = 32;
+  static constexpr size_t kMaximumOutputBytes = 16 * 1024 * 1024;
+  uint32_t layer;
+  uint32_t position;
+  uint32_t rows;
+  uint32_t count = 0;
+  size_t output_bytes = 0;
+  std::set<QnnProfile_EventId_t> ancestors;
+
+  void visit(QnnProfile_EventId_t id, const std::string& parent, uint32_t depth) {
+    require(depth <= kMaximumDepth && count < kMaximumEvents,
+            "decoder-layer profile event tree exceeds diagnostic limits");
+    require(ancestors.insert(id).second, "decoder-layer profile event tree contains a cycle");
+    ++count;
+    QnnProfile_EventData_t event = QNN_PROFILE_EVENT_DATA_INIT;
+    check(g_config.qnn.profileGetEventData(id, &event), "decoder-layer profileGetEventData");
+    const std::string record = "DECODER_LAYER_PROFILE_EVENT {\"layer\":" +
+        std::to_string(layer) + ",\"position\":" + std::to_string(position) +
+        ",\"rows\":" + std::to_string(rows) + ",\"id\":" + std::to_string(id) +
+        ",\"parent\":" + parent + ",\"depth\":" + std::to_string(depth) +
+        ",\"type\":" + std::to_string(event.type) + ",\"unit\":" +
+        std::to_string(event.unit) + ",\"value\":" + std::to_string(event.value) +
+        ",\"identifier\":" + profile_json_string(event.identifier) + "}\n";
+    require(record.size() <= kMaximumOutputBytes - output_bytes,
+            "decoder-layer profile output exceeds diagnostic byte limit");
+    output_bytes += record.size();
+    require(std::fwrite(record.data(), 1, record.size(), stderr) == record.size(),
+            "decoder-layer profile event log write failed");
+    const QnnProfile_EventId_t* children = nullptr;
+    uint32_t children_count = 0;
+    check(g_config.qnn.profileGetSubEvents(id, &children, &children_count),
+          "decoder-layer profileGetSubEvents");
+    require(children_count <= kMaximumEvents - count &&
+                (children_count == 0 || children != nullptr),
+            "decoder-layer profile child event list is invalid or excessive");
+    // The SDK owns event lists through profileFree; recursive reads do not
+    // mutate or release their storage.
+    for (uint32_t i = 0; i < children_count; ++i)
+      visit(children[i], std::to_string(id), depth + 1);
+    ancestors.erase(id);
+  }
+};
+
+void collect_profile(const ExecuteProfile& profile, uint32_t layer, uint32_t position,
+                     uint32_t rows) {
+  if (profile.handle == nullptr) return;
+  const auto start = Clock::now();
+  const QnnProfile_EventId_t* ids = nullptr;
+  uint32_t count = 0;
+  check(g_config.qnn.profileGetEvents(profile.handle, &ids, &count),
+        "decoder-layer profileGetEvents");
+  require(count != 0 && count <= ProfileEvents::kMaximumEvents && ids != nullptr,
+          "decoder-layer profile root event list is empty, invalid, or excessive");
+  ProfileEvents events{layer, position, rows, 0, 0, {}};
+  for (uint32_t i = 0; i < count; ++i) events.visit(ids[i], "null", 0);
+  require(std::fprintf(stderr,
+                       "DECODER_LAYER_PROFILE_SUMMARY layer=%u position=%u rows=%u "
+                       "events=%u collection_ns=%llu complete=1\n",
+                       layer, position, rows, events.count,
+                       static_cast<unsigned long long>(elapsed(start))) >= 0 &&
+              std::fflush(stderr) == 0,
+          "decoder-layer profile summary log write failed");
 }
 
 uint64_t product(uint64_t a, uint64_t b) {
@@ -602,9 +743,18 @@ Shard* load_shard(Session* session, const std::string& directory,
   persistent.isPersistentBinary = 1;
   const QnnContext_Config_t* configs[] = {&memory, &persistent, nullptr};
   prepare_diagnostic(first_layer, "before_context_create");
+  const auto create_start = Clock::now();
   const auto create_status = g_config.qnn.contextCreateFromBinary(
       g_config.backend, g_config.device, configs, shard->binary,
       shard->binary_bytes, &shard->context, nullptr);
+  const uint64_t create_ns = elapsed(create_start);
+  if (g_config.profile_level != 0)
+    std::fprintf(stderr,
+                 "DECODER_LAYER_PROFILE_CONTEXT context=%u first_layer=%u "
+                 "graph_count=%u create_ns=%llu status=%llu\n",
+                 shard_index, first_layer, graph_count,
+                 static_cast<unsigned long long>(create_ns),
+                 static_cast<unsigned long long>(create_status));
   prepare_diagnostic(first_layer, "after_context_create");
   check(create_status, "decoder-layer contextCreateFromBinary");
   require(shard->context != nullptr, "decoder-layer contextCreateFromBinary returned null");
@@ -748,6 +898,13 @@ extern "C" uint32_t tq_decoder_layer_htp_configure_shared(
             "decoder-layer QNN provider lacks required APIs");
     g_config.backend = static_cast<Qnn_BackendHandle_t>(backend_handle);
     g_config.device = static_cast<Qnn_DeviceHandle_t>(device_handle);
+    g_config.profile_level = profile_level_from_environment();
+    if (g_config.profile_level != 0)
+      require(g_config.qnn.profileCreate != nullptr && g_config.qnn.profileFree != nullptr &&
+                  g_config.qnn.profileGetEvents != nullptr &&
+                  g_config.qnn.profileGetSubEvents != nullptr &&
+                  g_config.qnn.profileGetEventData != nullptr,
+              "decoder-layer profiling requested but QNN profile APIs are unavailable");
     g_config.system_library = dlopen(
         system_library != nullptr && system_library[0] != '\0'
             ? system_library : "libQnnSystem.so",
@@ -854,22 +1011,46 @@ extern "C" uint32_t tq_decoder_layer_htp_execute(
   *reinterpret_cast<int32_t*>(g_session->control.data) = static_cast<int32_t>(position);
   *reinterpret_cast<int32_t*>(g_session->control.data + 64) = static_cast<int32_t>(sequence_length);
   auto& outputs = graph.slot_outputs[position / rows];
-  const auto start = Clock::now();
-  const auto status = g_config.qnn.graphExecute(
-      graph.graph, graph.inputs.data(), static_cast<uint32_t>(graph.inputs.size()),
-      outputs.data(), static_cast<uint32_t>(outputs.size()), nullptr, nullptr);
-  g_counters.graph_execute_ns += elapsed(start);
-  ++g_counters.graph_executes;
-  if (status != QNN_SUCCESS)
+  try {
+    ExecuteProfile profile;
+    profile.create();
+    const auto start = Clock::now();
+    const auto status = g_config.qnn.graphExecute(
+        graph.graph, graph.inputs.data(), static_cast<uint32_t>(graph.inputs.size()),
+        outputs.data(), static_cast<uint32_t>(outputs.size()), profile.handle, nullptr);
+    const uint64_t graph_ns = elapsed(start);
+    g_counters.graph_execute_ns += graph_ns;
+    ++g_counters.graph_executes;
+    if (profile.handle != nullptr) {
+      require(std::fprintf(stderr,
+                           "DECODER_LAYER_PROFILE_EXECUTE layer=%u position=%u rows=%u "
+                           "sequence_length=%u level=%u graph_ns=%llu status=%llu\n",
+                           layer, position, rows, sequence_length, g_config.profile_level,
+                           static_cast<unsigned long long>(graph_ns),
+                           static_cast<unsigned long long>(status)) >= 0,
+              "decoder-layer profile wall-time log write failed");
+    }
+    if (status != QNN_SUCCESS)
+      return reject(error_message, error_message_bytes,
+                    "decoder-layer graphExecute failed layer=" + std::to_string(layer) +
+                        " rc=" + std::to_string(static_cast<unsigned long long>(status)),
+                    TQ_STATUS_EXECUTION_ERROR);
+    // Event extraction and profile allocation/free are not graph execution time.
+    // A diagnostic failure remains fail-closed: no valid output or next-layer
+    // advance, and the caller must not commit KV metadata after this failure.
+    collect_profile(profile, layer, position, rows);
+    profile.close();
+    graph.output_valid = true;
+    g_session->active_position = position;
+    g_session->next_layer =
+        layer + 1 == g_session->layers.size() ? 0 : layer + 1;
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    return reject(error_message, error_message_bytes, error.what(), TQ_STATUS_EXECUTION_ERROR);
+  } catch (...) {
     return reject(error_message, error_message_bytes,
-                  "decoder-layer graphExecute failed layer=" + std::to_string(layer) +
-                      " rc=" + std::to_string(static_cast<unsigned long long>(status)),
-                  TQ_STATUS_EXECUTION_ERROR);
-  graph.output_valid = true;
-  g_session->active_position = position;
-  g_session->next_layer =
-      layer + 1 == g_session->layers.size() ? 0 : layer + 1;
-  return TQ_STATUS_OK;
+                  "unknown decoder-layer profiling or execution failure", TQ_STATUS_EXECUTION_ERROR);
+  }
 }
 
 extern "C" uint32_t tq_decoder_layer_htp_output(

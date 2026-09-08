@@ -34,6 +34,12 @@ Python 구현은 `src/turboquant_qnn/runtime/`, 검증 도구는
 `experiments/history/`로 분리했습니다. 상세 소유권은
 [Current runtime guide](docs/current_runtime.md)에 정리했습니다.
 
+전체 decoder layer를 하나의 QNN graph로 실행하는 실험은
+`--decoder-execution-plan decoder-layer`로 선택합니다. 비교 설정인
+`layer-layer`와 `encode-attention`도 유지하며 기본 실행 계획은 변경하지 않습니다.
+지원 범위, DDR 배치 최적화, 정확성 검증 및 동일 범위 시간 측정 방법은
+[Decoder-layer 실행과 최적화](docs/decoder-layer.md)에 정리했습니다.
+
 이 저장소는 정확성을 우선하는 CPU reference 구현부터 시작하여 TurboQuant를
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU
 reference cache를 연결합니다. Phase 2에는 QNN graph/offline context와 S26 native

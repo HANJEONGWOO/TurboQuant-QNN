@@ -31,6 +31,7 @@
 #include "QnnTypes.h"
 #include "HTP/QnnHtpMem.h"
 #include "turboquant_custom_op_api.h"
+#include "tq_encode_append_attention_slots.h"
 
 #include <dlfcn.h>
 
@@ -46,6 +47,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -402,6 +404,10 @@ struct Buffers {
   std::vector<MemHandle> packed_v_layer_handles;
   std::vector<MemHandle> k_metadata_layer_handles;
   std::vector<MemHandle> v_metadata_layer_handles;
+  // position -> [layer][K0..7,V0..7,Knorm0..7,Vnorm0..7]. These only cover
+  // scheduled current slots, never the old/tail portion of a graph output.
+  using CurrentSlotHandles = std::vector<std::array<MemHandle, 32>>;
+  std::map<uint32_t, CurrentSlotHandles> current_slots;
   MemHandle scalar_handles[4];
   MemHandle transform_handles[kTq4TransformCount];
   MemHandle output_handle;
@@ -425,6 +431,7 @@ struct Buffers {
     output_handle.reset();
     for (auto& handle : transform_handles) handle.reset();
     for (auto& handle : scalar_handles) handle.reset();
+    current_slots.clear();
     v_metadata_layer_handles.clear();
     k_metadata_layer_handles.clear();
     packed_v_layer_handles.clear();
@@ -480,6 +487,7 @@ struct Session {
   uint32_t query_heads = 0;
   int allocation_fd = -1;
   bool owns_runtime = true;
+  bool fused_slots_ready = false;
 
   Session() = default;
   Session(const Session&) = delete;
@@ -673,8 +681,8 @@ struct Session {
   bool validate_graph_signature(const Graph& graph, std::string* error) const {
     const GraphInfo& info = *graph.info;
     if (graph.fused) {
-      if (!graph.tq4 || info.numInputTensors != 13 ||
-          info.numOutputTensors != 5) {
+      if (!graph.tq4 || buffer.num_kv_heads != 8 ||
+          info.numInputTensors != 16 || info.numOutputTensors != 33) {
         *error = "fused TQ4 graph I/O arity mismatch";
         return false;
       }
@@ -684,11 +692,14 @@ struct Session {
           !tensor_shape4(info.inputTensors[1], 1, graph.rows,
                          buffer.num_kv_heads, buffer.head_dim) ||
           !tensor_shape4(info.inputTensors[2], 1, graph.rows,
-                         buffer.num_kv_heads, buffer.head_dim)) {
+                         buffer.num_kv_heads, buffer.head_dim) ||
+          tensor_dtype(info.inputTensors[0]) != QNN_DATATYPE_FLOAT_32 ||
+          tensor_dtype(info.inputTensors[1]) != QNN_DATATYPE_FLOAT_32 ||
+          tensor_dtype(info.inputTensors[2]) != QNN_DATATYPE_FLOAT_32) {
         *error = "fused query/current-KV geometry mismatch";
         return false;
       }
-      for (uint32_t index : {3u, 4u, 6u, 7u}) {
+      for (uint32_t index : {7u, 8u, 10u, 11u}) {
         if (!tensor_shape4(info.inputTensors[index], 1, 1, 1,
                            buffer.head_dim) ||
             tensor_dtype(info.inputTensors[index]) != QNN_DATATYPE_FLOAT_32) {
@@ -696,7 +707,7 @@ struct Session {
           return false;
         }
       }
-      for (uint32_t index : {5u, 8u}) {
+      for (uint32_t index : {9u, 12u}) {
         if (!tensor_shape4(info.inputTensors[index], 1, 1, 1,
                            kCodebookSize) ||
             tensor_dtype(info.inputTensors[index]) != QNN_DATATYPE_FLOAT_32) {
@@ -704,7 +715,7 @@ struct Session {
           return false;
         }
       }
-      for (uint32_t index = 9; index < 13; ++index) {
+      for (uint32_t index = 13; index < 16; ++index) {
         if (!tensor_shape4(info.inputTensors[index], 1, 1, 1, 1) ||
             tensor_dtype(info.inputTensors[index]) != QNN_DATATYPE_INT_32) {
           *error = "fused scalar geometry mismatch";
@@ -712,25 +723,35 @@ struct Session {
         }
       }
       for (uint32_t index = 0; index < 2; ++index) {
-        if (!tensor_shape4(info.outputTensors[index], 1, buffer.num_kv_heads,
+        if (!tensor_shape4(info.inputTensors[3 + index], 1, buffer.num_kv_heads,
                            buffer.max_tokens, packed_coordinates) ||
-            tensor_dtype(info.outputTensors[index]) !=
+            tensor_dtype(info.inputTensors[3 + index]) !=
                 QNN_DATATYPE_UFIXED_POINT_8) {
           *error = "fused packed plane geometry mismatch";
           return false;
         }
       }
       for (uint32_t index = 2; index < 4; ++index) {
-        if (!tensor_shape4(info.outputTensors[index], 1, buffer.num_kv_heads,
+        if (!tensor_shape4(info.inputTensors[3 + index], 1, buffer.num_kv_heads,
                            buffer.max_tokens, 1) ||
-            tensor_dtype(info.outputTensors[index]) != QNN_DATATYPE_FLOAT_16) {
+            tensor_dtype(info.inputTensors[3 + index]) != QNN_DATATYPE_FLOAT_16) {
           *error = "fused norm plane geometry mismatch";
           return false;
         }
       }
-      if (!tensor_shape4(info.outputTensors[4], 1, graph.rows, query_heads,
+      for (uint32_t index = 0; index < 32; ++index) {
+        const bool packed = index < 16;
+        if (!tensor_shape4(info.outputTensors[index], 1, 1, graph.rows,
+                           packed ? packed_coordinates : 1u) ||
+            tensor_dtype(info.outputTensors[index]) !=
+                (packed ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_FLOAT_16)) {
+          *error = "fused current slot geometry mismatch";
+          return false;
+        }
+      }
+      if (!tensor_shape4(info.outputTensors[32], 1, graph.rows, query_heads,
                          buffer.head_dim) ||
-          tensor_dtype(info.outputTensors[4]) != QNN_DATATYPE_FLOAT_32) {
+          tensor_dtype(info.outputTensors[32]) != QNN_DATATYPE_FLOAT_32) {
         *error = "fused context geometry mismatch";
         return false;
       }
@@ -1013,13 +1034,13 @@ struct Session {
                            info.inputTensors[1], &buffers.key_handle, error) ||
           !register_region(graph->context, value_fd, buffers.kv_new_bytes, 0,
                            info.inputTensors[2], &buffers.value_handle, error) ||
-          !register_layer_slices(layout.packed_k, info.outputTensors[0],
+          !register_layer_slices(layout.packed_k, info.inputTensors[3],
                                  &buffers.packed_k_layer_handles) ||
-          !register_layer_slices(layout.packed_v, info.outputTensors[1],
+          !register_layer_slices(layout.packed_v, info.inputTensors[4],
                                  &buffers.packed_v_layer_handles) ||
-          !register_layer_slices(layout.k_metadata, info.outputTensors[2],
+          !register_layer_slices(layout.k_metadata, info.inputTensors[5],
                                  &buffers.k_metadata_layer_handles) ||
-          !register_layer_slices(layout.v_metadata, info.outputTensors[3],
+          !register_layer_slices(layout.v_metadata, info.inputTensors[6],
                                  &buffers.v_metadata_layer_handles)) {
         buffers.clear();
         return false;
@@ -1029,23 +1050,24 @@ struct Session {
         if (fd < 0 ||
             !register_region(graph->context, fd,
                              buffers.transforms[index].bytes(), 0,
-                             info.inputTensors[3 + index],
+                             info.inputTensors[7 + index],
                              &buffers.transform_handles[index], error)) {
           buffers.clear();
           return false;
         }
       }
-      for (uint32_t index = 0; index < 4; ++index) {
+      for (uint32_t index = 0; index < 3; ++index) {
+        const uint32_t scalar_offset = index == 0 ? 0u : index + 1;
         if (!register_region(graph->context, scalar_fd,
-                             4 * sizeof(int32_t), index * sizeof(int32_t),
-                             info.inputTensors[9 + index],
+                             4 * sizeof(int32_t), scalar_offset * sizeof(int32_t),
+                             info.inputTensors[13 + index],
                              &buffers.scalar_handles[index], error)) {
           buffers.clear();
           return false;
         }
       }
       if (!register_region(graph->context, output_fd, query_bytes, 0,
-                           info.outputTensors[4], &buffers.output_handle,
+                           info.outputTensors[32], &buffers.output_handle,
                            error)) {
         buffers.clear();
         return false;
@@ -1568,6 +1590,100 @@ extern "C" uint32_t tq_decode_attention_htp_prepare(
   }
 }
 
+extern "C" uint32_t tq_encode_append_attention_htp_prepare_slots(
+    const TqKvBufferDescriptor* buffer, const uint32_t* rows,
+    const uint32_t* positions, uint32_t count, char* error_message,
+    uint64_t error_message_bytes) {
+  write_error(error_message, error_message_bytes, "");
+  try {
+    if (!g_config.configured || !g_config.fused_tq4 || buffer == nullptr ||
+        rows == nullptr || positions == nullptr || count == 0 || count > 65536) {
+      write_error(error_message, error_message_bytes, "invalid fused current-slot schedule");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    const auto found = g_sessions.find(buffer->allocation_identity);
+    if (found == g_sessions.end() ||
+        !found->second->descriptor_matches(*buffer, found->second->query_heads)) {
+      write_error(error_message, error_message_bytes, "fused allocation must be prepared before slots");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    Session& session = *found->second;
+    session.fused_slots_ready = false;
+    std::set<std::pair<uint32_t, uint32_t>> schedule;
+    uint64_t slot_positions = 0;
+    for (const auto& entry : session.graphs)
+      slot_positions += entry.second->buffers.current_slots.size();
+    for (uint32_t index = 0; index < count; ++index) {
+      const auto graph = session.graphs.find("fused:" + std::to_string(rows[index]));
+      if (rows[index] == 0 || positions[index] > buffer->max_tokens ||
+          rows[index] > buffer->max_tokens - positions[index] ||
+          graph == session.graphs.end() || !graph->second->buffers.ready ||
+          !graph->second->fused || !graph->second->tq4) {
+        write_error(error_message, error_message_bytes, "fused slot row graph or position is invalid");
+        return TQ_STATUS_INVALID_ARGUMENT;
+      }
+      if (graph->second->buffers.current_slots.count(positions[index]) == 0)
+        schedule.emplace(rows[index], positions[index]);
+    }
+    uint64_t total_handles = 0;
+    if (!checked_add(slot_positions, schedule.size(), &slot_positions) ||
+        !checked_mul(slot_positions, buffer->num_layers, &total_handles) ||
+        !checked_mul(total_handles, UINT64_C(32), &total_handles) ||
+        total_handles > UINT64_C(65536)) {
+      write_error(error_message, error_message_bytes, "fused slot schedule exceeds 65536 persistent handles");
+      return TQ_STATUS_INVALID_ARGUMENT;
+    }
+    // Keep newly registered handles private until the complete schedule is
+    // prepared. RAII unwinds a failed registration without touching KV bytes.
+    std::map<std::pair<uint32_t, uint32_t>, Buffers::CurrentSlotHandles> pending;
+    for (const auto& shape_position : schedule) {
+      const uint32_t row_count = shape_position.first;
+      const uint32_t position = shape_position.second;
+      Graph& graph = *session.graphs.at("fused:" + std::to_string(row_count));
+      auto& handles = pending[shape_position];
+      handles.resize(buffer->num_layers);
+      const TqKvPlaneDescriptor* planes[] = {&session.layout.packed_k,
+          &session.layout.packed_v, &session.layout.k_metadata, &session.layout.v_metadata};
+      for (uint32_t layer = 0; layer < buffer->num_layers; ++layer) {
+        for (uint32_t output = 0; output < 32; ++output) {
+          const auto& plane = *planes[output / 8];
+          uint64_t offset = plane.offset, delta = 0, bytes = 0, end = 0;
+          if (!checked_mul(layer, plane.layer_stride, &delta) ||
+              !checked_add(offset, delta, &offset) ||
+              !checked_mul(output % 8, plane.head_stride, &delta) ||
+              !checked_add(offset, delta, &offset) ||
+              !checked_mul(position, plane.token_bytes, &delta) ||
+              !checked_add(offset, delta, &offset) ||
+              !checked_mul(row_count, plane.token_bytes, &bytes) ||
+              !checked_add(offset, bytes, &end) || end > session.layout.allocation_bytes) {
+            write_error(error_message, error_message_bytes, "fused current slot exceeds allocation");
+            return TQ_STATUS_INVALID_ARGUMENT;
+          }
+          std::string error;
+          if (!session.register_region(graph.context, session.allocation_fd,
+                  session.layout.allocation_bytes, offset, graph.info->outputTensors[output],
+                  &handles[layer][output], &error)) {
+            write_error(error_message, error_message_bytes, error);
+            return TQ_STATUS_EXECUTION_ERROR;
+          }
+        }
+      }
+    }
+    for (auto& entry : pending) {
+      session.graphs.at("fused:" + std::to_string(entry.first.first))->buffers.current_slots.emplace(
+          entry.first.second, std::move(entry.second));
+    }
+    session.fused_slots_ready = true;
+    return TQ_STATUS_OK;
+  } catch (const std::exception& error) {
+    write_error(error_message, error_message_bytes, error.what());
+    return TQ_STATUS_EXECUTION_ERROR;
+  } catch (...) {
+    write_error(error_message, error_message_bytes, "unknown fused slot prepare failure");
+    return TQ_STATUS_EXECUTION_ERROR;
+  }
+}
+
 extern "C" uint32_t tq_decode_attention_htp(
     const TqDecodeAttentionInvocation* invocation) {
   if (invocation == nullptr) return TQ_STATUS_INVALID_ARGUMENT;
@@ -1959,6 +2075,11 @@ extern "C" uint32_t tq_encode_append_attention_htp(
     if (!graph.fused || !graph.tq4) {
       return reject_both("prepared graph is not fused TQ4");
     }
+    const auto slot = buffers.current_slots.find(append->position);
+    if (!session.fused_slots_ready || slot == buffers.current_slots.end() ||
+        append->layer >= slot->second.size()) {
+      return reject_both("fused position has no prepared current-slot handles");
+    }
     const uint32_t actual_layer = append->layer;
     if (actual_layer >= buffers.packed_k_layer_handles.size() ||
         actual_layer >= buffers.packed_v_layer_handles.size() ||
@@ -2063,24 +2184,22 @@ extern "C" uint32_t tq_encode_append_attention_htp(
     tensor_set_handle(&inputs[0], buffers.query_handle.get());
     tensor_set_handle(&inputs[1], buffers.key_handle.get());
     tensor_set_handle(&inputs[2], buffers.value_handle.get());
+    tensor_set_handle(&inputs[3], buffers.packed_k_layer_handles[actual_layer].get());
+    tensor_set_handle(&inputs[4], buffers.packed_v_layer_handles[actual_layer].get());
+    tensor_set_handle(&inputs[5], buffers.k_metadata_layer_handles[actual_layer].get());
+    tensor_set_handle(&inputs[6], buffers.v_metadata_layer_handles[actual_layer].get());
     for (uint32_t index = 0; index < kTq4TransformCount; ++index) {
-      tensor_set_handle(&inputs[3 + index],
+      tensor_set_handle(&inputs[7 + index],
                         buffers.transform_handles[index].get());
     }
-    for (uint32_t index = 0; index < 4; ++index) {
-      tensor_set_handle(&inputs[9 + index], buffers.scalar_handles[index].get());
+    for (uint32_t index = 0; index < 3; ++index) {
+      tensor_set_handle(&inputs[13 + index], buffers.scalar_handles[index].get());
     }
     std::vector<Qnn_Tensor_t> outputs(
         info.outputTensors, info.outputTensors + info.numOutputTensors);
-    tensor_set_handle(&outputs[0],
-                      buffers.packed_k_layer_handles[actual_layer].get());
-    tensor_set_handle(&outputs[1],
-                      buffers.packed_v_layer_handles[actual_layer].get());
-    tensor_set_handle(&outputs[2],
-                      buffers.k_metadata_layer_handles[actual_layer].get());
-    tensor_set_handle(&outputs[3],
-                      buffers.v_metadata_layer_handles[actual_layer].get());
-    tensor_set_handle(&outputs[4], buffers.output_handle.get());
+    for (uint32_t index = 0; index < 32; ++index)
+      tensor_set_handle(&outputs[index], slot->second[actual_layer][index].get());
+    tensor_set_handle(&outputs[32], buffers.output_handle.get());
 
     const PerfClock::time_point execute_started = PerfClock::now();
     const Qnn_ErrorHandle_t status = session.qnn.graphExecute(

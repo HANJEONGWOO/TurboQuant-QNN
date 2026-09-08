@@ -47,6 +47,8 @@
 #include "System/QnnSystemInterface.h"
 #include "../tq_decoder_resident_api.h"
 #include "../tq_decoder_layer_api.h"
+#include "../tq_kv_append_slots_api.h"
+#include "../tq_encode_append_attention_slots.h"
 #include "../turboquant_custom_op_api.h"
 
 namespace {
@@ -3310,9 +3312,12 @@ class QnnRuntime {
       fail("resident graphExecute failed for " + spec.name + ": " +
            qnn_error(status));
     }
+    // Resident chunk/PPL runs deliberately keep --performance disabled to
+    // retain correctness outputs. Their QNN timings must still include every
+    // native FC, not just the separately instrumented custom-op adapters.
     const uint64_t execute_ns =
-        performance_ ? elapsed_ns(started, finished, spec.prefix + " resident execute") : 0;
-    if (performance_) {
+        elapsed_ns(started, finished, spec.prefix + " resident execute");
+    {
       QnnGroupPerformance* const group = performance_group(operation);
       group->calls = checked_add_u64(group->calls, UINT64_C(1),
                                      "resident QNN group calls");
@@ -4400,7 +4405,29 @@ class FullModelRunner {
     const bool head_attention =
         options_.decoder_execution_plan.size() >= 5 &&
         options_.decoder_execution_plan.compare(
-            options_.decoder_execution_plan.size() - 5, 5, "-head") == 0;
+              options_.decoder_execution_plan.size() - 5, 5, "-head") == 0;
+#if defined(TQ_WITH_HTP_APPEND) || defined(TQ_WITH_HTP_ATTENTION)
+    // Register only positions that this run can issue. Preparing every possible
+    // M=1 position in a large-capacity cache would waste millions of handles.
+    std::vector<uint32_t> slot_rows;
+    std::vector<uint32_t> slot_positions;
+    auto prepare_slot = [&](size_t rows, size_t position) {
+      if (rows == 0 || rows > std::numeric_limits<uint32_t>::max() ||
+          position > std::numeric_limits<uint32_t>::max())
+        fail("KV output-slot schedule exceeds the adapter ABI");
+      slot_rows.push_back(static_cast<uint32_t>(rows));
+      slot_positions.push_back(static_cast<uint32_t>(position));
+    };
+    if (chunk_ppl_mode()) {
+      const size_t scheduled_tokens = chunk_canary_mode() ? config_.chunk_size : input_ids_.size();
+      for (size_t position = 0; position < scheduled_tokens; position += config_.chunk_size)
+        prepare_slot(config_.chunk_size, position);
+    } else {
+      prepare_slot(config_.prefill_tokens, 0);
+      for (size_t decode = 0; decode < decode_steps_; ++decode)
+        prepare_slot(1, config_.prefill_tokens + decode);
+    }
+#endif
     std::cout << "TQ_EXECUTION_PLAN name="
               << options_.decoder_execution_plan
               << " kv_encode_granularity=" << (layer_append ? "layer" : "head")
@@ -4589,6 +4616,14 @@ class FullModelRunner {
                   << prepare_buffer.allocation_identity << " pid=" << getpid()
                   << '\n';
       }
+      if (layer_append && !fused_ea_attention) {
+        std::array<char, 512> slot_error{};
+        if (tq_kv_append_htp_prepare_layer_slots(
+                &prepare_buffer, slot_rows.data(), slot_positions.data(),
+                static_cast<uint32_t>(slot_rows.size()), slot_error.data(),
+                slot_error.size()) != TQ_STATUS_OK)
+          fail("HTP layer append output-slot preparation failed: " + std::string(slot_error.data()));
+      }
 #ifdef TQ_WITH_HTP_ATTENTION
       if (options_.attention_backend == "htp") {
         // Append now owns a fully prepared custom-op backend registered with
@@ -4753,6 +4788,14 @@ class FullModelRunner {
       if (prepare_status != TQ_STATUS_OK) {
         fail("HTP attention adapter preparation failed: " +
              std::string(prepare_error.data()));
+      }
+      if (fused_ea_attention && !decoder_layer_mode()) {
+        std::array<char, 512> slot_error{};
+        if (tq_encode_append_attention_htp_prepare_slots(
+                &prepare_buffer, slot_rows.data(), slot_positions.data(),
+                static_cast<uint32_t>(slot_rows.size()), slot_error.data(),
+                slot_error.size()) != TQ_STATUS_OK)
+          fail("HTP fused attention output-slot preparation failed: " + std::string(slot_error.data()));
       }
       for (const uint32_t rows : prepare_rows) {
         std::cout << "ATTENTION_ADAPTER_PREPARED backend=htp encoding="
@@ -5120,6 +5163,10 @@ class FullModelRunner {
           adapter_executes != expected_executes_htp || adapter_staging != 0 ||
           adapter_rejected != 0 || adapter_sessions != 1) {
         fail("HTP KV append adapter counters do not match the executed schedule");
+      }
+      if (layer_append && !fused_ea_attention && adapter_calls != 0 &&
+          (adapter_persistent_regs == 0 || adapter_transient_regs != 0)) {
+        fail("HTP layer append requires persistent output slots and zero transient registrations");
       }
       uint64_t adapter_execute_ns = 0, adapter_input_copy_ns = 0;
       uint64_t adapter_append_total_ns = 0;
@@ -5792,6 +5839,36 @@ class FullModelRunner {
     const uint64_t qnn_before = runtime->resident_execute_count();
     TqDecoderLayerCounters layer_before{};
     if (decoder_layer_mode()) tq_decoder_layer_htp_counters(&layer_before);
+    struct QnnTimingSnapshot {
+      QnnPerformance linear;
+      TqDecoderResidentCounters glue{};
+      TqDecoderLayerCounters integrated{};
+      uint64_t glue_ns = 0;
+      uint64_t append_ns = 0;
+      uint64_t attention_ns = 0;
+      uint64_t append_calls = 0;
+      uint64_t attention_calls = 0;
+    };
+    auto qnn_timing_snapshot = [&]() {
+      QnnTimingSnapshot snapshot;
+      snapshot.linear = runtime->performance_stats();
+      tq_decoder_resident_htp_counters(&snapshot.glue);
+      tq_decoder_resident_htp_timings(&snapshot.glue_ns);
+      tq_kv_append_htp_timings(&snapshot.append_ns, nullptr, nullptr);
+      tq_kv_append_htp_counters(
+          nullptr, &snapshot.append_calls, nullptr, nullptr,
+          nullptr, nullptr, nullptr, nullptr);
+      tq_decode_attention_htp_timings(
+          &snapshot.attention_ns, nullptr, nullptr, nullptr, nullptr, nullptr);
+      tq_decode_attention_htp_counters(
+          nullptr, &snapshot.attention_calls, nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, nullptr, nullptr);
+      if (decoder_layer_mode())
+        tq_decoder_layer_htp_counters(&snapshot.integrated);
+      return snapshot;
+    };
+    const QnnTimingSnapshot timing_before = qnn_timing_snapshot();
+    uint64_t cpu_shadow_ns = 0;
     const PerformanceTimePoint step_started = PerformanceClock::now();
     auto dump_tensor = [&](size_t layer, const char* name,
                            const TqDecoderResidentTensor& tensor) {
@@ -5942,6 +6019,7 @@ class FullModelRunner {
       }
 
       if (should_run_attention_shadow(sequence_length)) {
+        const PerformanceTimePoint shadow_started = PerformanceClock::now();
         ++attention_shadow_expected_calls_;
         record_attention_shadow_sequence(sequence_length);
         std::vector<float> shadow_context(
@@ -5990,6 +6068,11 @@ class FullModelRunner {
                 kAttentionShadowMaxNormalizedMaxAbs) {
           fail("resident HTP attention differs from its CPU shadow");
         }
+        cpu_shadow_ns = checked_add_u64(
+            cpu_shadow_ns,
+            elapsed_ns(shadow_started, PerformanceClock::now(),
+                       "resident CPU attention shadow"),
+            "resident total CPU shadow time");
       }
 
       tq_commit_application_buffer(kv_buffer, layer, sequence_length,
@@ -6117,8 +6200,11 @@ class FullModelRunner {
            std::string(decoder_error.data()));
     }
     runtime->execute_resident(lm_graph, step, "lm_head", "lm_head");
+    const PerformanceTimePoint recover_started = PerformanceClock::now();
     std::vector<float> logits = runtime->recover_resident_fp16(workspace.logits);
     const int32_t argmax = last_row_argmax(logits, rows);
+    const uint64_t logits_recover_ns = elapsed_ns(
+        recover_started, PerformanceClock::now(), "resident logits recovery and argmax");
     const uint64_t expected_resident =
         decoder_layer_mode() ? UINT64_C(1) :
         checked_mul_u64(config_.layers, kLinearsPerLayer,
@@ -6128,6 +6214,76 @@ class FullModelRunner {
     }
     const uint64_t duration_ns = elapsed_ns(
         step_started, PerformanceClock::now(), "resident decoder step");
+    const QnnTimingSnapshot timing_after = qnn_timing_snapshot();
+    const QnnPerformance linear_timing = performance_delta(
+        timing_after.linear, timing_before.linear);
+    // Every component is measured immediately around graphExecute, and these
+    // calls are synchronous/non-overlapping. Fused EA belongs only to the
+    // attention column; decoder-layer belongs only to integrated, so neither
+    // is double-counted. LM head and final norm are included for EVERY plan.
+    const std::array<const char*, 7> timing_names = {
+        "projection", "mlp", "lm_head", "glue", "append", "attention", "integrated"};
+    const std::array<uint64_t, 7> execute_times = {
+        linear_timing.projection.execute_ns,
+        linear_timing.mlp.execute_ns,
+        linear_timing.lm_head.execute_ns,
+        checked_difference_u64(timing_after.glue_ns, timing_before.glue_ns,
+                               "resident glue execute time"),
+        checked_difference_u64(timing_after.append_ns, timing_before.append_ns,
+                               "resident append execute time"),
+        checked_difference_u64(timing_after.attention_ns, timing_before.attention_ns,
+                               "resident attention execute time"),
+        checked_difference_u64(timing_after.integrated.graph_execute_ns,
+                               timing_before.integrated.graph_execute_ns,
+                               "resident integrated execute time")};
+    const std::array<uint64_t, 7> execute_calls = {
+        linear_timing.projection.calls,
+        linear_timing.mlp.calls,
+        linear_timing.lm_head.calls,
+        checked_difference_u64(timing_after.glue.graph_executes,
+                               timing_before.glue.graph_executes,
+                               "resident glue execute count"),
+        checked_difference_u64(timing_after.append_calls, timing_before.append_calls,
+                               "resident append execute count"),
+        checked_difference_u64(timing_after.attention_calls, timing_before.attention_calls,
+                               "resident attention execute count"),
+        checked_difference_u64(timing_after.integrated.graph_executes,
+                               timing_before.integrated.graph_executes,
+                               "resident integrated execute count")};
+    const bool fused_ea =
+        options_.decoder_execution_plan == "layer-fused" || decoder_layer_mode();
+    const bool layer_append =
+        options_.decoder_execution_plan.rfind("layer-", 0) == 0;
+    const bool head_attention =
+        options_.decoder_execution_plan == "head-head" ||
+        options_.decoder_execution_plan == "layer-head";
+    const std::array<uint64_t, 7> expected_execute_calls = {
+        decoder_layer_mode() ? 0 : config_.layers * UINT64_C(4),
+        decoder_layer_mode() ? 0 : config_.layers * UINT64_C(3),
+        UINT64_C(1),
+        decoder_layer_mode() ? UINT64_C(1) : config_.layers * UINT64_C(8) + 1,
+        fused_ea ? 0 : config_.layers *
+            (layer_append ? UINT64_C(1) : config_.kv_heads * UINT64_C(2)),
+        decoder_layer_mode() ? 0 : config_.layers *
+            (head_attention ? static_cast<uint64_t>(config_.query_heads) : UINT64_C(1)),
+        decoder_layer_mode() ? static_cast<uint64_t>(config_.layers) : 0};
+    uint64_t total_execute_ns = 0;
+    uint64_t total_execute_calls = 0;
+    for (size_t index = 0; index < timing_names.size(); ++index) {
+      if (execute_calls[index] != expected_execute_calls[index])
+        fail(std::string("resident QNN timing schedule mismatch: ") + timing_names[index]);
+      if ((execute_calls[index] == 0) != (execute_times[index] == 0))
+        fail(std::string("resident QNN timing/count mismatch: ") + timing_names[index]);
+      total_execute_ns = checked_add_u64(
+          total_execute_ns, execute_times[index], "resident total QNN execute time");
+      total_execute_calls = checked_add_u64(
+          total_execute_calls, execute_calls[index], "resident total QNN execute count");
+    }
+    const uint64_t outside_qnn_ns = checked_difference_u64(
+        duration_ns, total_execute_ns, "resident step outside QNN execute");
+    if (checked_add_u64(cpu_shadow_ns, logits_recover_ns,
+                        "resident measured host work") > outside_qnn_ns)
+      fail("resident host timers overlap QNN execute time");
     const std::string relative = output_dir_relative_ + "/" + step +
                                  "_logits.f32";
     write_f32(plan_.root() + "/" + relative, logits);
@@ -6150,6 +6306,21 @@ class FullModelRunner {
               << (decoder_layer_mode() ? UINT64_C(1) : config_.layers * UINT64_C(8) + UINT64_C(1))
               << " hidden_host_roundtrips=0 cpu_elementwise_fallbacks=0 pid="
               << getpid() << '\n';
+    std::cout << "DECODER_QNN_TIMING step=" << step << " rows=" << rows;
+    for (size_t index = 0; index < timing_names.size(); ++index) {
+      std::cout << ' ' << timing_names[index] << "_ns=" << execute_times[index]
+                << ' ' << timing_names[index] << "_calls=" << execute_calls[index];
+    }
+    std::cout << " total_ns=" << total_execute_ns
+              << " calls=" << total_execute_calls
+              << " scope=full_step_including_final_norm_lm_head"
+              << " timer=host_graph_execute_wall pid=" << getpid() << '\n';
+    std::cout << "DECODER_HOST_TIMING step=" << step
+              << " outside_qnn_ns=" << outside_qnn_ns
+              << " cpu_shadow_ns=" << cpu_shadow_ns
+              << " logits_recover_argmax_ns=" << logits_recover_ns
+              << " diagnostic_dump_enabled=" << (options_.dump_intermediates ? 1 : 0)
+              << " scope=within_decoder_step pid=" << getpid() << '\n';
     if (decoder_layer_mode()) {
       TqDecoderLayerCounters after{};
       tq_decoder_layer_htp_counters(&after);

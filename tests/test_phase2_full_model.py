@@ -212,7 +212,9 @@ def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path:
     expected_files = (
         "device/runtime/turboquant_full_model.cpp",
         "device/tq_kv_append_htp.cpp",
+        "device/tq_kv_append_slots_api.h",
         "device/tq_decode_attention_htp.cpp",
+        "device/tq_encode_append_attention_slots.h",
         "device/tq_decoder_resident_htp.cpp",
         "device/tq_decoder_resident_api.h",
         "device/tq_decoder_layer_htp.cpp",
@@ -2007,6 +2009,42 @@ def test_decoder_layer_event_schedule_counts_only_one_layer_graph_and_lm():
     assert result["kv_commits"] == 28
     with pytest.raises(RuntimeError, match="order differs"):
         verify_device_log(manifest, log.replace("op=decoder_layer", "op=q_proj", 1), **kwargs)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_device_log_accepts_exact_decoder_host_timing_token(newline):
+    manifest = _chunk_manifest()
+    log = _chunk_device_log(manifest) + "\n" + (
+        "DECODER_HOST_TIMING step=chunk_000 outside_qnn_ns=100 "
+        "cpu_shadow_ns=0 logits_recover_argmax_ns=20 diagnostic_dump_enabled=0 "
+        "scope=within_decoder_step pid=7654"
+    )
+    report = verify_device_log(
+        manifest, log.replace("\n", newline), expected_kv_mode="fp16",
+        expected_output_dir="outputs_fp16",
+    )
+    assert report["kv_commits"] == 224
+
+
+@pytest.mark.parametrize("marker", [
+    "HOST_FALLBACK",
+    "UNKNOWN_HOST_TIMING step=chunk_000",
+    "prefix DECODER_HOST_TIMING step=chunk_000",
+    " DECODER_HOST_TIMING step=chunk_000",
+    "DECODER_HOST_TIMING",
+    "DECODER_HOST_TIMING\tstep=chunk_000",
+    "DECODER_HOST_TIMING step=chunk_000 reason=HOST_FALLBACK",
+    "DECODER_HOST_TIMING HOST_FALLBACK",
+    "DECODER_HOST_TIMING DECODER_HOST_TIMING step=chunk_000",
+    "DECODER_HOST_TIMING step=chunk_000\nembedded_HOST_UNKNOWN",
+])
+def test_device_log_timing_allowlist_cannot_hide_host_fallbacks(marker):
+    manifest = _chunk_manifest()
+    with pytest.raises(RuntimeError, match="forbidden HOST_"):
+        verify_device_log(
+            manifest, _chunk_device_log(manifest) + "\n" + marker,
+            expected_kv_mode="fp16", expected_output_dir="outputs_fp16",
+        )
 
 
 def test_chunk_device_log_markers_are_fail_closed_and_policy_bound():

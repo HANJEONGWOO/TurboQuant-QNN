@@ -145,6 +145,10 @@ uint32_t tq_decoder_resident_htp_final_norm(
     uint32_t rows, char* error_message, uint64_t error_message_bytes);
 
 void tq_decoder_resident_htp_counters(TqDecoderResidentCounters* counters);
+// Cumulative host wall time spent inside glue graphExecute calls, including
+// final RMSNorm. Kept outside the frozen counters struct; reset_counters also
+// resets this measurement. This is not a DSP-only kernel timer.
+void tq_decoder_resident_htp_timings(uint64_t* graph_execute_ns);
 void tq_decoder_resident_htp_reset_counters(void);
 void tq_decoder_resident_htp_shutdown(void);
 

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdarg>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -19,6 +21,14 @@
 namespace {
 using Alloc = void* (*)(int, uint32_t, int);
 using Free = void (*)(void*);
+
+void diagnostic_log(const char* format, QnnLog_Level_t level,
+                    uint64_t timestamp, va_list arguments) {
+  std::fprintf(stderr, "QNN_DIAGNOSTIC level=%u timestamp=%llu ",
+               static_cast<unsigned>(level), static_cast<unsigned long long>(timestamp));
+  std::vfprintf(stderr, format, arguments);
+  std::fputc('\n', stderr);
+}
 
 void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
@@ -48,11 +58,13 @@ struct Runtime {
   const QnnInterface_t* provider = nullptr;
   Qnn_BackendHandle_t backend = nullptr;
   Qnn_DeviceHandle_t device = nullptr;
+  Qnn_LogHandle_t log = nullptr;
   Alloc alloc = nullptr;
   Free free_buffer = nullptr;
   ~Runtime() {
     if (device != nullptr) (void)qnn.deviceFree(device);
     if (backend != nullptr) (void)qnn.backendFree(backend);
+    if (log != nullptr) (void)qnn.logFree(log);
     if (rpc_library != nullptr) dlclose(rpc_library);
     if (library != nullptr) dlclose(library);
   }
@@ -75,7 +87,11 @@ struct Runtime {
     }
     require(provider != nullptr, "no compatible QNN provider");
     qnn = provider->QNN_INTERFACE_VER_NAME;
-    check(qnn.backendCreate(nullptr, nullptr, &backend), "backendCreate");
+    if (const char* enabled = std::getenv("TQ_DECODER_LAYER_LOG")) {
+      require(std::strcmp(enabled, "1") == 0, "TQ_DECODER_LAYER_LOG must be 1 or unset");
+      check(qnn.logCreate(diagnostic_log, QNN_LOG_LEVEL_DEBUG, &log), "logCreate");
+    }
+    check(qnn.backendCreate(log, nullptr, &backend), "backendCreate");
     check(qnn.backendRegisterOpPackage(backend, args.at("arm").c_str(),
                                        "exampleInterfaceProvider", "CPU"),
           "register ARM package");

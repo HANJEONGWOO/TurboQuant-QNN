@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 import numpy as np
+
+from turboquant_qnn.runtime.decoder_timing import parse_decoder_timings
 import torch
 
 from turboquant_qnn.hf_cache import TurboQuantCache, cache_policy
@@ -2975,6 +2977,17 @@ def _parse_kv_append_backend_summary(
         for key, value in expected.items()
         if summary[key] != value
     }
+    if backend == "htp" and layer_append and not fused and appends > 0:
+        # Layer append registers the explicit current-slot schedule before
+        # execution. Head append still uses its historical transient handles.
+        if summary["adapter_transient_mem_registrations"] != 0:
+            mismatched["adapter_transient_mem_registrations"] = (
+                summary["adapter_transient_mem_registrations"], 0
+            )
+        if summary["adapter_persistent_mem_registrations"] <= 0:
+            mismatched["adapter_persistent_mem_registrations"] = (
+                summary["adapter_persistent_mem_registrations"], "positive"
+            )
     if summary["cpu_attention_calls"] + summary["htp_attention_calls"] != appends:
         mismatched["total_attention_calls"] = (
             summary["cpu_attention_calls"] + summary["htp_attention_calls"],
@@ -3905,6 +3918,14 @@ def run_device(args: argparse.Namespace) -> None:
         execution_plan=decoder_execution_plan,
         capacity=int(decoder_layer_receipt["capacity"]) if decoder_layer_receipt else None,
     )
+    decoder_timings = parse_decoder_timings(
+        log, plan=decoder_execution_plan,
+        layers=int(manifest["model"]["num_hidden_layers"]),
+        kv_heads=int(manifest["model"]["num_key_value_heads"]),
+        query_heads=int(manifest["model"]["num_attention_heads"]),
+        pid=int(execution["pid"]),
+        steps=int(execution["kv_commits"]) // int(manifest["model"]["num_hidden_layers"]),
+    ) if decoder_backend == "htp" else None
     attention_numerics = _parse_attention_numerics(
         log,
         expected_backend=attention_backend,
@@ -3943,6 +3964,7 @@ def run_device(args: argparse.Namespace) -> None:
         "attention_backend": attention_summary,
         "decoder_backend": decoder_summary,
         "decoder_layer": decoder_layer_summary,
+        "decoder_timings": decoder_timings,
         "decoder_execution_plan": execution_plan_evidence,
         "attention_numerics": attention_numerics,
         "attention_shadow": attention_shadow,

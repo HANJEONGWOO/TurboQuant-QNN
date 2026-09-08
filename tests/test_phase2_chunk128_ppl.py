@@ -575,12 +575,22 @@ def _device_evidence(
         )
         append_per_call = 0 if fused else 1 if layer_encode else 16
         attention_per_call = 0 if integrated else query_heads if head_attention else 1
+        prepared_layer_slots = layer_encode and not fused
+        # One row graph's persistent inputs plus the full execution schedule's
+        # current outputs: 32 slots/call for TQ4, 16 for FP16. Head append still
+        # registers each K/V head transiently; fused plans do not execute it.
+        layer_input_handles = 9 if policy == "tq4-lm-wht" else 3
+        layer_output_handles = 32 if policy == "tq4-lm-wht" else 16
         append_summary.update(
             htp_append_calls=commits, htp_attention_calls=commits,
             adapter_graph_executes=commits * append_per_call,
             adapter_input_copies=0 if integrated else commits,
             adapter_input_copy_bytes=0 if integrated else 1024,
-            adapter_transient_mem_registrations=0 if integrated else commits,
+            adapter_persistent_mem_registrations=(
+                layer_input_handles + commits * layer_output_handles
+                if prepared_layer_slots else append_summary["adapter_persistent_mem_registrations"]
+            ),
+            adapter_transient_mem_registrations=0 if layer_encode or fused else commits * 16,
             granularity="fused" if fused else "layer" if layer_encode else "head",
             executes_per_logical_call=append_per_call,
         )
@@ -746,6 +756,9 @@ def test_full_ppl_evidence_binds_selected_execution_plan(tmp_path, monkeypatch, 
     assert verified["kv_commits"] == 8 * layers
     assert forwarded[0]["execution_plan"] == plan
     assert forwarded[0]["expected_output_dir"].endswith(".plan_" + plan.replace("-", "_"))
+    if plan in ("layer-head", "layer-layer"):
+        assert metrics["kv_append_backend"]["adapter_persistent_mem_registrations"] == 9 + 8 * layers * 32
+        assert metrics["kv_append_backend"]["adapter_transient_mem_registrations"] == 0
     if plan == "decoder-layer":
         assert verified["htp_calls"] == 8 * (layers + 1)
         assert metrics["decoder_layer"]["graph_executes"] == 8 * layers
