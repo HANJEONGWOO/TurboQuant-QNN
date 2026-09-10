@@ -50,8 +50,11 @@
 #include "../tq_kv_append_slots_api.h"
 #include "../tq_encode_append_attention_slots.h"
 #include "../turboquant_custom_op_api.h"
+#include "benchmark_metrics.h"
 
 namespace {
+
+std::unique_ptr<tqbench::Metrics> benchmark_metrics;
 
 constexpr std::array<char, 8> kCacheMagic = {'T', 'Q', 'K', 'V', 'D', 'V', '2', '\0'};
 constexpr std::array<char, 8> kFp16CacheMagic = {'F', '1', '6', 'K', 'V', 'D', '1', '\0'};
@@ -4202,6 +4205,13 @@ class FullModelRunner {
       : main_started_(main_started), plan_(plan_path), config_(read_model_config(plan_)),
         backend_path_(backend_path), system_path_(system_path),
         options_(std::move(options)) {
+    if (const char* value = std::getenv("TQ_BENCHMARK_REPLAYS"))
+      benchmark_replays_ = parse_size_option(value, "TQ_BENCHMARK_REPLAYS");
+    if (benchmark_replays_ > 100 || (benchmark_replays_ != 0 &&
+        (!benchmark_metrics || !chunk_ppl_mode() || options_.decoder_backend != "htp" ||
+         options_.dump_intermediates || !options_.attention_shadow_sequences.empty() ||
+         options_.chunk_limit_overridden)))
+      fail("benchmark replays require instrumented full chunk128 HTP execution without diagnostics");
     decode_steps_ = options_.decode_steps_overridden ? options_.decode_steps
                                                      : config_.decode_steps;
     decode_attention_kernel_ =
@@ -4962,6 +4972,20 @@ class FullModelRunner {
               << '\n';
 
     uint64_t ttft_ns = 0;
+    if (benchmark_metrics) {
+      uint64_t workspace_bytes = 0;
+#ifdef TQ_WITH_HTP_DECODER
+      for (const auto& item : resident_workspaces_)
+        workspace_bytes += item.second.allocation_bytes;
+#endif
+      std::cout << "BENCH_ALLOCATION kv_bytes=" << cache->bytes()
+                << " workspace_bytes=" << workspace_bytes
+                << " coverage=application_kv_and_decoder_workspace_subset"
+                << " additive_to_rss=0 pid=" << getpid() << '\n';
+      std::cout << "BENCH_PREP_COPY available=0 reason=adapter_setup_copies_not_instrumented"
+                << " pid=" << getpid() << '\n';
+      benchmark_metrics->phase("inference");
+    }
     uint64_t decode_total_ns = 0;
     size_t final_tokens = 0;
     size_t expected_executes = 0;
@@ -5114,6 +5138,7 @@ class FullModelRunner {
     }
 
     const PerformanceTimePoint flush_started = PerformanceClock::now();
+    if (benchmark_metrics) benchmark_metrics->phase("postrun");
     cache->flush();
     if (cache->backing() == KvBacking::kRpcmem) {
       // Post-run verification snapshot: written once after execution, clearly
@@ -5602,6 +5627,58 @@ class FullModelRunner {
                 << " output_high=" << saturation.output_high
                 << " pid=" << getpid() << '\n';
     }
+    if (benchmark_replays_ != 0) {
+      if (cache->backing() != KvBacking::kRpcmem)
+        fail("benchmark replay must not reset a file-backed KV cache");
+      benchmark_metrics->phase("sustained");
+      const auto sustained_started = PerformanceClock::now();
+      std::cout << "BENCH_SUSTAINED_BEGIN repeats=" << benchmark_replays_
+                << " chunks=8 rows=128 context_reprepare=0 kv_reset=full_payload_and_sequence"
+                << " baseline_outputs_preserved=1 pid=" << getpid() << '\n';
+      for (size_t repeat = 0; repeat < benchmark_replays_; ++repeat) {
+        const auto cycle_started = PerformanceClock::now();
+        auto buffer = cache->buffer_descriptor();
+        validate_tq_kv_buffer_descriptor(buffer);
+        const auto reset_started = PerformanceClock::now();
+        std::memset(static_cast<uint8_t*>(buffer.allocation_base) + kCacheHeaderBytes,
+                    0, cache->bytes() - kCacheHeaderBytes);
+        const uint64_t reset_ns = elapsed_ns(reset_started, PerformanceClock::now(), "replay reset");
+        for (size_t layer = 0; layer < config_.layers; ++layer)
+          if (cache->sequence(layer) != 0) fail("benchmark KV reset failed");
+        sustained_active_ = true;
+        uint64_t decoder_ns = 0;
+        for (size_t chunk = 0; chunk < kChunkPplSteps; ++chunk) {
+          const size_t position = chunk * config_.chunk_size;
+          const auto begin = input_ids_.begin() + static_cast<std::ptrdiff_t>(position);
+          const std::vector<int32_t> tokens(begin, begin + static_cast<std::ptrdiff_t>(config_.chunk_size));
+          std::ostringstream capture;
+          auto* original = std::cout.rdbuf(capture.rdbuf());
+          try {
+            const auto result = run_step(&runtime, cache.get(), "chunk_" + three_digits(chunk),
+                                         tokens, position, prefill_graphs_, prefill_lm_);
+            decoder_ns += result.duration_ns;
+          } catch (...) { std::cout.rdbuf(original); throw; }
+          std::cout.rdbuf(original);
+          std::istringstream lines(capture.str());
+          std::string line;
+          while (std::getline(lines, line))
+            std::cout << "BENCH_REPLAY_LOG iteration=" << repeat << ' ' << line << '\n';
+        }
+        sustained_active_ = false;
+        for (size_t layer = 0; layer < config_.layers; ++layer)
+          if (cache->sequence(layer) != config_.input_tokens)
+            fail("benchmark replay has incomplete KV sequence");
+        std::cout << "BENCH_SUSTAINED_CYCLE iteration=" << repeat
+                  << " decoder_ns=" << decoder_ns << " reset_ns=" << reset_ns
+                  << " reset_bytes=" << cache->bytes() - kCacheHeaderBytes
+                  << " wall_ns=" << elapsed_ns(cycle_started, PerformanceClock::now(), "replay cycle")
+                  << " context_reprepare=0 pid=" << getpid() << '\n';
+      }
+      std::cout << "BENCH_SUSTAINED_END repeats=" << benchmark_replays_
+                << " wall_ns=" << elapsed_ns(sustained_started, PerformanceClock::now(), "sustained")
+                << " pid=" << getpid() << '\n';
+      benchmark_metrics->phase("post_sustained");
+    }
     std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
   }
 
@@ -5611,6 +5688,10 @@ class FullModelRunner {
     int32_t argmax = 0;
     uint64_t duration_ns = 0;
   };
+
+  size_t benchmark_replays_ = 0;
+  bool sustained_active_ = false;
+  std::map<std::string, uint64_t> benchmark_logits_hashes_;
 
   bool chunk_ppl_mode() const {
     return config_.execution_profile == kChunkPplExecutionProfile;
@@ -5886,6 +5967,7 @@ class FullModelRunner {
     };
     const QnnTimingSnapshot timing_before = qnn_timing_snapshot();
     uint64_t cpu_shadow_ns = 0;
+    const tqbench::Cpu cpu_before = benchmark_metrics ? tqbench::cpu() : tqbench::Cpu{};
     const PerformanceTimePoint step_started = PerformanceClock::now();
     auto dump_tensor = [&](size_t layer, const char* name,
                            const TqDecoderResidentTensor& tensor) {
@@ -6233,6 +6315,7 @@ class FullModelRunner {
     }
     const uint64_t duration_ns = elapsed_ns(
         step_started, PerformanceClock::now(), "resident decoder step");
+    const tqbench::Cpu cpu_after = benchmark_metrics ? tqbench::cpu() : tqbench::Cpu{};
     const QnnTimingSnapshot timing_after = qnn_timing_snapshot();
     const QnnPerformance linear_timing = performance_delta(
         timing_after.linear, timing_before.linear);
@@ -6305,7 +6388,25 @@ class FullModelRunner {
       fail("resident host timers overlap QNN execute time");
     const std::string relative = output_dir_relative_ + "/" + step +
                                  "_logits.f32";
-    write_f32(plan_.root() + "/" + relative, logits);
+    if (!sustained_active_) write_f32(plan_.root() + "/" + relative, logits);
+    if (benchmark_metrics) {
+      uint64_t digest = UINT64_C(14695981039346656037);
+      const auto* data = reinterpret_cast<const uint8_t*>(logits.data());
+      for (size_t i = 0; i < logits.size() * sizeof(float); ++i) {
+        digest ^= data[i]; digest *= UINT64_C(1099511628211);
+      }
+      if (!sustained_active_) benchmark_logits_hashes_[step] = digest;
+      else if (benchmark_logits_hashes_.at(step) != digest)
+        fail("sustained replay logits hash differs from baseline");
+      std::cout << "BENCH_CPU step=" << step << " user_ns=" << cpu_after.user_ns - cpu_before.user_ns
+                << " system_ns=" << cpu_after.system_ns - cpu_before.system_ns
+                << " scope=decoder_step pid=" << getpid() << '\n';
+      std::cout << "BENCH_BOUNDARY_COPY step=" << step
+                << " hidden_load_calls=1 hidden_load_bytes=" << embedding.size() * sizeof(float)
+                << " logits_conversion_output_bytes=" << logits.size() * sizeof(float)
+                << " logits_fnv1a64=" << digest << " replay=" << (sustained_active_ ? 1 : 0)
+                << " pid=" << getpid() << '\n';
+    }
     std::cout << "FULL_MODEL_LOGITS step=" << step << " rows=" << rows
               << " vocab=" << config_.vocab_size
               << " finite=1 path=" << relative << " pid=" << getpid() << '\n';
@@ -7187,6 +7288,9 @@ int main(int argc, char** argv) {
   const PerformanceTimePoint main_started = PerformanceClock::now();
   try {
     const CliArgs args = parse_cli(argc, argv);
+    if (const char* sample = std::getenv("TQ_BENCHMARK_SAMPLE_MS"))
+      benchmark_metrics = std::make_unique<tqbench::Metrics>(
+          parse_size_option(sample, "TQ_BENCHMARK_SAMPLE_MS"));
     const std::string plan_path = require_cli(args, "plan");
     const std::string root = parent_directory(plan_path);
     const std::string backend = args.count("backend") != 0
@@ -7213,6 +7317,7 @@ int main(int argc, char** argv) {
     FullModelRunner runner(plan_path, backend, system, read_runner_options(args),
                            main_started);
     runner.run();
+    if (benchmark_metrics) benchmark_metrics->finish();
     return 0;
   } catch (const std::exception& error) {
     usage();

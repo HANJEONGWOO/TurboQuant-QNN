@@ -77,6 +77,7 @@ ACTIVATION_RANGE_GUARD = 2.0
 CALIBRATION_POLICIES = ("fp16", "tq4-lm-wht")
 FULL_MODEL_NATIVE_SOURCE_FILES = (
     "device/runtime/turboquant_full_model.cpp",
+    "device/runtime/benchmark_metrics.h",
     "device/tq_kv_append_htp.cpp",
     "device/tq_kv_append_slots_api.h",
     "device/tq_decode_attention_htp.cpp",
@@ -1950,10 +1951,14 @@ def verify_device_log(
 ) -> dict[str, object]:
     validate_full_model_manifest(manifest)
     lines = log.splitlines()
-    # This exact native timing token is not a fallback. Remove only its
-    # start-of-line spelling, never its payload: HOST_ anywhere else still
-    # invalidates execution evidence, including on the same timing line.
-    if any("HOST_" in line.removeprefix("DECODER_HOST_TIMING ") for line in lines):
+    # This exact native timing token is not a fallback, including inside an
+    # explicitly numbered benchmark replay. Remove only the token/prefix,
+    # never its payload: HOST_ anywhere else still invalidates the evidence.
+    def fallback_payload(line: str) -> str:
+        return re.sub(r"^BENCH_REPLAY_LOG iteration=[0-9]+ DECODER_HOST_TIMING ", "",
+                      line) if line.startswith("BENCH_REPLAY_LOG ") else line.removeprefix("DECODER_HOST_TIMING ")
+
+    if any("HOST_" in fallback_payload(line) for line in lines):
         raise RuntimeError("device log contains a forbidden HOST_ fallback marker")
     pid_lines = [line for line in lines if line.startswith("FULL_MODEL_PID pid=")]
     if len(pid_lines) != 1:

@@ -48,8 +48,17 @@ Encode-and-Append / Attention을 별도 Custom Op로, Fused는 통합 Custom Op�
 `layer-layer`와 `encode-attention`도 유지하며 기본 실행 계획은 변경하지 않습니다.
 지원 범위, DDR 배치 최적화, 정확성 검증 및 동일 범위 시간 측정 방법은
 [Decoder-layer 실행과 최적화](docs/decoder-layer.md)에 정리했습니다.
-세 설정을 같은 runner/package와 시작 온도 조건으로 모두 새로 측정한 표는
-[9월 10일 동일 세션 재측정](docs/decoder-layer.md#september-10-same-session-remeasurement)에 있습니다.
+이전 시간 전용 비교는
+[9월 10일 동일 세션 재측정](docs/decoder-layer.md#september-10-same-session-remeasurement)에 보존했습니다.
+
+실행 시간·프로세스 최대 메모리·지속 성능·PPL·Graph 호출·CPU 사용 시간·명시적
+복사량의 측정 범위와 실행 명령은 [7개 지표 측정 가이드](docs/decoder-benchmark.md)에
+정리했습니다. 지속 구간은 같은 프로세스/context에서 KV를 초기화한 뒤 동일한
+1024토큰을 반복하며, 기존 PPL 결과 파일은 보존합니다.
+완료된 실기기 결과는 [7개 지표 비교표](benchmarks/qwen3-4b-decoder-seven-metrics-20260910.md)와
+[검증 receipt](benchmarks/qwen3-4b-decoder-seven-metrics-20260910.json)에 있습니다.
+이번 단일 실측의 Decoder 시간은 Layer-Layer / Separate / Fused 순으로
+1011.14 / 942.75 / 933.50초이며, 세 구성의 PPL·전체 logits·KV가 일치했습니다.
 
 이 저장소는 정확성을 우선하는 CPU reference 구현부터 시작하여 TurboQuant를
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU

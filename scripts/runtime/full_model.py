@@ -2694,6 +2694,23 @@ def _adb(adb: Path, *arguments: str, capture: bool = False):
     return subprocess.run([str(adb), *arguments], check=True, text=True, capture_output=capture)
 
 
+def _pull_device_file(adb: Path, remote: str, local: Path) -> None:
+    """Windows adb may reject long cache filenames; rename locally under WSL."""
+    target = _windows_path(local) if adb.suffix.lower() == ".exe" else str(local)
+    if adb.suffix.lower() != ".exe" or len(target) < 248:
+        _adb(adb, "pull", remote, target)
+        return
+    parent = local.parent
+    while len(_windows_path(parent)) > 180:
+        parent = parent.parent
+    with tempfile.TemporaryDirectory(prefix=".tq-adb-pull-", dir=parent) as temporary:
+        short = Path(temporary) / "payload.bin"
+        _adb(adb, "pull", remote, _windows_path(short))
+        if not short.is_file():
+            raise RuntimeError("adb did not create the requested cache file")
+        short.replace(local)
+
+
 def _getprop(adb: Path, name: str) -> str:
     completed = _adb(adb, "shell", "getprop", name, capture=True)
     values = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
@@ -3891,12 +3908,7 @@ def run_device(args: argparse.Namespace) -> None:
         )
         _adb(adb, "pull", f"{remote_dir}/{remote_output_dir}/.", output_target)
         cache_path = pulled / remote_cache_name
-        cache_target = (
-            _windows_path(cache_path)
-            if adb.suffix.lower() == ".exe"
-            else str(cache_path)
-        )
-        _adb(adb, "pull", f"{remote_dir}/{remote_cache_name}", cache_target)
+        _pull_device_file(adb, f"{remote_dir}/{remote_cache_name}", cache_path)
         outputs = verify_pulled_outputs(
             manifest,
             pulled,

@@ -211,6 +211,7 @@ def _hash(character: str) -> str:
 def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path: Path):
     expected_files = (
         "device/runtime/turboquant_full_model.cpp",
+        "device/runtime/benchmark_metrics.h",
         "device/tq_kv_append_htp.cpp",
         "device/tq_kv_append_slots_api.h",
         "device/tq_decode_attention_htp.cpp",
@@ -2012,9 +2013,10 @@ def test_decoder_layer_event_schedule_counts_only_one_layer_graph_and_lm():
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
-def test_device_log_accepts_exact_decoder_host_timing_token(newline):
+@pytest.mark.parametrize("prefix", ["", "BENCH_REPLAY_LOG iteration=0 "])
+def test_device_log_accepts_exact_decoder_host_timing_token(newline, prefix):
     manifest = _chunk_manifest()
-    log = _chunk_device_log(manifest) + "\n" + (
+    log = _chunk_device_log(manifest) + "\n" + prefix + (
         "DECODER_HOST_TIMING step=chunk_000 outside_qnn_ns=100 "
         "cpu_shadow_ns=0 logits_recover_argmax_ns=20 diagnostic_dump_enabled=0 "
         "scope=within_decoder_step pid=7654"
@@ -2037,6 +2039,11 @@ def test_device_log_accepts_exact_decoder_host_timing_token(newline):
     "DECODER_HOST_TIMING HOST_FALLBACK",
     "DECODER_HOST_TIMING DECODER_HOST_TIMING step=chunk_000",
     "DECODER_HOST_TIMING step=chunk_000\nembedded_HOST_UNKNOWN",
+    "BENCH_REPLAY_LOG iteration=0 DECODER_HOST_TIMING reason=HOST_FALLBACK",
+    "BENCH_REPLAY_LOG iteration=0 HOST_FALLBACK",
+    "BENCH_REPLAY_LOG iteration=x DECODER_HOST_TIMING step=chunk_000",
+    "BENCH_REPLAY_LOG iteration=0 prefix DECODER_HOST_TIMING step=chunk_000",
+    "BENCH_REPLAY_LOG iteration=0 DECODER_HOST_TIMING DECODER_HOST_TIMING step=chunk_000",
 ])
 def test_device_log_timing_allowlist_cannot_hide_host_fallbacks(marker):
     manifest = _chunk_manifest()

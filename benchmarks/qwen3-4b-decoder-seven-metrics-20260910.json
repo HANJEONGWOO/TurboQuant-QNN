@@ -1,0 +1,3011 @@
+{
+  "schema_version": 1,
+  "settings": {
+    "artifact_dir": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81",
+    "stage_separate": "/mnt/d/TurboQuant-QNN/stages/decoder-seven-metrics-20260910/stage-separate",
+    "stage_fused": "/mnt/d/TurboQuant-QNN/stages/decoder-seven-metrics-20260910/stage-fused",
+    "results_dir": "/mnt/d/TurboQuant-QNN/stages/decoder-seven-metrics-20260910/results",
+    "remote_separate": "/data/local/tmp/tq-decoder-layer-split-20260909",
+    "remote_fused": "/data/local/tmp/tq-decoder-layer-fused-20260909",
+    "backup_remote": "/data/local/tmp/tq-seven-metrics-preserved-20260910",
+    "adb": "/mnt/c/adb/adb.exe",
+    "repetitions": 1,
+    "sustained_repeats": 1,
+    "sample_ms": 1000,
+    "thermal_interval": 10.0,
+    "cooling_timeout": 1800,
+    "max_ap": 35,
+    "max_battery": 32.5,
+    "max_skin": 34,
+    "only_plan": null,
+    "resume": false,
+    "warmup": "no extra warmup; baseline precedes resident replay",
+    "sustained_protocol": "same process and contexts, full KV reset, identical 1024-token workload",
+    "order": [
+      "layer-layer",
+      "decoder-layer-separate-encode-attention",
+      "decoder-layer-fused-encode-attention"
+    ],
+    "created_utc": "2026-09-10T04:40:22.445384+00:00"
+  },
+  "rows": [
+    {
+      "plan": "layer-layer",
+      "repeat": 0,
+      "result_dir": "/mnt/d/TurboQuant-QNN/stages/decoder-seven-metrics-20260910/results/layer-layer-run000",
+      "metrics": {
+        "schema_version": 1,
+        "baseline": {
+          "timing": {
+            "schema_version": 1,
+            "scope": "full_step_including_final_norm_lm_head",
+            "timer": "host_graph_execute_wall",
+            "plan": "layer-layer",
+            "profiled": false,
+            "steps": [
+              {
+                "step": "chunk_000",
+                "rows": 128,
+                "duration_ns": 58353950394,
+                "qnn_execute_ns": 58216815507,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 5500901245,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 7691671256,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 59319010,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34192960922,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1194284535,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 9577678539,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 137134887,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 45504323,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_001",
+                "rows": 128,
+                "duration_ns": 84016745958,
+                "qnn_execute_ns": 83762811471,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 7936360827,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 12264196087,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 106572292,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34449730502,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1214650678,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 27791301085,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 253934487,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 89012604,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_002",
+                "rows": 128,
+                "duration_ns": 101299577669,
+                "qnn_execute_ns": 101075734637,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 7552635302,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 11815067129,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 106410729,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34308271657,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1193241191,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 46100108629,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 223843032,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 88581302,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_003",
+                "rows": 128,
+                "duration_ns": 115841636571,
+                "qnn_execute_ns": 115681622517,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 6600321098,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 9624956246,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 106334166,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34307811605,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1199200673,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 63842998729,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 160014054,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 61682084,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_004",
+                "rows": 128,
+                "duration_ns": 135512180834,
+                "qnn_execute_ns": 135304488125,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 7200600723,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 10671540826,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 106333594,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34424464156,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1195881197,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 81705667629,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 207692709,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 60795938,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_005",
+                "rows": 128,
+                "duration_ns": 154506778274,
+                "qnn_execute_ns": 154278667227,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 7102719378,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 11341020466,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 103679427,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34324614921,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1214117394,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 100192515641,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 228111047,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 92649271,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_006",
+                "rows": 128,
+                "duration_ns": 172196458476,
+                "qnn_execute_ns": 172007368052,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 7372798493,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 11173131187,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 103021198,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34386081905,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1200989219,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 117771346050,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 189090424,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 59247500,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_007",
+                "rows": 128,
+                "duration_ns": 189411535866,
+                "qnn_execute_ns": 189223183627,
+                "qnn_calls": 614,
+                "components": {
+                  "projection": {
+                    "ns": 6849760986,
+                    "calls": 144
+                  },
+                  "mlp": {
+                    "ns": 10353220154,
+                    "calls": 108
+                  },
+                  "lm_head": {
+                    "ns": 91745885,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34386239046,
+                    "calls": 289
+                  },
+                  "append": {
+                    "ns": 1197140104,
+                    "calls": 36
+                  },
+                  "attention": {
+                    "ns": 136345077452,
+                    "calls": 36
+                  },
+                  "integrated": {
+                    "ns": 0,
+                    "calls": 0
+                  }
+                },
+                "outside_qnn_ns": 188352239,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 56880937,
+                "diagnostic_dump_enabled": false
+              }
+            ],
+            "qnn_execute_ns": 1009550691163,
+            "duration_ns": 1011138864042
+          },
+          "cpu_user_ns": 17048206000,
+          "cpu_system_ns": 42089449000,
+          "hidden_load_calls": 8,
+          "hidden_load_bytes": 10485760,
+          "logits_conversion_output_bytes": 622329856,
+          "logits_fnv1a64": [
+            5677231458726134400,
+            5123941621350793470,
+            16669875103594367053,
+            3439197950596050941,
+            13631347241059323484,
+            7631727900202862768,
+            12700391070124041011,
+            2901079790520390481
+          ]
+        },
+        "memory": {
+          "cleanup": {
+            "sampled_peak_rss_kib": 34548,
+            "lifetime_hwm_kib": 5952068,
+            "samples": 1,
+            "interval_ms": 1000
+          },
+          "inference": {
+            "sampled_peak_rss_kib": 5908920,
+            "lifetime_hwm_kib": 5926656,
+            "samples": 1013,
+            "interval_ms": 1000
+          },
+          "post_sustained": {
+            "sampled_peak_rss_kib": 5688276,
+            "lifetime_hwm_kib": 5952068,
+            "samples": 3,
+            "interval_ms": 1000
+          },
+          "postrun": {
+            "sampled_peak_rss_kib": 5623140,
+            "lifetime_hwm_kib": 5926656,
+            "samples": 2,
+            "interval_ms": 1000
+          },
+          "prepare": {
+            "sampled_peak_rss_kib": 848820,
+            "lifetime_hwm_kib": 1537704,
+            "samples": 4,
+            "interval_ms": 1000
+          },
+          "sustained": {
+            "sampled_peak_rss_kib": 5938504,
+            "lifetime_hwm_kib": 5952068,
+            "samples": 1013,
+            "interval_ms": 1000
+          }
+        },
+        "memory_scope": "sampled_process_RSS_and_lifetime_HWM_not_total_HTP_memory",
+        "allocation_subset": {
+          "kv_bytes": 38930944,
+          "workspace_bytes": 60129280
+        },
+        "copies": {
+          "scope": "inference_adapter_payload_copies_including_boundary_hidden_load",
+          "prepare_copy_bytes": null,
+          "prepare_unavailable_reason": "adapter_setup_copies_not_instrumented",
+          "hidden_load_bytes": 10485760,
+          "append_input_bytes": 302617728,
+          "attention_input_bytes": 604611072,
+          "attention_output_bytes": 603979776,
+          "host_intermediate_copies": 0,
+          "kv_output_staging_copies": 0,
+          "logits_conversion_output_bytes_not_memcpy": 622329856,
+          "measured_payload_copy_bytes": 1521694336,
+          "measured_payload_copy_calls": 5192
+        },
+        "phases": {
+          "prepare": {
+            "wall_ns": 2130146874,
+            "cpu_user_ns": 599174000,
+            "cpu_system_ns": 1094456000
+          },
+          "inference": {
+            "wall_ns": 1012595716853,
+            "cpu_user_ns": 17984149000,
+            "cpu_system_ns": 42567903000
+          },
+          "postrun": {
+            "wall_ns": 26904375,
+            "cpu_user_ns": 1505000,
+            "cpu_system_ns": 19772000
+          },
+          "sustained": {
+            "wall_ns": 1011681025187,
+            "cpu_user_ns": 19534224000,
+            "cpu_system_ns": 48051711000
+          }
+        },
+        "sampler_cpu_ns": 671874618,
+        "sustained": [
+          {
+            "timing": {
+              "schema_version": 1,
+              "scope": "full_step_including_final_norm_lm_head",
+              "timer": "host_graph_execute_wall",
+              "plan": "layer-layer",
+              "profiled": false,
+              "steps": [
+                {
+                  "step": "chunk_000",
+                  "rows": 128,
+                  "duration_ns": 61724661904,
+                  "qnn_execute_ns": 61554430655,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 6754962916,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 9635153901,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 106726146,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34227350976,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1205673750,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 9624562966,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 170231249,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 56870052,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_001",
+                  "rows": 128,
+                  "duration_ns": 80466958875,
+                  "qnn_execute_ns": 80285668500,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 6712140931,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 10214748273,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 104315209,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34317608266,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1219735676,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 27717120145,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 181290375,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 61801511,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_002",
+                  "rows": 128,
+                  "duration_ns": 99595616316,
+                  "qnn_execute_ns": 99397688939,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 7100346459,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 11004459628,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 106221146,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34322678547,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1216146355,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 45647836804,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 197927377,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 59094532,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_003",
+                  "rows": 128,
+                  "duration_ns": 118161589903,
+                  "qnn_execute_ns": 117980505138,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 7122237613,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 11114642497,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 51917709,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34392165621,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1183657188,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 64115884510,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 181084765,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 56322604,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_004",
+                  "rows": 128,
+                  "duration_ns": 135500515053,
+                  "qnn_execute_ns": 135337981768,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 6760014570,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 10772363540,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 107491198,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34426354110,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1208519059,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 82063239291,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 162533285,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 58001511,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_005",
+                  "rows": 128,
+                  "duration_ns": 153898405410,
+                  "qnn_execute_ns": 153702652122,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 7325284424,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 10601766923,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 106492656,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34310830398,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1196389216,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 100161888505,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 195753288,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 59551771,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_006",
+                  "rows": 128,
+                  "duration_ns": 171905978320,
+                  "qnn_execute_ns": 171702226504,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 7139889842,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 10825343644,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 103750625,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34282518792,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1192729218,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 118157994383,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 203751816,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 62941354,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_007",
+                  "rows": 128,
+                  "duration_ns": 189393472375,
+                  "qnn_execute_ns": 189186672975,
+                  "qnn_calls": 614,
+                  "components": {
+                    "projection": {
+                      "ns": 7226720631,
+                      "calls": 144
+                    },
+                    "mlp": {
+                      "ns": 11166793279,
+                      "calls": 108
+                    },
+                    "lm_head": {
+                      "ns": 80982864,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34285838437,
+                      "calls": 289
+                    },
+                    "append": {
+                      "ns": 1175085107,
+                      "calls": 36
+                    },
+                    "attention": {
+                      "ns": 135251252657,
+                      "calls": 36
+                    },
+                    "integrated": {
+                      "ns": 0,
+                      "calls": 0
+                    }
+                  },
+                  "outside_qnn_ns": 206799400,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 59461406,
+                  "diagnostic_dump_enabled": false
+                }
+              ],
+              "qnn_execute_ns": 1009147826601,
+              "duration_ns": 1010647198156
+            },
+            "cpu_user_ns": 18574441000,
+            "cpu_system_ns": 48007867000,
+            "hidden_load_calls": 8,
+            "hidden_load_bytes": 10485760,
+            "logits_conversion_output_bytes": 622329856,
+            "logits_fnv1a64": [
+              5677231458726134400,
+              5123941621350793470,
+              16669875103594367053,
+              3439197950596050941,
+              13631347241059323484,
+              7631727900202862768,
+              12700391070124041011,
+              2901079790520390481
+            ],
+            "iteration": 0,
+            "reset_ns": 795000,
+            "wall_ns": 1011680891801,
+            "context_reprepare": false,
+            "duration_increase_vs_initial_pct": -0.04862496176188946
+          }
+        ],
+        "replay_correctness": "full_logits_FNV1a64_match_not_cryptographic_byte_proof",
+        "provenance": {
+          "runner_log_sha256": "6ec66201d09c8c196231f28ffd4dbd9c4746d2157d3f488e67fbe78d1709fb52",
+          "runtime_metrics_sha256": "5f99639ccfc66c6b982c37bc0f89873b6364dff93f0f925256512a95a8d9d3a1",
+          "ppl_sha256": "9ea825c8d66a171700f37127ba1aa34d48a3d4149641203bfad6ea833409305d",
+          "stage_provenance_sha256": "0106b917d0c67efacee833bb2bd8ad874fc3bcba9dd560ba7f9083ce38f70d84",
+          "manifest_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+        },
+        "telemetry_errors": []
+      },
+      "ppl": {
+        "perplexity": 11.001205053580117,
+        "scored_rows": [
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          127
+        ],
+        "summed_nll_fp32": 2453.1589279174805,
+        "target_count": 1023,
+        "vocab_size": 151936
+      },
+      "thermal": {
+        "samples": 197,
+        "errors": [],
+        "first_utc": "2026-09-10T04:55:11.835057+00:00",
+        "last_utc": "2026-09-10T05:28:47.689439+00:00",
+        "max_thermal_status": 0,
+        "ap_min_c": 33.7,
+        "ap_max_c": 35.2,
+        "battery_min_c": 32.0,
+        "battery_max_c": 32.7
+      },
+      "output_sha256": {
+        "chunk_000_logits.f32": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8",
+        "chunk_001_logits.f32": "448b205e4ccaef608f39b6bdced09e158540d72546499147cb7808ac98584e22",
+        "chunk_002_logits.f32": "a24522693b064f0daef49aa7205ad70e2d2c4c5b5bcbac11f3343165f843fd0e",
+        "chunk_003_logits.f32": "8a2c2b0b4cb6fd0b77ee01e1f597f83ff3488000adaefa82e1e0a2e69d915605",
+        "chunk_004_logits.f32": "b089fe49acc009e0d1178b05304dc28754f5779da144f2c3c271531c1307ac49",
+        "chunk_005_logits.f32": "58c1556955b51ce59e6ccb2072513f22a0b318bf688d1beeaff34379aa87986c",
+        "chunk_006_logits.f32": "6d885e19837047751fc930561229f9343579251169cf01c59f1e19c10aabd143",
+        "chunk_007_logits.f32": "6528c9b6fc42c7487c04a74f0d30b7ec104408508eb6cba6cbc7140e9b9832a5",
+        "kv_allocation": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+      },
+      "collection_recovery": {
+        "sha256": "bbbd7b7d961e13a3889b823211daf78483f87ff72eca01f0d0828450d3a8f9d0",
+        "observation": {
+          "utc": "2026-09-10T05:33:17.583000+00:00",
+          "native_rerun": false,
+          "native_pid": 20108,
+          "reason": "allow exact replay DECODER_HOST_TIMING without masking HOST_ fallback payloads",
+          "raw_log_sha256_before_and_after": "6ec66201d09c8c196231f28ffd4dbd9c4746d2157d3f488e67fbe78d1709fb52",
+          "collector_script_sha256": "97aaa6ca745af153f2bf1eec232e8a9701c5948adf437fdde9763976f6db6c43",
+          "outputs": "original native baseline outputs pulled after completed resident replay"
+        }
+      }
+    },
+    {
+      "plan": "decoder-layer-separate-encode-attention",
+      "repeat": 0,
+      "result_dir": "/mnt/d/TurboQuant-QNN/stages/decoder-seven-metrics-20260910/results/decoder-layer-separate-encode-attention-run000",
+      "metrics": {
+        "schema_version": 1,
+        "baseline": {
+          "timing": {
+            "schema_version": 1,
+            "scope": "full_step_including_final_norm_lm_head",
+            "timer": "host_graph_execute_wall",
+            "plan": "decoder-layer-separate-encode-attention",
+            "profiled": false,
+            "steps": [
+              {
+                "step": "chunk_000",
+                "rows": 128,
+                "duration_ns": 50148297220,
+                "qnn_execute_ns": 50080691122,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 104279323,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 35893489,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 49940518310,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 67606098,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 61134427,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_001",
+                "rows": 128,
+                "duration_ns": 72772394608,
+                "qnn_execute_ns": 72704393459,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 104311042,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36360416,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 72563722001,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 68001149,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 58948385,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_002",
+                "rows": 128,
+                "duration_ns": 89249963039,
+                "qnn_execute_ns": 89193321894,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 31657865,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 33058489,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 89128605540,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 56641145,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 50984062,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_003",
+                "rows": 128,
+                "duration_ns": 107382161626,
+                "qnn_execute_ns": 107315305843,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 75889114,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 37129063,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 107202287666,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 66855783,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 57666719,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_004",
+                "rows": 128,
+                "duration_ns": 126762362920,
+                "qnn_execute_ns": 126693142455,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 103393802,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36306303,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 126553442350,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 69220465,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 59166667,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_005",
+                "rows": 128,
+                "duration_ns": 147012126923,
+                "qnn_execute_ns": 146916152967,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 105230260,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36433802,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 146774488905,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 95973956,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 87252083,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_006",
+                "rows": 128,
+                "duration_ns": 164962925666,
+                "qnn_execute_ns": 164895580506,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 101261979,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 35796406,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 164758522121,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 67345160,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 58027240,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_007",
+                "rows": 128,
+                "duration_ns": 184458286127,
+                "qnn_execute_ns": 184389002640,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 101733593,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 35878386,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 184251390661,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 69283487,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 58758073,
+                "diagnostic_dump_enabled": false
+              }
+            ],
+            "qnn_execute_ns": 942187590886,
+            "duration_ns": 942748518129
+          },
+          "cpu_user_ns": 8423338000,
+          "cpu_system_ns": 26912579000,
+          "hidden_load_calls": 8,
+          "hidden_load_bytes": 10485760,
+          "logits_conversion_output_bytes": 622329856,
+          "logits_fnv1a64": [
+            5677231458726134400,
+            5123941621350793470,
+            16669875103594367053,
+            3439197950596050941,
+            13631347241059323484,
+            7631727900202862768,
+            12700391070124041011,
+            2901079790520390481
+          ]
+        },
+        "memory": {
+          "cleanup": {
+            "sampled_peak_rss_kib": 33988,
+            "lifetime_hwm_kib": 5056104,
+            "samples": 1,
+            "interval_ms": 1000
+          },
+          "inference": {
+            "sampled_peak_rss_kib": 5012764,
+            "lifetime_hwm_kib": 5040028,
+            "samples": 945,
+            "interval_ms": 1000
+          },
+          "post_sustained": {
+            "sampled_peak_rss_kib": 4793664,
+            "lifetime_hwm_kib": 5056104,
+            "samples": 3,
+            "interval_ms": 1000
+          },
+          "postrun": {
+            "sampled_peak_rss_kib": 4653656,
+            "lifetime_hwm_kib": 5040028,
+            "samples": 2,
+            "interval_ms": 1000
+          },
+          "prepare": {
+            "sampled_peak_rss_kib": 999020,
+            "lifetime_hwm_kib": 1535420,
+            "samples": 5,
+            "interval_ms": 1000
+          },
+          "sustained": {
+            "sampled_peak_rss_kib": 5001232,
+            "lifetime_hwm_kib": 5056104,
+            "samples": 952,
+            "interval_ms": 1000
+          }
+        },
+        "memory_scope": "sampled_process_RSS_and_lifetime_HWM_not_total_HTP_memory",
+        "allocation_subset": {
+          "kv_bytes": 38930944,
+          "workspace_bytes": 60129280
+        },
+        "copies": {
+          "scope": "inference_adapter_payload_copies_including_boundary_hidden_load",
+          "prepare_copy_bytes": null,
+          "prepare_unavailable_reason": "adapter_setup_copies_not_instrumented",
+          "hidden_load_bytes": 10485760,
+          "append_input_bytes": 0,
+          "attention_input_bytes": 0,
+          "attention_output_bytes": 0,
+          "host_intermediate_copies": 0,
+          "kv_output_staging_copies": 0,
+          "logits_conversion_output_bytes_not_memcpy": 622329856,
+          "measured_payload_copy_bytes": 10485760,
+          "measured_payload_copy_calls": 8
+        },
+        "phases": {
+          "prepare": {
+            "wall_ns": 3069047187,
+            "cpu_user_ns": 771205000,
+            "cpu_system_ns": 1539327000
+          },
+          "inference": {
+            "wall_ns": 944286291775,
+            "cpu_user_ns": 9279219000,
+            "cpu_system_ns": 27517156000
+          },
+          "postrun": {
+            "wall_ns": 32902969,
+            "cpu_user_ns": 144000,
+            "cpu_system_ns": 24509000
+          },
+          "sustained": {
+            "wall_ns": 951181705835,
+            "cpu_user_ns": 9542161000,
+            "cpu_system_ns": 27412290000
+          }
+        },
+        "sampler_cpu_ns": 591900833,
+        "sustained": [
+          {
+            "timing": {
+              "schema_version": 1,
+              "scope": "full_step_including_final_norm_lm_head",
+              "timer": "host_graph_execute_wall",
+              "plan": "decoder-layer-separate-encode-attention",
+              "profiled": false,
+              "steps": [
+                {
+                  "step": "chunk_000",
+                  "rows": 128,
+                  "duration_ns": 54000297584,
+                  "qnn_execute_ns": 53936324672,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 52042552,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34266875,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 53850015245,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 63972912,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 58063541,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_001",
+                  "rows": 128,
+                  "duration_ns": 72976927680,
+                  "qnn_execute_ns": 72879578046,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 104388073,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 35520885,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 72739669088,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 97349634,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 88436146,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_002",
+                  "rows": 128,
+                  "duration_ns": 91160821007,
+                  "qnn_execute_ns": 91093347724,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 99824219,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36270000,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 90957253505,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 67473283,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 59153333,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_003",
+                  "rows": 128,
+                  "duration_ns": 109294241937,
+                  "qnn_execute_ns": 109228030275,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 58572292,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34311771,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 109135146212,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 66211662,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 59739219,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_004",
+                  "rows": 128,
+                  "duration_ns": 127793873754,
+                  "qnn_execute_ns": 127731176100,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 103824115,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36028490,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 127591323495,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 62697654,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 58773125,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_005",
+                  "rows": 128,
+                  "duration_ns": 146861012861,
+                  "qnn_execute_ns": 146756180679,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 105806667,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 37262240,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 146613111772,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 104832182,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 91569791,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_006",
+                  "rows": 128,
+                  "duration_ns": 164833729989,
+                  "qnn_execute_ns": 164740259676,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 101343177,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36629063,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 164602287436,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 93470313,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 86043959,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_007",
+                  "rows": 128,
+                  "duration_ns": 183168085086,
+                  "qnn_execute_ns": 183105253215,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 104889062,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 39081407,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 182961282746,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 62831871,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 59929271,
+                  "diagnostic_dump_enabled": false
+                }
+              ],
+              "qnn_execute_ns": 949470150387,
+              "duration_ns": 950088989898
+            },
+            "cpu_user_ns": 8585273000,
+            "cpu_system_ns": 27365178000,
+            "hidden_load_calls": 8,
+            "hidden_load_bytes": 10485760,
+            "logits_conversion_output_bytes": 622329856,
+            "logits_fnv1a64": [
+              5677231458726134400,
+              5123941621350793470,
+              16669875103594367053,
+              3439197950596050941,
+              13631347241059323484,
+              7631727900202862768,
+              12700391070124041011,
+              2901079790520390481
+            ],
+            "iteration": 0,
+            "reset_ns": 867031,
+            "wall_ns": 951181534690,
+            "context_reprepare": false,
+            "duration_increase_vs_initial_pct": 0.7786245884075393
+          }
+        ],
+        "replay_correctness": "full_logits_FNV1a64_match_not_cryptographic_byte_proof",
+        "provenance": {
+          "runner_log_sha256": "2898e4188e37dfce9540a55fa530344649c995399f809a295fe014b1285852b0",
+          "runtime_metrics_sha256": "ebb37e4f87fd0d8ee686b33e450c36f9baffec498cae06585594c2b304dd2fe0",
+          "ppl_sha256": "6817c9c507807f43798dfb8a8911ab3ceabe12906b9dc66356b44b8e26a8b503",
+          "stage_provenance_sha256": "a03c588d6d7360d2d3103710e760638d3c2e55fc5699cd040a5be34554eefce3",
+          "manifest_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+        },
+        "telemetry_errors": []
+      },
+      "ppl": {
+        "perplexity": 11.001205053580117,
+        "scored_rows": [
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          127
+        ],
+        "summed_nll_fp32": 2453.1589279174805,
+        "target_count": 1023,
+        "vocab_size": 151936
+      },
+      "thermal": {
+        "samples": 185,
+        "errors": [],
+        "first_utc": "2026-09-10T05:42:44.972208+00:00",
+        "last_utc": "2026-09-10T06:14:14.416833+00:00",
+        "max_thermal_status": 0,
+        "ap_min_c": 33.6,
+        "ap_max_c": 35.5,
+        "battery_min_c": 31.9,
+        "battery_max_c": 32.9
+      },
+      "output_sha256": {
+        "chunk_000_logits.f32": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8",
+        "chunk_001_logits.f32": "448b205e4ccaef608f39b6bdced09e158540d72546499147cb7808ac98584e22",
+        "chunk_002_logits.f32": "a24522693b064f0daef49aa7205ad70e2d2c4c5b5bcbac11f3343165f843fd0e",
+        "chunk_003_logits.f32": "8a2c2b0b4cb6fd0b77ee01e1f597f83ff3488000adaefa82e1e0a2e69d915605",
+        "chunk_004_logits.f32": "b089fe49acc009e0d1178b05304dc28754f5779da144f2c3c271531c1307ac49",
+        "chunk_005_logits.f32": "58c1556955b51ce59e6ccb2072513f22a0b318bf688d1beeaff34379aa87986c",
+        "chunk_006_logits.f32": "6d885e19837047751fc930561229f9343579251169cf01c59f1e19c10aabd143",
+        "chunk_007_logits.f32": "6528c9b6fc42c7487c04a74f0d30b7ec104408508eb6cba6cbc7140e9b9832a5",
+        "kv_allocation": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+      },
+      "collection_recovery": {
+        "sha256": "187ed6220dbd88cf55734e3622da4b47a8bafe35abfdae3b304777aae3dec789",
+        "observation": {
+          "utc": "2026-09-10T06:19:20.865291+00:00",
+          "native_rerun": false,
+          "native_pid": 23931,
+          "reason": "collect long-named KV output via short Windows ADB path and local rename",
+          "raw_log_sha256_before_and_after": "2898e4188e37dfce9540a55fa530344649c995399f809a295fe014b1285852b0",
+          "collector_script_sha256": "7c560c83f6b18c5823dd54d1c29e9be4bb4a312a8377cdb47cf14511b4e30b85",
+          "outputs": "original native baseline outputs pulled after completed resident replay"
+        }
+      }
+    },
+    {
+      "plan": "decoder-layer-fused-encode-attention",
+      "repeat": 0,
+      "result_dir": "/mnt/d/TurboQuant-QNN/stages/decoder-seven-metrics-20260910/results/decoder-layer-fused-encode-attention-run000",
+      "metrics": {
+        "schema_version": 1,
+        "baseline": {
+          "timing": {
+            "schema_version": 1,
+            "scope": "full_step_including_final_norm_lm_head",
+            "timer": "host_graph_execute_wall",
+            "plan": "decoder-layer-fused-encode-attention",
+            "profiled": false,
+            "steps": [
+              {
+                "step": "chunk_000",
+                "rows": 128,
+                "duration_ns": 49775520450,
+                "qnn_execute_ns": 49715514567,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 102870677,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36199010,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 49576444880,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 60005883,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 56226771,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_001",
+                "rows": 128,
+                "duration_ns": 72594243931,
+                "qnn_execute_ns": 72529441688,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 104073489,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36578802,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 72388789397,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 64802243,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 56059427,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_002",
+                "rows": 128,
+                "duration_ns": 89732360330,
+                "qnn_execute_ns": 89676383562,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 63308177,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 35062760,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 89578012625,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 55976768,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 51320677,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_003",
+                "rows": 128,
+                "duration_ns": 107440660115,
+                "qnn_execute_ns": 107375856000,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 57060364,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 34010364,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 107284785272,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 64804115,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 57645104,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_004",
+                "rows": 128,
+                "duration_ns": 125866178442,
+                "qnn_execute_ns": 125813952712,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 103715156,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36045937,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 125674191619,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 52225730,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 43363855,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_005",
+                "rows": 128,
+                "duration_ns": 144345259268,
+                "qnn_execute_ns": 144257546094,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 104208646,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36046562,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 144117290886,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 87713174,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 77751979,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_006",
+                "rows": 128,
+                "duration_ns": 162325976761,
+                "qnn_execute_ns": 162244239625,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 104509584,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36469427,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 162103260614,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 81737136,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 72688177,
+                "diagnostic_dump_enabled": false
+              },
+              {
+                "step": "chunk_007",
+                "rows": 128,
+                "duration_ns": 181422622118,
+                "qnn_execute_ns": 181341249201,
+                "qnn_calls": 38,
+                "components": {
+                  "projection": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "mlp": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "lm_head": {
+                    "ns": 104638177,
+                    "calls": 1
+                  },
+                  "glue": {
+                    "ns": 36765625,
+                    "calls": 1
+                  },
+                  "append": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "attention": {
+                    "ns": 0,
+                    "calls": 0
+                  },
+                  "integrated": {
+                    "ns": 181199845399,
+                    "calls": 36
+                  }
+                },
+                "outside_qnn_ns": 81372917,
+                "cpu_shadow_ns": 0,
+                "logits_recover_argmax_ns": 69482500,
+                "diagnostic_dump_enabled": false
+              }
+            ],
+            "qnn_execute_ns": 932954183449,
+            "duration_ns": 933502821415
+          },
+          "cpu_user_ns": 8074693000,
+          "cpu_system_ns": 26514529000,
+          "hidden_load_calls": 8,
+          "hidden_load_bytes": 10485760,
+          "logits_conversion_output_bytes": 622329856,
+          "logits_fnv1a64": [
+            5677231458726134400,
+            5123941621350793470,
+            16669875103594367053,
+            3439197950596050941,
+            13631347241059323484,
+            7631727900202862768,
+            12700391070124041011,
+            2901079790520390481
+          ]
+        },
+        "memory": {
+          "cleanup": {
+            "sampled_peak_rss_kib": 28268,
+            "lifetime_hwm_kib": 5054736,
+            "samples": 1,
+            "interval_ms": 1000
+          },
+          "inference": {
+            "sampled_peak_rss_kib": 4592460,
+            "lifetime_hwm_kib": 4641484,
+            "samples": 936,
+            "interval_ms": 1000
+          },
+          "post_sustained": {
+            "sampled_peak_rss_kib": 4712876,
+            "lifetime_hwm_kib": 5054736,
+            "samples": 3,
+            "interval_ms": 1000
+          },
+          "postrun": {
+            "sampled_peak_rss_kib": 4276308,
+            "lifetime_hwm_kib": 4641484,
+            "samples": 2,
+            "interval_ms": 1000
+          },
+          "prepare": {
+            "sampled_peak_rss_kib": 1036232,
+            "lifetime_hwm_kib": 1534820,
+            "samples": 4,
+            "interval_ms": 1000
+          },
+          "sustained": {
+            "sampled_peak_rss_kib": 5029136,
+            "lifetime_hwm_kib": 5054736,
+            "samples": 944,
+            "interval_ms": 1000
+          }
+        },
+        "memory_scope": "sampled_process_RSS_and_lifetime_HWM_not_total_HTP_memory",
+        "allocation_subset": {
+          "kv_bytes": 38930944,
+          "workspace_bytes": 60129280
+        },
+        "copies": {
+          "scope": "inference_adapter_payload_copies_including_boundary_hidden_load",
+          "prepare_copy_bytes": null,
+          "prepare_unavailable_reason": "adapter_setup_copies_not_instrumented",
+          "hidden_load_bytes": 10485760,
+          "append_input_bytes": 0,
+          "attention_input_bytes": 0,
+          "attention_output_bytes": 0,
+          "host_intermediate_copies": 0,
+          "kv_output_staging_copies": 0,
+          "logits_conversion_output_bytes_not_memcpy": 622329856,
+          "measured_payload_copy_bytes": 10485760,
+          "measured_payload_copy_calls": 8
+        },
+        "phases": {
+          "prepare": {
+            "wall_ns": 2876748592,
+            "cpu_user_ns": 718070000,
+            "cpu_system_ns": 1540779000
+          },
+          "inference": {
+            "wall_ns": 935000671883,
+            "cpu_user_ns": 8978741000,
+            "cpu_system_ns": 27055345000
+          },
+          "postrun": {
+            "wall_ns": 30673854,
+            "cpu_user_ns": 0,
+            "cpu_system_ns": 23227000
+          },
+          "sustained": {
+            "wall_ns": 942898985891,
+            "cpu_user_ns": 9360167000,
+            "cpu_system_ns": 27911883000
+          }
+        },
+        "sampler_cpu_ns": 633423317,
+        "sustained": [
+          {
+            "timing": {
+              "schema_version": 1,
+              "scope": "full_step_including_final_norm_lm_head",
+              "timer": "host_graph_execute_wall",
+              "plan": "decoder-layer-fused-encode-attention",
+              "profiled": false,
+              "steps": [
+                {
+                  "step": "chunk_000",
+                  "rows": 128,
+                  "duration_ns": 51731865866,
+                  "qnn_execute_ns": 51680223939,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 104878020,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36352760,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 51538993159,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 51641927,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 45512396,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_001",
+                  "rows": 128,
+                  "duration_ns": 70580974140,
+                  "qnn_execute_ns": 70512858777,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 103939375,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36139270,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 70372780132,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 68115363,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 60545209,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_002",
+                  "rows": 128,
+                  "duration_ns": 89400708768,
+                  "qnn_execute_ns": 89334369701,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 53103437,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 34296822,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 89246969442,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 66339067,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 60223281,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_003",
+                  "rows": 128,
+                  "duration_ns": 107943436313,
+                  "qnn_execute_ns": 107865866942,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 104016979,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36355781,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 107725494182,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 77569371,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 64894636,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_004",
+                  "rows": 128,
+                  "duration_ns": 127230064952,
+                  "qnn_execute_ns": 127164515056,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 100663490,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36036406,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 127027815160,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 65549896,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 58157604,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_005",
+                  "rows": 128,
+                  "duration_ns": 147466677079,
+                  "qnn_execute_ns": 147371093857,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 104587395,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36334323,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 147230172139,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 95583222,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 87459636,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_006",
+                  "rows": 128,
+                  "duration_ns": 163559947750,
+                  "qnn_execute_ns": 163492737489,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 104317708,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36157448,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 163352262333,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 67210261,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 59620468,
+                  "diagnostic_dump_enabled": false
+                },
+                {
+                  "step": "chunk_007",
+                  "rows": 128,
+                  "duration_ns": 183878529045,
+                  "qnn_execute_ns": 183785239405,
+                  "qnn_calls": 38,
+                  "components": {
+                    "projection": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "mlp": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "lm_head": {
+                      "ns": 97891510,
+                      "calls": 1
+                    },
+                    "glue": {
+                      "ns": 36088437,
+                      "calls": 1
+                    },
+                    "append": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "attention": {
+                      "ns": 0,
+                      "calls": 0
+                    },
+                    "integrated": {
+                      "ns": 183651259458,
+                      "calls": 36
+                    }
+                  },
+                  "outside_qnn_ns": 93289640,
+                  "cpu_shadow_ns": 0,
+                  "logits_recover_argmax_ns": 85324479,
+                  "diagnostic_dump_enabled": false
+                }
+              ],
+              "qnn_execute_ns": 941206905166,
+              "duration_ns": 941792203913
+            },
+            "cpu_user_ns": 8396842000,
+            "cpu_system_ns": 27857684000,
+            "hidden_load_calls": 8,
+            "hidden_load_bytes": 10485760,
+            "logits_conversion_output_bytes": 622329856,
+            "logits_fnv1a64": [
+              5677231458726134400,
+              5123941621350793470,
+              16669875103594367053,
+              3439197950596050941,
+              13631347241059323484,
+              7631727900202862768,
+              12700391070124041011,
+              2901079790520390481
+            ],
+            "iteration": 0,
+            "reset_ns": 707448,
+            "wall_ns": 942898878495,
+            "context_reprepare": false,
+            "duration_increase_vs_initial_pct": 0.8879868713663752
+          }
+        ],
+        "replay_correctness": "full_logits_FNV1a64_match_not_cryptographic_byte_proof",
+        "provenance": {
+          "runner_log_sha256": "38eb905371da56cb041b3834d0ec51889700eff03cf23894153de6d88f0e9206",
+          "runtime_metrics_sha256": "ac59d78aeec2421038f5b982d9646cb1385382f2ab33b90f4b35463cd0cd8b16",
+          "ppl_sha256": "6d0f8e8f3a7d962e191b4e5578404f8118067a77592148f8eca22cef65eca86d",
+          "stage_provenance_sha256": "0106b917d0c67efacee833bb2bd8ad874fc3bcba9dd560ba7f9083ce38f70d84",
+          "manifest_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+        },
+        "telemetry_errors": []
+      },
+      "ppl": {
+        "perplexity": 11.001205053580117,
+        "scored_rows": [
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          127
+        ],
+        "summed_nll_fp32": 2453.1589279174805,
+        "target_count": 1023,
+        "vocab_size": 151936
+      },
+      "thermal": {
+        "samples": 183,
+        "errors": [],
+        "first_utc": "2026-09-10T06:27:13.932925+00:00",
+        "last_utc": "2026-09-10T06:58:22.870152+00:00",
+        "max_thermal_status": 0,
+        "ap_min_c": 33.7,
+        "ap_max_c": 35.7,
+        "battery_min_c": 32.1,
+        "battery_max_c": 32.9
+      },
+      "output_sha256": {
+        "chunk_000_logits.f32": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8",
+        "chunk_001_logits.f32": "448b205e4ccaef608f39b6bdced09e158540d72546499147cb7808ac98584e22",
+        "chunk_002_logits.f32": "a24522693b064f0daef49aa7205ad70e2d2c4c5b5bcbac11f3343165f843fd0e",
+        "chunk_003_logits.f32": "8a2c2b0b4cb6fd0b77ee01e1f597f83ff3488000adaefa82e1e0a2e69d915605",
+        "chunk_004_logits.f32": "b089fe49acc009e0d1178b05304dc28754f5779da144f2c3c271531c1307ac49",
+        "chunk_005_logits.f32": "58c1556955b51ce59e6ccb2072513f22a0b318bf688d1beeaff34379aa87986c",
+        "chunk_006_logits.f32": "6d885e19837047751fc930561229f9343579251169cf01c59f1e19c10aabd143",
+        "chunk_007_logits.f32": "6528c9b6fc42c7487c04a74f0d30b7ec104408508eb6cba6cbc7140e9b9832a5",
+        "kv_allocation": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+      }
+    }
+  ],
+  "shared_stage_file_count": 375,
+  "common_stage_files": {
+    "contexts/decoder_00.SM8850.bin": "e701a75b2d4a36cbe7e6fc8d843b9b3f4fe3f1451d87e8d33fb7427c772eb74f",
+    "contexts/decoder_01.SM8850.bin": "c68949cdbe16963c175dd61e2b78685263018e8637bd4d7d88e31bb2dc467c10",
+    "contexts/decoder_02.SM8850.bin": "916807f3a49861108f5b6ab8b2c88ce36c825267f0533871911aab8e0e30795e",
+    "contexts/decoder_03.SM8850.bin": "95d27f39a1274fd87ac6d9e813f409c7cc4e32dcf72871395b6ee2d13236b61c",
+    "contexts/decoder_04.SM8850.bin": "22c66c3339f6adf363989e3f2e7d5f08b036091b9a607996e93cf1c92ee80537",
+    "contexts/decoder_05.SM8850.bin": "16b19314cc0fd5f57d0120688dc73e8f94bfb8a899662fca8e3208315d43848a",
+    "contexts/decoder_06.SM8850.bin": "47d43634a2310aeb1a42725a3419391c28aec8b7e94916fbd73811f3ffd8ca05",
+    "contexts/decoder_07.SM8850.bin": "8b7955223382bcff1f83225d7f5fbd34a3044058307725029988d150dcc02514",
+    "contexts/decoder_08.SM8850.bin": "9da958dccf392f7cd51c64ea3d9549b3ce4b18758b3af322211e6485662bd83e",
+    "contexts/lm_head.SM8850.bin": "b74d02b108328e2f60ec01060700611faa8817b477e0fd77b555c3d69884023b",
+    "full_model.plan": "7a65777ffca73e503ee98267bfdba7b1b959b1fb82251dce81186c15dcaa10a1",
+    "input_ids.i32": "b1af16fd91c27adfca1c06649fb460219caee55b9475195ff91e318cfb06e778",
+    "kv_append/libOpPkgExample_arm.so": "6e4b079aa11fd147eb68178f3803a290ff7d1bbc94341fd06437d285334c3b78",
+    "kv_append/libOpPkgExample_v81skel.so": "e6f1ab126fd016c7b8bb392b3e3cb61d44fcf410b67a61385c94080e3f16ecfa",
+    "kv_append/libqnn_tq4_decode.so": "7a5eed756928e7ee42c0ab7ad4d0a9b657d57511a66d79bfd6810c3c52f2d792",
+    "kv_append/libqnn_tq4_prefill_r128.so": "dfd9db1926999e1d5e27a6013e5ed0c083a8f5050d71522fd8159f0762cb7ef8",
+    "kv_append/libqnn_tq4_prefill_r16.so": "b40b989d192f45d836b3cfcc4402cf5186d189c27f4e2553b27d571f1f65283f",
+    "kv_append/libqnn_tqkv_decode.so": "f299a1745ea87f9ec66b527c6f190437c28826ea51c3128c61a8d187cf9f3795",
+    "kv_append/libqnn_tqkv_prefill_r128.so": "c7b1e7f78d30f45fa638ef9fe3104ed63ce1e1cf9c7aaf878d9787d9be2ad43b",
+    "kv_append/libqnn_tqkv_prefill_r16.so": "8b5f99e964bfded05bbc4508b1e4cd60032d74e12183cc44949c01129f031012",
+    "kv_attention/attention_build_receipt.json": "5c7f4738e4730748057cee22726260771bab6a459bec5cf723f034b9b31ea19f",
+    "kv_attention/decoder_build_receipt.json": "5b94b32c91d9ebf38cccea4f6542f9aa127d76bea3b5f0df19e5515bfe53165a",
+    "kv_attention/libOpPkgExample_arm.so": "6e4b079aa11fd147eb68178f3803a290ff7d1bbc94341fd06437d285334c3b78",
+    "kv_attention/libOpPkgExample_v81skel.so": "e6f1ab126fd016c7b8bb392b3e3cb61d44fcf410b67a61385c94080e3f16ecfa",
+    "kv_attention/libqnn_tqattn_fp16_decode.so": "b0a229ddd26c5247b708a9c203c6686f34e898552e8aa925739bbcca5af2ccfa",
+    "kv_attention/libqnn_tqattn_fp16_prefill_r128.so": "259e229f7d6e205ed78ccb07f10a63acb65972da7836bf35553d4757feb81501",
+    "kv_attention/libqnn_tqattn_fp16_prefill_r16.so": "6b5b1715b54c97a1ce147ec835a71daae8a031962c90a9a5b6ec8ee804b5dbc4",
+    "kv_attention/libqnn_tqattn_tq4_decode.so": "c406dcd19a7119bf3da28a2acb17d5ffb0ec69de77716a033f34293fb4845dd2",
+    "kv_attention/libqnn_tqattn_tq4_prefill_r128.so": "770ba8d7156b60a4569e401552ef4ffe40400f6ae5c6adbf48f143342f19dae1",
+    "kv_attention/libqnn_tqattn_tq4_prefill_r16.so": "e0c0490514691c39de1f7b071760055b3270151fc1a6cacbbd3f822af9ea710a",
+    "kv_attention/libqnn_tqdecoder_decode.so": "cd64ad97dbbc91639b5b15665487bf2e79c41b92747593992123c5ac4e879cc4",
+    "kv_attention/libqnn_tqdecoder_prefill_r128.so": "cadd6dc1724279e79969e22eae0efa12509bd5b694579a4ccd7568c82e1454f3",
+    "kv_attention/libqnn_tqdecoder_prefill_r16.so": "7794715b56873ff1c2bc163e9e4ff21444d6035e38d1c2826a77a6963a5b3df9",
+    "kv_attention/libqnn_tqea_attention_tq4_decode.so": "b6f9d9c97956a619061b048551e2a3e9d17005d2c0c830c02641ae1d81b538db",
+    "kv_attention/libqnn_tqea_attention_tq4_prefill_r128.so": "f4305b80b5126d661280afe673908e479079101611bd74dfdd30fbca7a05f93f",
+    "kv_attention/libqnn_tqea_attention_tq4_prefill_r16.so": "d16ae31d253ae88b73c26972f14163152df5b3adc5c254043c1a0df0bdb2cbe0",
+    "kv_attention/libqnn_tqea_layer_fp16_decode.so": "48aa274c73eb80b82205805d1c44006e9f823ca2ead5cafebaa1121fb6085c6a",
+    "kv_attention/libqnn_tqea_layer_fp16_prefill_r128.so": "e8e9a7797710ea74d3ca7c3bab1c1c32d42f9d3d299508fa45c7f302eca0619c",
+    "kv_attention/libqnn_tqea_layer_fp16_prefill_r16.so": "0e2a35a53df2f6a1a8246bab4825dc42bf34ffaca4afdb956d5d7b69d18ff856",
+    "kv_attention/libqnn_tqea_layer_tq4_decode.so": "8a44a4a73b8e6800ea04e677382586089267f5c5af390e3c27b4e609019d0a6f",
+    "kv_attention/libqnn_tqea_layer_tq4_prefill_r128.so": "ebc5f5f92b67013cb4a55f982a489948ce2c6d98d8702705ea46aa4011e3a037",
+    "kv_attention/libqnn_tqea_layer_tq4_prefill_r16.so": "47336285519b784b069dd0f375868558c222eac80859ee56d5e6377b35a56590",
+    "libOpPkgExample_v81skel.so": "e6f1ab126fd016c7b8bb392b3e3cb61d44fcf410b67a61385c94080e3f16ecfa",
+    "libQnnHtp.so": "4eaa10f59fce051e32012d6b4399c0576f5332c23349b6cc7452f9dcf8f270c7",
+    "libQnnHtpPrepare.so": "3e408206c9f3f24f60991476efdff388a271ff06411c18d02660a6ceac24cd0a",
+    "libQnnHtpV81Skel.so": "87e6463b4b4441eedb1b2ae889443510249eae4d6533278d3a5c798b8eea25d1",
+    "libQnnHtpV81Stub.so": "29d25ba60553f80210835f778854b6e6b542059e0c2296b99b65d2b0cb24cab6",
+    "libQnnSystem.so": "7ee62754b67a1f0f3b1defc1c441ff59d5ed4a02bb34f9437def7b7c8651062d",
+    "static/embedding.bf16": "eabe5625fc0575bf517c424041e9701c0fd521889e0f547c8522d2aa20e8c0f8",
+    "static/final_norm.f32": "46732ad8578cbf523fc22f4d5b3933d2ff15b8b3ef9f13cbf67036dccf5bda6f",
+    "static/layers/000/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/000/input_norm.f32": "9df993c415455e5c9be147051c3f48b56dee735884fd9f83aa12ac947a56fe78",
+    "static/layers/000/k_norm.f32": "7d6b897cd95dd36538fe3732467fe8d095baf49c72225ccd14cf44a8a479ede5",
+    "static/layers/000/key_signs_in.f32": "9c16ab35c86af8399a3c919661cd4938dae28290c6b55c24ea26c0010196aec6",
+    "static/layers/000/key_signs_out.f32": "e95e376c1890516003a74a490cdbfebb6da2cd114d89b8dcb2551370f583066f",
+    "static/layers/000/post_norm.f32": "54274d7df8bb4a4829fb1fbaf5e77596c7d9ffa8b476a733ee8d31db0f91c59f",
+    "static/layers/000/q_norm.f32": "ecedb4df305d14086553239b09ca81ee685d6d65605186feef60fd5244b81227",
+    "static/layers/000/value_signs_in.f32": "ec714394d575708e98d48538a39f3b171b0db61044cc5a25efb00ae1bdf748ab",
+    "static/layers/000/value_signs_out.f32": "01859d5902883395ddbba686a133b58815a127877f07ae14f0d21ef4b8670559",
+    "static/layers/001/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/001/input_norm.f32": "fe9d63d55401921288ed06810c9df74d6f38049026a7e19484daa38c06a4d039",
+    "static/layers/001/k_norm.f32": "5e1ba9b32d1c7cb71b0689d59b71bc56b8c34583395157143ed937989649455d",
+    "static/layers/001/key_signs_in.f32": "8afec57251d41a73585ea95540f82047b411b7a1160fed9e2e074ca909334e5e",
+    "static/layers/001/key_signs_out.f32": "b0a6c3b0aa8cb0d2725e1caa6690290b8f36e5bf2773455abde0fe01f4fa0ec3",
+    "static/layers/001/post_norm.f32": "b6891607f48f80d5366cd45c81daf62e396908af9e70b13c767660b72d6c90b9",
+    "static/layers/001/q_norm.f32": "de41992465cce9d33c7ed9ac62cb5b9061d403c5272901ee5ca692f7b145a9b3",
+    "static/layers/001/value_signs_in.f32": "acc464dd17c09ff6dd44d431bf055fa91ef4ed3af5bbc8a24a46d5c96e7d7361",
+    "static/layers/001/value_signs_out.f32": "0155e335d8cdd65300f9ac7a9f4a7be7003b1f4ab2835e12eb76c20d147edce0",
+    "static/layers/002/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/002/input_norm.f32": "253fa924f4299e3c6d59714ac24c1066319497859e9e8f8de306f9ba56bf4e44",
+    "static/layers/002/k_norm.f32": "b80745b5aad795abf12c95e65e38102e7a1c28311eb79acee69cdcef75ff5bca",
+    "static/layers/002/key_signs_in.f32": "78f151cd221fa59964c34fd9ecd3a52ce6d3801a1ed0cf76af07dc057c6f1586",
+    "static/layers/002/key_signs_out.f32": "6f5b37e0364abe1660b371b224c3ce10c7a8b2bc97c931015acce569bf28a032",
+    "static/layers/002/post_norm.f32": "79481cdda070692b5a9cf1347bd71c7ed22d2e09b98264907ad084e931f78ece",
+    "static/layers/002/q_norm.f32": "aae462681fa38157c6c07c3a009fe4f1dbf25620f85694476c013e13fda6fc6e",
+    "static/layers/002/value_signs_in.f32": "98bc92abf2d78facd365f4e12212a34a30dffcc0ace9f952b57877927319b786",
+    "static/layers/002/value_signs_out.f32": "92c55b6c03afb4fda2f3c38937410a55d3bc8e0f9073e170b40e598e7a2c5c0d",
+    "static/layers/003/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/003/input_norm.f32": "b8c68121c684b400bf295b3fc64ccf5630bac4fcf48715b75f2fd34a44aea5ba",
+    "static/layers/003/k_norm.f32": "a85966cc64720ffd7fb228caf05ac6cd53855835c1f0ebd4d772370679553c29",
+    "static/layers/003/key_signs_in.f32": "577047adcf8c483df4a9036e0e1dcdabfff907c719bc1a71119cebc85c35235b",
+    "static/layers/003/key_signs_out.f32": "eceb53dfa2d82420aa5789d75dfb7e2aa42e6258084db648c42509f8f54cc91c",
+    "static/layers/003/post_norm.f32": "debc799a71ba840109acaf405089bb921e027c1bfa987359b5879a33c1206c19",
+    "static/layers/003/q_norm.f32": "3d1a35d36fa6b6b9c53f3ce3128623c7de206a5666e882f35cbdbf0693843de9",
+    "static/layers/003/value_signs_in.f32": "0b2c282e2359276d066ad5345c844ed059468112775ffc788b9af4c704925c5e",
+    "static/layers/003/value_signs_out.f32": "bce864bc24f36e12a8c6f4b7fc84d861285dedf60b8f84f39791a2cc4f166d0c",
+    "static/layers/004/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/004/input_norm.f32": "8d047c6a1d37f3f1cbcaefc10fdc5c10ae9c29dd0a95cfdda997ebec18cb1483",
+    "static/layers/004/k_norm.f32": "4ed9f62d67438cc01378013fab65edffb40a9d1efc026181dde7954d0c53ed95",
+    "static/layers/004/key_signs_in.f32": "8b5d15c241e55abd385839208f1273475e2a80bd332cdd34f488c9d1403677c0",
+    "static/layers/004/key_signs_out.f32": "dd34fd3743855f0c1e1bb3f451982877300843c7216043422ce1e310798c1169",
+    "static/layers/004/post_norm.f32": "226bf779c02ef5951ca066edcf6a98c09a21fd2bde68ed652599dc2e3e0a3af6",
+    "static/layers/004/q_norm.f32": "efd92861abb44c32f88a99b752841eeef67f2af257252c29a59e18d0b6ad0765",
+    "static/layers/004/value_signs_in.f32": "65b271b6c7cf96e72e47cd96b2b9cccc9b5291330f330a75e1f8748229649f22",
+    "static/layers/004/value_signs_out.f32": "cb0df2b597d09d9ea2c20bca5bfd9879e25e97863669fbbd1feefa3203f726c2",
+    "static/layers/005/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/005/input_norm.f32": "6691aea55b044889390fa430de35ff1f3879462d23b8763c0bb776cc7dbb2867",
+    "static/layers/005/k_norm.f32": "39b00d8bc973977e74a13110bbb0e224405eba40cab92d4b2babf7d15dd9c644",
+    "static/layers/005/key_signs_in.f32": "54168f772f182a70d66885a200311c3e9cc965bcb91e89d786f43b5b589ae044",
+    "static/layers/005/key_signs_out.f32": "77708150a14ab1c5f085dc69d80a809b849717e04967a8a44911e601fc928289",
+    "static/layers/005/post_norm.f32": "b0b6107b3192c71d5a2564ef768318fa1da82fa935140d8b467ee837e3ae477f",
+    "static/layers/005/q_norm.f32": "ca053730e3be03a3eefe7ab776489b6df3d29018f051dcbd80507398f7ee01ec",
+    "static/layers/005/value_signs_in.f32": "bdab1efc7cf819354917e9169fd2ae7ba80e07e4c2e6986d6755c71b88b12fab",
+    "static/layers/005/value_signs_out.f32": "d898f731979ac339a9644d2526f172a25feaad961f2a6e36d84e7ebbd889b332",
+    "static/layers/006/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/006/input_norm.f32": "fd40d28dda92c2b359a8b7131e159d3ea70e183264ab2d6d77cef71f21c76ee7",
+    "static/layers/006/k_norm.f32": "169dfa467df7abd39bd9e5209c698fc7c8a46c834b9b6c34a48fafea9451354e",
+    "static/layers/006/key_signs_in.f32": "157b8517c77ee50eac6206a5dc017be609a8a8eb57297756b5da531150fdd34c",
+    "static/layers/006/key_signs_out.f32": "4988c0d519379274b815413c1d88c991871552ad2d131987c47c12181cb7e824",
+    "static/layers/006/post_norm.f32": "e8a6c3e0a5e6ec6cfa51cc079cde73c63c1a3c915ad52e7b08712465d8c707d6",
+    "static/layers/006/q_norm.f32": "065452a862e4d2c1d3b131d42d1abe037a4ef4a7742550a9bbca2d20bb981068",
+    "static/layers/006/value_signs_in.f32": "cda7f4894d84be2d686f231d755976c2f60d6965fc44e95b9bbc9b4f22b31393",
+    "static/layers/006/value_signs_out.f32": "702870c9664a5797d265b5a31dd3bbec45b27ab1feffe876e3b6c9e1d70a7d56",
+    "static/layers/007/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/007/input_norm.f32": "e2997361bb6b261defc0607a4dd4d40bf7235ef3e1a8768fe8929318a08fc377",
+    "static/layers/007/k_norm.f32": "6e7604c1a5db20454858f477d618793fac2c90ffa3dc51131ffa7e5dab4078d3",
+    "static/layers/007/key_signs_in.f32": "766f03bd98371d26d32aa73aa0706aa0d49c7c5c297bbfad6469f1539633ecb8",
+    "static/layers/007/key_signs_out.f32": "8dccaffca57bed0e9ed9f3f4c895f5a89c3f1fe0b95afe8404395f23e01db87d",
+    "static/layers/007/post_norm.f32": "42aa9a0683fde71aa8b0da709bff5b6e8a1dc6bcc84ea1737b9669035c567561",
+    "static/layers/007/q_norm.f32": "6291b0f303595304124bdb19874bd8e4c3b9e4f008b574caf90f07f6ed97e21e",
+    "static/layers/007/value_signs_in.f32": "dbc9f644dfdbab5e069caf918706da5dbb20598d2ba6fb7215a6803b32e217db",
+    "static/layers/007/value_signs_out.f32": "7ee6eea71edb9dab764659e1973158fe27d8fb43eb2cbc5de7ae60cd1024d923",
+    "static/layers/008/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/008/input_norm.f32": "ff833329623a00d47ae14a0ca29003da01107a8dce1bbb38e201853e1811bda1",
+    "static/layers/008/k_norm.f32": "6d4536899b308ed226c618e63be1f0d39414c8bac783864d044a0de396bcee4d",
+    "static/layers/008/key_signs_in.f32": "2af2b4d29c6fb3d779b06eb55936a8ead629ce41b07adf9fe3924c673471648c",
+    "static/layers/008/key_signs_out.f32": "c4b4bdd3cabffcfa3512b097909425d0a0023c065ee8e19c1f185972f672e771",
+    "static/layers/008/post_norm.f32": "b251068fcae26078140dda09f1195cbe741875fcb52e925d979e9a4eab6c0df1",
+    "static/layers/008/q_norm.f32": "970bf21eb1e92418cf527dde36b022022528a62b241c696e761ea05d24105901",
+    "static/layers/008/value_signs_in.f32": "531d368e89b266e8daf0eb993d03321a6bf7c6b439e55cdb6f0b9f7ef78e8bef",
+    "static/layers/008/value_signs_out.f32": "54bcc972c9607482789dca9e1438420c4e786553b80219ddf631a1c2163c2305",
+    "static/layers/009/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/009/input_norm.f32": "a65b5399f2bd7b6169cea737e178efdb785470a32439faac04b733adb0669c5f",
+    "static/layers/009/k_norm.f32": "0f3b13ac2a3788f1a95571bc8473f116cbc98ebb044b83458eaf223cc26198ff",
+    "static/layers/009/key_signs_in.f32": "d8ed4197c2d8771b0dbf85e0b496ec48537f9a95019fbf9c49315fdb8d3c2813",
+    "static/layers/009/key_signs_out.f32": "239f85f666b62799c3690ea64ec92e1b4ee8aadefe5113975bbd7524aa196aa8",
+    "static/layers/009/post_norm.f32": "ea0f5a8225542773a0d3853d89e81f49f3f9b7754bedd87d7ed0c8c40b70d927",
+    "static/layers/009/q_norm.f32": "5a1f1321b357e5ea986ea4ad7328b61bd6b516e87bf399d51175040aecf3687c",
+    "static/layers/009/value_signs_in.f32": "2d08381b89898650589389a9b28efff1e7fda605e6d5e4eac9657197de538796",
+    "static/layers/009/value_signs_out.f32": "72ca1b8c151146f9de3e41607bc60598c2ade222728ffaf7d51e38e80ca6ee72",
+    "static/layers/010/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/010/input_norm.f32": "dc2a4d7f0174d703f05c079e3e24112aa5f48081f27837d070d628025ddbdfa2",
+    "static/layers/010/k_norm.f32": "6f6bf350a343d24ba78281c596b7c2658877819c7a711bcc1b876d022244233d",
+    "static/layers/010/key_signs_in.f32": "591a385ff7dc5d304887922c8308caed7d6d0be6d9557d5d8412f73e9d9b7526",
+    "static/layers/010/key_signs_out.f32": "392c69bd106a045772f7d48610ce38b10b88f33566ffe6f52989e744822f455f",
+    "static/layers/010/post_norm.f32": "3298da933e14041dd5b076badbb1d86d459aa8dba23b74af97f156b92d6ccc5a",
+    "static/layers/010/q_norm.f32": "2dc00bd2277655cd7dee16eee3f8ac25f4485014fe8f3ddfb600483e72be8de5",
+    "static/layers/010/value_signs_in.f32": "7c75fc6a763affbb0f3a45f22aa1fc09ea9aec88cc66ecf0bfb5fa8fd7ce98b2",
+    "static/layers/010/value_signs_out.f32": "efb05c41a74b9c24cc9234b7269be85317fd048058bce1c959a92a0432bada11",
+    "static/layers/011/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/011/input_norm.f32": "57ba39dd4d8de89fbbb7b9d632e8c369fda4cce403ac5d30fc6c58b303e4e30d",
+    "static/layers/011/k_norm.f32": "9807d996592a4600fe631e0f046acc01a0e4925f4ca945113bc37f155f53c3f9",
+    "static/layers/011/key_signs_in.f32": "34d8044eac9b40e39cecd900fa501e40f99e14b607f69c96d1321d5b8cdad53c",
+    "static/layers/011/key_signs_out.f32": "2e9816798bf1876e72c7c94b5648f4d1908ed3d59ab7e8c92a816092f468dd56",
+    "static/layers/011/post_norm.f32": "829973776fb18e85cb31ec4145719852a6c15d350cfba5922ec18dc90c6423b2",
+    "static/layers/011/q_norm.f32": "b9578e45feb28720e4ab3a7197426ea2d0f13f2f99a0f420b567272e24376785",
+    "static/layers/011/value_signs_in.f32": "0c1061c5cb152b1060f1e541fe7fc4b210fd14cb54b8409a75d01f4aa2192b1b",
+    "static/layers/011/value_signs_out.f32": "ba68509e69b03c79b86f9d92c234485fc9ff6a5506dcf5e313b16370711d0597",
+    "static/layers/012/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/012/input_norm.f32": "00cb3e668f328e5c394c886268163dd7a2425e433f97ea4f79b16e0f2bd377d9",
+    "static/layers/012/k_norm.f32": "3a7fb45094ddaafd1823d938224b4043ea3be8181ef8d2361a27d5d026b1c297",
+    "static/layers/012/key_signs_in.f32": "2ab3c95c0e49e1886d4de07aaeca92d16d6bfeee22225d3de32f92b0ee3c1190",
+    "static/layers/012/key_signs_out.f32": "e9719f6e89d74dd63fca66a9a9aed8ee6440347c188361a21c26aa7e4cd7b8b5",
+    "static/layers/012/post_norm.f32": "6e42ff8bfe955899c14a9a3b45661157b819f6e36cd6c03406726a4f53d8e8fb",
+    "static/layers/012/q_norm.f32": "5ad033f97c8f2c325683b03f662522151296ecf8ba7a278c98a1880274bb1990",
+    "static/layers/012/value_signs_in.f32": "1c3b384f2797bacc773562b47ea09e5cac3982be825a04e4df3e3001965d7763",
+    "static/layers/012/value_signs_out.f32": "db48df9afd013b471de7f33302c253302b8c0ccbdd07c875c4ac3697a76d56aa",
+    "static/layers/013/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/013/input_norm.f32": "59a1ae240826226d85d4405b2c853c0424893d8228e024232eaf85253f869fd4",
+    "static/layers/013/k_norm.f32": "1574d251aaf65aad3a91269a32899fbaf829bc63285a26cd3d3cccd1a0052a27",
+    "static/layers/013/key_signs_in.f32": "61c3001f81f589dd755b228673fd1a0df328100bdd3b3febb991802011f32c23",
+    "static/layers/013/key_signs_out.f32": "e6bc38084e58f1ad0edd84fa739a7d90e8d12aa7ec20be3aa988ee9eed385f92",
+    "static/layers/013/post_norm.f32": "69f11a7be8379b12263ddff77382453bcfbe8834353a83e5c7ccc0b46ae131fd",
+    "static/layers/013/q_norm.f32": "0636680c88f70c5a582d5f92812f723b8ea54c3262bb091ca5a4323fb8c4d1b4",
+    "static/layers/013/value_signs_in.f32": "b8a4983705753520a28a98395b8a40164794d9a540778d4e04d2e15dfc2bea47",
+    "static/layers/013/value_signs_out.f32": "5ba8ee7b69e368eafc66366d30d5e60c1a7def5eaacf502ed4ff8ad870268aa4",
+    "static/layers/014/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/014/input_norm.f32": "3856913e04524f3d1e6e9e95b07d43748dfde5d07d88108568476271bc32bc43",
+    "static/layers/014/k_norm.f32": "b5a4b0c6516d686a1e9e8893d74b6cb45b38258bfa868144cf13e7a03a65ec47",
+    "static/layers/014/key_signs_in.f32": "e290fe66c6a0d16959e9dd7a6ab6ba2fc18a67e1f4d1fa64338b107ee6c95204",
+    "static/layers/014/key_signs_out.f32": "4a0e0797308b99a288f92d118395c9bcb8ada3bee68c248cf043abbb226912e4",
+    "static/layers/014/post_norm.f32": "867ce748ea1334ab73424ce1d65c9160610907dffad90c9ab5cfee67977ab9a0",
+    "static/layers/014/q_norm.f32": "3b43072267026f0c4226bab1d84edd3f1d6b8eaf75960fb9b84afadbcc2567b5",
+    "static/layers/014/value_signs_in.f32": "b66b52d32d4b1a3aee6e58068f25762ab1e147d3f4c12f0e86e1eeaa43c97654",
+    "static/layers/014/value_signs_out.f32": "5666db13631ce1b4a8b97328a05b500106af29c2caf6e4e67fa5aac42069c150",
+    "static/layers/015/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/015/input_norm.f32": "c929aec3a48d78593808336a2169dd1e432f5b875c76a8769eab178f11c49038",
+    "static/layers/015/k_norm.f32": "3aabafe8a643faa3538d1a085a5bf45a54d99d2c53bb6344c2a9e5084e8c64a8",
+    "static/layers/015/key_signs_in.f32": "1366108289c3e907fef6ed2bfa8e56659f5df5ae54855bbf2bcdab28c9ab1a3d",
+    "static/layers/015/key_signs_out.f32": "df31b7df3e29e938bbb70188b3b8d31d44796fc4a2c716b41b8239ba9db18453",
+    "static/layers/015/post_norm.f32": "dd9492aaa104738a3ad9db25d3e0ff44401ff6184481fc066a4446bd52eb1c95",
+    "static/layers/015/q_norm.f32": "c3bb5b6b24960cd18ce70dcc5d2881ccdb8b81f63c061e1b4b18474be0de6826",
+    "static/layers/015/value_signs_in.f32": "2da6bd47c64907e78866381b09552da499ee920d6b0118db9f261ecdbbff3a7f",
+    "static/layers/015/value_signs_out.f32": "dbc1d6e0eada1f3ce11727a065eefe6cdd66365e8aead0c2a75c3c01bbf956e9",
+    "static/layers/016/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/016/input_norm.f32": "328b41a13e743ed1bab21458f31f5cc4be4e2f8ac2117333568e0971a5c6ab26",
+    "static/layers/016/k_norm.f32": "48b6f587ee11a2523ae6bf1023b432030758c853a85590bd96765e5cecd0290b",
+    "static/layers/016/key_signs_in.f32": "b28c5955b5dc6fd9fd5043fab74c0ab9839853738d2242e7511cf18f8e6c3b4e",
+    "static/layers/016/key_signs_out.f32": "5d9bb2761e0c3fca48eacfd250a68382a3fd51d38a3a59863b5e7c231f01c2af",
+    "static/layers/016/post_norm.f32": "03b63479a60e95404bda4b0f56122522f004b568e5e744a86b8cfef41e2cb077",
+    "static/layers/016/q_norm.f32": "f6383ac94da22aa7c465d75bb98a2c5562e9262f7bce7c52a9274ce34f509a89",
+    "static/layers/016/value_signs_in.f32": "4bdd2cebf3f6b7c071e5023a9f054b243106a22b176ca840a897f97784442f0d",
+    "static/layers/016/value_signs_out.f32": "27f2022198cb5994bea52e6885c874ab8a1aee62fc22579fe772f1005738619d",
+    "static/layers/017/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/017/input_norm.f32": "91f5e49c75c265fc54a13a191126bfd70494f43e6a1620beb6e37ab511cb484e",
+    "static/layers/017/k_norm.f32": "1dbdea50603f657f3783717b5359dba76f6ab916fb6b31735fb0bf3f6a1a97d7",
+    "static/layers/017/key_signs_in.f32": "7e2468c2fae7d40400cd5498ec91586325feff23d7d6a025abee8ab73a29db25",
+    "static/layers/017/key_signs_out.f32": "5bcc6be91f96bfb4f67b09763566e2061dffe8aa712c62ca6a58bf6b4136f690",
+    "static/layers/017/post_norm.f32": "69fc40488ab05b37694c3236109572d0da3805a49115ba190132a57d56f3443b",
+    "static/layers/017/q_norm.f32": "16aff669522d5fb7a905b985908982334dbc3af033f4d6c3d05a060c5bb74312",
+    "static/layers/017/value_signs_in.f32": "61b5f9b28220845f8a21228a01c7113047445b944768db81fdbaf7328bdb0fe9",
+    "static/layers/017/value_signs_out.f32": "9a333fd56323ff5a9144e47ff9a88387838f97f8ff20913a6b162a9b6d01a95e",
+    "static/layers/018/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/018/input_norm.f32": "a202990a34d614684b58c92a3a1a97f0997d372c7ea59d913735c39c32aa2e74",
+    "static/layers/018/k_norm.f32": "b26b67cff788151f593a3eb37f4f009db64bedc33c50d833dc053530daaed265",
+    "static/layers/018/key_signs_in.f32": "d7cc8b7867df0f33ea6d7876b2bf565ed5b6259e8632565620e9e7367445fae1",
+    "static/layers/018/key_signs_out.f32": "c0409ed0df5d80a780d084bea3b1da7aa793fdb590877c8f45391ceea36f7231",
+    "static/layers/018/post_norm.f32": "fee24671f5a064607c02625517b3ce83de4ee14c3b2a5a104dc9aadd9dedd46b",
+    "static/layers/018/q_norm.f32": "e04dab31b6b6393c3942b5861a6d60bfce4dee0fcaf14baa56540209becd7f92",
+    "static/layers/018/value_signs_in.f32": "2f4ebe5cb361ada3d06316b9d88a30e3b7c233e629fa5c342e590ee701bf243f",
+    "static/layers/018/value_signs_out.f32": "87d116eb13b17dd49b99cbffec5265af727b8d901489c597f4d3fe0302c962b4",
+    "static/layers/019/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/019/input_norm.f32": "ceeb7345f5f086f959f204fcf754297bb091601a8c24e5629dcff646a76329b3",
+    "static/layers/019/k_norm.f32": "7a1952d9a0a261e80778447bd641ed55db9519038bc14fa307ccaeda4476af53",
+    "static/layers/019/key_signs_in.f32": "415e9b74c5d6618f2f2f6b175cb4486ca5f124fc5ca27a05a3f4bd45ef2aa233",
+    "static/layers/019/key_signs_out.f32": "d1e113890394b4760773e0bf2630587ed213c2be508ee2f79240f15e453c1936",
+    "static/layers/019/post_norm.f32": "f38d634d6fac49380aaefa6db32a1d8aeb7eae25df84e8699f481ef7840615f8",
+    "static/layers/019/q_norm.f32": "2f20bd5b2511bbf5e0ddb775a97d7c3d188435ffed91896e015e92b1e6bbed68",
+    "static/layers/019/value_signs_in.f32": "97397be42d7e7a71e3f21cd206339de9afc011ef3bcfaebf3f6871783bd613d6",
+    "static/layers/019/value_signs_out.f32": "c472799f32db9d9c84ab9618e789a0c883d11a368c1577f0e09d9ed1ae34cdf9",
+    "static/layers/020/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/020/input_norm.f32": "81537005e2d7aea1a50a8b75a27f240c341677a35cfb85342fee54e87553167e",
+    "static/layers/020/k_norm.f32": "bbcd25ed98a95dcc19fad1aaf1fb3d07dbedeec717a10436aa5af8177d2d0bba",
+    "static/layers/020/key_signs_in.f32": "825f37e3e2d2444e5d62317adae784183c260cf98e25e970bbe49676cba7e362",
+    "static/layers/020/key_signs_out.f32": "2008fc637e977c4732efb08e32372ec7ceb6125d0487529035eeef6e21d0c538",
+    "static/layers/020/post_norm.f32": "554690ce3f3231edb9d159ebe1925f8546b0b83d2bb6a0c6d645e6324eddf6fc",
+    "static/layers/020/q_norm.f32": "722e9d12efc3342be19beb118f8695379a05df0de7e2dfee2c5983b15f8c4b5d",
+    "static/layers/020/value_signs_in.f32": "fbd270d5e0e3b4f719ca18aea7dfe85bb0f61209c88315aea3f28af763177400",
+    "static/layers/020/value_signs_out.f32": "16cbdf9caf8110059edc393f754a087567673bb29a311885ed7c5d95f0fc1709",
+    "static/layers/021/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/021/input_norm.f32": "e040b490c4d152c71d53aef148864980c73fd20acc9c7687984f94b848580d71",
+    "static/layers/021/k_norm.f32": "9c07835d0f9e72a64dfe71688d223752f91ae9241f700fc2ccbc335ea15ac393",
+    "static/layers/021/key_signs_in.f32": "f5ec44f75291752bf0d94f80d5ae83e7dc6f8574c8e59b85773e6c0c3da69ce0",
+    "static/layers/021/key_signs_out.f32": "dfd493e8b3e99f03a0d230a859d3ef017252dea71e0ebb0df9d55f741e6bb748",
+    "static/layers/021/post_norm.f32": "be307d07201dc7788f9889163703300265f6e1bec1acb47599c276ab9b7a0918",
+    "static/layers/021/q_norm.f32": "647b4ba38e7ea0ee04d2b07ffb26cdd928c327374aa4f27ab40f3e3bafdc11b3",
+    "static/layers/021/value_signs_in.f32": "5ccd6d6a1565dd9d9693ac327e82a916c53e871af79d70b3c5b7dd9f0d4948b1",
+    "static/layers/021/value_signs_out.f32": "bb23eb2aa6a5ffa9e6a62b05f8a12ce7d5933c0a4a24fc24cb66c0e7e5f2d5a8",
+    "static/layers/022/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/022/input_norm.f32": "945ff5c06589dc7f3d09927c8907a2e4c6595d132d623e82d8b078767d1c31a7",
+    "static/layers/022/k_norm.f32": "6d22fd1211ce74fb0b4a081ee01bb2ca6667328ffc23b961e48ec70a142bdbc6",
+    "static/layers/022/key_signs_in.f32": "4889453685e46fc685e6606ad81cd6252007a8522129559777f51ee971c662ba",
+    "static/layers/022/key_signs_out.f32": "78540d9cdbb0469f7ea0b321c07952b7ad6cd8038322e826f532246289993198",
+    "static/layers/022/post_norm.f32": "a7ec67662ec7fba6242c41c8ef2afbe70d2c7fa1628ad3961a386cafe1796166",
+    "static/layers/022/q_norm.f32": "02b481a2a1f2ba3653f6907700b20a9d50c70de133c0a42d10540c17a207e446",
+    "static/layers/022/value_signs_in.f32": "da732a4cdbd3a9f5e2601f2cddeb56fb282d28ad923a4a77ca137a3559e119a0",
+    "static/layers/022/value_signs_out.f32": "978b9a125062ffba28e722d6887086b1c06d4864f25a06344eed3464f0979876",
+    "static/layers/023/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/023/input_norm.f32": "07ad6013491d00a6850c5e8cbc78bcf49a095d16f631ca16dd721a5132d26553",
+    "static/layers/023/k_norm.f32": "c1c4f924715a94f8b5e4b6e8996cddf6e3222894fb9c107f19e51c213b2447b4",
+    "static/layers/023/key_signs_in.f32": "82c3cf19be78f1c5bcf826ba675fce8f4d29209a645c885861217831f2fac022",
+    "static/layers/023/key_signs_out.f32": "428e91eae6cf407fb23e0f259e38baff68fcef76cfdb75deb6e9e85f6e50cf62",
+    "static/layers/023/post_norm.f32": "d214d4b6631a2df09fa300f7188157b082de1354451336c0c6baf7a8b849c004",
+    "static/layers/023/q_norm.f32": "38a04a1c961dbbb2fcdf8c6123efb58a1150afdf799f0e12a1ff7e7eef45cc56",
+    "static/layers/023/value_signs_in.f32": "97ced26b2b83c56fd9da4564bacefde863e932537afe87dd8769270279a94b56",
+    "static/layers/023/value_signs_out.f32": "55ad71b3dcc0678d9d2516d2d87232bcf17a3968d3a1b88c45274129579722af",
+    "static/layers/024/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/024/input_norm.f32": "19a9e23aa92d8c398fdbd0af2e8cb94169599ab0dc9fdf16425b795ed732c607",
+    "static/layers/024/k_norm.f32": "eb299d77d4282adb939591bc31fdffc52c21b958333c12b43093b5db20712ef7",
+    "static/layers/024/key_signs_in.f32": "14bb3101d0bab5eff4c3d23e72262ef53fc820b81a9262b5164965e3d8f964bd",
+    "static/layers/024/key_signs_out.f32": "bb1a1fcc09cb7ca42bdcc974d2c2c975d60fe500d03b930cd5d1d07a2e6a421f",
+    "static/layers/024/post_norm.f32": "191312f8673063cf77e7ba718b1b02fd9b32600937b291da9e56dca13c6d01a0",
+    "static/layers/024/q_norm.f32": "ad1d661263a874b8b3a0deb5dcfb978ad11d61bf4800d7bea46edb68421d6a62",
+    "static/layers/024/value_signs_in.f32": "eee8e5329178be6bc5ff42335d71df88f6dbe879a408cd73b67f7c39dd9b384e",
+    "static/layers/024/value_signs_out.f32": "f6a5c6a9436f93f8b97c41d9456d10130356d1b015bd2c8f753810d307d03129",
+    "static/layers/025/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/025/input_norm.f32": "cf415258f481ac65a3c73101f8f1b52e08c12e2ada26b248ce04ee289d5a9d3b",
+    "static/layers/025/k_norm.f32": "67350ba6339a25336d04347194faaf8bbc8b9acdf74c69054c3d9507233cd11b",
+    "static/layers/025/key_signs_in.f32": "98b7ff9c7275c51f95370479bc0dceee881e8d7bed5544f73c2361ce996ebbe0",
+    "static/layers/025/key_signs_out.f32": "a6bd5a7e6680fb1417523f7cdc2b516a515119ebe65a2f486e26f438910eb798",
+    "static/layers/025/post_norm.f32": "4fafb19db3b222639fbf0552809e708e69fe92b1606e7b6b79125baed0d0a2fa",
+    "static/layers/025/q_norm.f32": "4493400140b1aa3450a8ee268e7af6f0dc8cd6a44a284e8a3778a77efac09fc6",
+    "static/layers/025/value_signs_in.f32": "a13b748dcd06bd9dacca3e39b02e75c47c8b3ac6d639e9123d10ccfe3a1926dc",
+    "static/layers/025/value_signs_out.f32": "4db8bcb3c304bc6eb02db2d06cb3fb5b669b9e103af3e8304b82173a825d1839",
+    "static/layers/026/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/026/input_norm.f32": "7914d2d274a20d5981030d217e1048dc537d0698df4671c7b3ff3f22182f118b",
+    "static/layers/026/k_norm.f32": "3b61b1e4663db5b0f013d93334f47fa456baa110029031653020745231b777a2",
+    "static/layers/026/key_signs_in.f32": "5861ed8dba25a1e17ad126387c723dc2a32a460538d2c2b59e3278fd1d3d8798",
+    "static/layers/026/key_signs_out.f32": "6d45b7018f7f235e378b3ee0b965506144cc5b966d3186c27a0cd2a7458d323b",
+    "static/layers/026/post_norm.f32": "3aba6cf2751b7e42f7b7d2b23763197567d818831b47b1166ab4486664e9817a",
+    "static/layers/026/q_norm.f32": "09169bf5a04ab2d438e690db0cff12370c1033f36249ad66cbb0df5c45198df4",
+    "static/layers/026/value_signs_in.f32": "f02c7289afb55d96e87c84161d7881668a1250ddf93717c607d201e582c87d0b",
+    "static/layers/026/value_signs_out.f32": "5caea29868e9374882a9d0fed178b90b71272f8ff2218c27f9ef9fdb12b942ae",
+    "static/layers/027/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/027/input_norm.f32": "bd9acc58256885bd60223a1433ddde0af6c3325073bb44d33bc4dae88eb4da10",
+    "static/layers/027/k_norm.f32": "fff03178535be51aba2e45fffa7bf6d9a2c1576870078e3686695a1808ac29d1",
+    "static/layers/027/key_signs_in.f32": "c9366fb2fd7b1243b2a64126b9d661886e6c37463973428eb5fe4620e9572c91",
+    "static/layers/027/key_signs_out.f32": "1ba8527c37a9498b871972bc29ae3bfa441c1c6a24bf8afc648da6a2efced37b",
+    "static/layers/027/post_norm.f32": "36110e4936bcddf19077ead3214e38954d03f4c6b6f3ca5f972930e4a8e8114c",
+    "static/layers/027/q_norm.f32": "c315af7694d7b4afee44de0e930fc007ecbbe51f83b84974e3e1d7c026fca41f",
+    "static/layers/027/value_signs_in.f32": "7b0e8f114749dd50aa31b0957e463f48e423de6d88c5aa2513749af4ede4df3d",
+    "static/layers/027/value_signs_out.f32": "f8a3b500a5d5039834a0521a71ae07f088af59567856e5f8082ff75d0c9993f6",
+    "static/layers/028/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/028/input_norm.f32": "745707fe8c5e27145492f9f76f4b7819982c5d51e58a38c8d577044c1d750f60",
+    "static/layers/028/k_norm.f32": "657fd8e1b4781c5c6fa50c32a0da7778064471bbc56645de101cac2bf17d9675",
+    "static/layers/028/key_signs_in.f32": "722b2d244ffdc00ba3b29169ab3932a49af69867490bf1ae87413db03163e8e4",
+    "static/layers/028/key_signs_out.f32": "94a52fd03d1293d4fc2d577128ac678cfbf09f7c8b07f5a9227ae5db27125158",
+    "static/layers/028/post_norm.f32": "3ba1bc7a4a81e0ab64faa0ae2b5144cac442278b2463d6dca82aaa75b248b3e6",
+    "static/layers/028/q_norm.f32": "d711bba039e04c2ec3e25e465def93d94285c49d925ec91dd55bcc29a64e9b6b",
+    "static/layers/028/value_signs_in.f32": "489dfb0b44e19ce1ad465d929582fe33a8cf90f1ae25376942961c0ca6a86216",
+    "static/layers/028/value_signs_out.f32": "d06b9c683080bc68b64c2b514d8123c609594afc46a50c6444a53c1f73a07ef9",
+    "static/layers/029/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/029/input_norm.f32": "41d5f5131adc45d2f4226a77cefa7571166baba70ae57edd1b6170cc244b0717",
+    "static/layers/029/k_norm.f32": "178c68abc0609f6bb5541e59b5a02748fb5d611c214bb8daa2cd409efd8b03e8",
+    "static/layers/029/key_signs_in.f32": "163f40b14b7531decb169e562132896717c499cae10e0f109348507337528efd",
+    "static/layers/029/key_signs_out.f32": "a640adf47e85a91b769ef0055cee98dcaab377e2beb90fc8b0213dcd298f074b",
+    "static/layers/029/post_norm.f32": "eac3863a4a175e14f5fa859904a17b4b7d1d36599d9132a0f347a43754416aae",
+    "static/layers/029/q_norm.f32": "7deade44b8d4830a2458f4fbbc3d4c35a556467d0b5551eb8f90d42c655ae6f0",
+    "static/layers/029/value_signs_in.f32": "8513ace659bb4a4997a9f6c0efb06aa30bcfe0495c7837a1235614a72f61d008",
+    "static/layers/029/value_signs_out.f32": "7d901aae89ebb0644b7e95cfe861be3daf3009467c63e59b69539ecac675eadf",
+    "static/layers/030/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/030/input_norm.f32": "ae7955dfc33d37f4b8bff28ae937dd05db73a19529e33e08750066d69a340977",
+    "static/layers/030/k_norm.f32": "6787cd7ee32528b994054d2c0dcc3457001f03200abc2c6d92f1ccd3d6910343",
+    "static/layers/030/key_signs_in.f32": "ab66fa6d872c1fc7ebe035564c6404bcde9aac65f217c506c6dd721286bed1ee",
+    "static/layers/030/key_signs_out.f32": "767d7df6407dd3c55734ac123834594a638a5b3bc3438a1997ff3d5c2a770367",
+    "static/layers/030/post_norm.f32": "f39512f056e2e39382c686ecbae6b68127146dad295477ac8cb16cf1017d5740",
+    "static/layers/030/q_norm.f32": "da4c0d61040a7f2f2777a11c936f5bb87152e441bddf182fa44de506284d89ae",
+    "static/layers/030/value_signs_in.f32": "1d44b67b2c9f73f5a7ffe2dc7a6941de02c8066de1bc1e6ebb3fe7db3207fd79",
+    "static/layers/030/value_signs_out.f32": "2abb8b53e9014ae83c388109eb151b3142fbb923e9c27385898cfd7018568fcd",
+    "static/layers/031/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/031/input_norm.f32": "c0e4c38caf562647142fbfafc86c9b2a5e2444eaf9341a614b767e3cc7da824d",
+    "static/layers/031/k_norm.f32": "fb5cef7cac98cd9cd21e1c288a72c55258c778d8a37fc933a127dc33ef15911d",
+    "static/layers/031/key_signs_in.f32": "1dd7903126b52169b03a8bd0ef5220703df6a58d6d082e5ac818c6a8824f1b6e",
+    "static/layers/031/key_signs_out.f32": "99526d9949eed2f8e115fc46b706a17e000e046a6a20713c831354fe08d37ff9",
+    "static/layers/031/post_norm.f32": "8bfc00ee0285c64b0a97d18407784c1a2e17303b6468a93e9ae80005453d1b6c",
+    "static/layers/031/q_norm.f32": "3bbb358d8ce9e1921313e852e00040d9c839efa25e9f13f115f0f0a30a6bf7a2",
+    "static/layers/031/value_signs_in.f32": "ecce337815729e2794ed817c8b73bd9cdd245e2e95268c404269e4f7981a09c4",
+    "static/layers/031/value_signs_out.f32": "e6c0660190151f2a74969c880f91ec62a38278a459b7157ccde7806f83b49cc9",
+    "static/layers/032/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/032/input_norm.f32": "164eb8fec5352c45c2852bcf0d8d7a786063825891b56c2aa6da2beed5117810",
+    "static/layers/032/k_norm.f32": "cd75da3e9c376edfbe72333ef5e36a7e5332b1900b5e29b4266afccb8136e75c",
+    "static/layers/032/key_signs_in.f32": "97f6bb79d0895b0d2849a3ba9cd79687e5d4d9c47fe861a9431ad1f392821ff5",
+    "static/layers/032/key_signs_out.f32": "0b8b97f5ce0a4d8e8a813f7801961759ae7e47d3ac69265322492eeba8877254",
+    "static/layers/032/post_norm.f32": "fc0c7e065fd8e769b1526c759f709e55ef2d539ea971d3fb5f8985a53cd3fb6d",
+    "static/layers/032/q_norm.f32": "c1bc8fe2a00545fda5c80ef6d6ac51c165af485a96b48ed1d26a9c0023233944",
+    "static/layers/032/value_signs_in.f32": "b7c9a7094ca54658391a813a36917c494800924d62b01d6dbe7ed8358ef889a2",
+    "static/layers/032/value_signs_out.f32": "d76b9b1aa7c04cb83a603a842fca97c835cbba04b46a70443ef02360b651cb32",
+    "static/layers/033/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/033/input_norm.f32": "6d6588b32136f032bd9170beb9d04de18886b91a5ffd94cfc9689195d9c2d0cd",
+    "static/layers/033/k_norm.f32": "675b34b61202db70de110895c60c1db9ec94495cd16ec6ce121014e1989963b3",
+    "static/layers/033/key_signs_in.f32": "f339bfb82540b5632aa41909da9dbb3faec252b3fe0b065b2e9a9b49c7c5ebca",
+    "static/layers/033/key_signs_out.f32": "63a600adaa6937a6739f499f193e98bee73d63bf990c09349a5c5aee88ff6c0d",
+    "static/layers/033/post_norm.f32": "9bb77e34bf416f07fa52752585f9f067d7c63daf76fb389a944b7ad7e6bcbbd9",
+    "static/layers/033/q_norm.f32": "150a77a507ffccc07639ddb73894b98bf4d32f6ba27774dd5f4ad27717d48500",
+    "static/layers/033/value_signs_in.f32": "34914a0cfb44abd24ddc035be3f73b1e1c9e73fda8390455887094cd928e0495",
+    "static/layers/033/value_signs_out.f32": "edbea996bfeaf65e6aefeb0ed0ecaa8d4315ba78f500db505f4bf83a43ad2b97",
+    "static/layers/034/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/034/input_norm.f32": "d2cff5191cf1b65ed1d105a25a3cefc4a1455f8a8d77caedf07bbafa335e538c",
+    "static/layers/034/k_norm.f32": "a002fae8bb3bc1fa924871b59d6902ac57b0186699ac261c3c2daa7a960aef79",
+    "static/layers/034/key_signs_in.f32": "946ae9ca0120a77c059caee49acff65eb7ff963ff762ccd68e74c5b1a652546d",
+    "static/layers/034/key_signs_out.f32": "c3827643972bf3ac6d75f3dd85da2ba028282b6dec24ff376f8985492e2e45e5",
+    "static/layers/034/post_norm.f32": "b2db860da749547e5767fd44f65cafa8483e6607184e0748649faa26aa05cc4a",
+    "static/layers/034/q_norm.f32": "e3d2507c9115fd1d01f37d4d4b6b41b33e6fafb131a7cf225d5aaa7343ba1e22",
+    "static/layers/034/value_signs_in.f32": "473cc7dc052d39771b0837748b83008c565833c70a8dc9ab573e372c8a494991",
+    "static/layers/034/value_signs_out.f32": "0cb01a83f54d342add500f9420fb26befdd7255d141914fb8110679f8f8319b4",
+    "static/layers/035/codebook.f32": "40768cd3e00cd30387dade27afc0c99603e06e8fe343e8d26832f14beb517f98",
+    "static/layers/035/input_norm.f32": "c5a80b6781942c6a2a1575f2836e0ac82fa6b80828fbedb0e5bc9d3ba3e0b243",
+    "static/layers/035/k_norm.f32": "255027fdb7c5614ee3716126da8e160336740c8631c8326f509802d458993c90",
+    "static/layers/035/key_signs_in.f32": "070ecdc521882ab3fc03d6d5fdea93a1b2dcc1791eea043723eb28e4e3284eb9",
+    "static/layers/035/key_signs_out.f32": "1c55b48bbc019a4d3b75c75c8ee8655fe5f55d940275441ed668edc36e5d557e",
+    "static/layers/035/post_norm.f32": "78a2769721aa748b976232b8940c6981c411d3783b61bead1d12cae61b15cde8",
+    "static/layers/035/q_norm.f32": "583e911569efb3208917924bf2e58b483f8724ca91a0c63ad179451f57f67a71",
+    "static/layers/035/value_signs_in.f32": "c431c1a85398656944c51966c3d71fcfdb967b6689d9df4f2473ebf411b18f68",
+    "static/layers/035/value_signs_out.f32": "521097e843238c1cfebc1bec68ea1efb93f3ce06adfa7ec1d72d2e61f282f1c1",
+    "turboquant_full_model": "aede8bb8cc783873d425dbacda092b22ac1e3ea3d4f728ba76a9ca061969a1b3"
+  },
+  "reference_ppl": {
+    "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-matched-20260910/layer-layer/ppl.json",
+    "sha256": "940e20d47a132295c58f740dc76ab2501d7602ff09ab866a10fa32fbc58be61c"
+  },
+  "correctness": "exact PPL/NLL; identical SHA256 for whole KV and all eight logits files",
+  "clock_observation": {
+    "path": "/mnt/d/TurboQuant-QNN/stages/decoder-seven-metrics-20260910/results/device-clock.json",
+    "sha256": "c8a76daac2e31fe676787f936313008e261da1d0f596a1665904aed9c36dc955",
+    "observation": {
+      "host_utc": "2026-09-10 05:14:28 UTC",
+      "device_clock_and_uptime": "Sat May 30 07:08:36 UTC 2026\r\n269269.40 2139912.68\r\n",
+      "measurement_clock": "native steady_clock; host UTC telemetry; device file mtimes are not used to establish freshness"
+    }
+  }
+}
