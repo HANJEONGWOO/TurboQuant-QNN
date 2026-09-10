@@ -11,6 +11,10 @@
 
 using namespace qnn_wrapper_api;
 
+#ifndef TQ_LAYER_SPLIT_KV_OPS
+#define TQ_LAYER_SPLIT_KV_OPS 0
+#endif
+
 namespace {
 std::map<std::string, std::vector<char>> static_buffers;
 
@@ -198,6 +202,23 @@ QNN_API ModelError_t QnnModel_composeGraphs(
           packed ? current_packed : current_norm, 4));
     }
   }
+#if TQ_LAYER_SPLIT_KV_OPS
+  VALIDATE(custom("encode_append", "TqKvEncodeAppendAllHeadTq4",
+      {"key", "value", "key_signs_in", "key_signs_out", "codebook",
+       "value_signs_in", "value_signs_out", "codebook", "position"},
+      chunk_outputs), error);
+  // Real tensor edges enforce encode -> attention ordering. Past planes stay
+  // read-only; never rely on overlapping app buffers to express dependencies.
+  std::vector<const char*> attention_inputs = {
+      "query", "past_packed_k", "past_packed_v", "past_norm_k", "past_norm_v",
+      "key_signs_in", "key_signs_out", "codebook", "value_signs_in",
+      "value_signs_out", "codebook", "position", "sequence_length",
+      "query_head_selector"};
+  for (const auto& name : chunk_names) attention_inputs.push_back(name.c_str());
+  VALIDATE(custom("attention", "TqDecodeAttentionTq4Chunk", attention_inputs,
+      {tensor("attention_context", intermediate(true), QNN_DATATYPE_FLOAT_32,
+              query, 4)}), error);
+#else
   chunk_outputs.push_back(tensor("attention_context", intermediate(true),
                                   QNN_DATATYPE_FLOAT_32, query, 4));
   VALIDATE(custom("encode_attention", "TqEncodeAppendAttentionTq4Chunk",
@@ -206,6 +227,7 @@ QNN_API ModelError_t QnnModel_composeGraphs(
        "codebook", "value_signs_in", "value_signs_out", "codebook",
        "position", "sequence_length", "query_head_selector"},
       chunk_outputs), error);
+#endif
   VALIDATE(custom("context_cast", "TqDecoderCastF32F16", {"attention_context"},
       {tensor("context_f16", intermediate(), QNN_DATATYPE_FLOAT_16, query, 4)}),
       error);

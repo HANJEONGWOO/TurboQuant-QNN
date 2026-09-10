@@ -3915,16 +3915,26 @@ RunnerOptions read_runner_options(const CliArgs& args) {
   }
   if (result.decoder_execution_plan == "encode-attention")
     result.decoder_execution_plan = "layer-fused";
+  if (result.decoder_execution_plan == "decoder-layer-split")
+    result.decoder_execution_plan = "decoder-layer-separate-encode-attention";
+  if (result.decoder_execution_plan == "decoder-layer" ||
+      result.decoder_execution_plan == "decoder-layer-fused")
+    result.decoder_execution_plan = "decoder-layer-fused-encode-attention";
   if (result.decoder_execution_plan != "head-head" &&
       result.decoder_execution_plan != "head-layer" &&
       result.decoder_execution_plan != "layer-head" &&
       result.decoder_execution_plan != "layer-layer" &&
       result.decoder_execution_plan != "layer-fused" &&
-      result.decoder_execution_plan != "decoder-layer") {
+      result.decoder_execution_plan != "decoder-layer-separate-encode-attention" &&
+      result.decoder_execution_plan != "decoder-layer-fused-encode-attention") {
     fail("--decoder-execution-plan must be auto, head-head, head-layer, "
-         "layer-head, layer-layer, layer-fused or decoder-layer");
+         "layer-head, layer-layer, decoder-layer-separate-encode-attention, "
+         "decoder-layer-fused-encode-attention, "
+         "layer-fused (legacy aliases: decoder-layer-split, decoder-layer-fused, "
+         "decoder-layer, encode-attention)");
   }
-  if (result.decoder_execution_plan == "decoder-layer" &&
+  if ((result.decoder_execution_plan == "decoder-layer-separate-encode-attention" ||
+       result.decoder_execution_plan == "decoder-layer-fused-encode-attention") &&
       (result.decoder_backend != "htp" || result.kv_mode != "tq4-lm-wht")) {
     fail("decoder-layer requires HTP decoder and tq4-lm-wht");
   }
@@ -4225,7 +4235,7 @@ class FullModelRunner {
         fail("chunk_ppl_128 bounded diagnostic accepts only --chunk-limit 1");
       }
     } else {
-      if (options_.decoder_execution_plan == "decoder-layer")
+      if (decoder_layer_mode())
         fail("decoder-layer currently requires chunk_ppl_128");
       if (options_.chunk_size_overridden) {
         fail("--chunk-size requires a chunk_ppl_128 plan");
@@ -4745,6 +4755,10 @@ class FullModelRunner {
                 configure_error.data(), configure_error.size()) != TQ_STATUS_OK) {
           fail("decoder-layer configuration failed: " + std::string(configure_error.data()));
         }
+        if (decoder_layer_mode() && tq_decoder_layer_htp_set_split(
+                options_.decoder_execution_plan == "decoder-layer-separate-encode-attention" ? 1U : 0U)
+                != TQ_STATUS_OK)
+          fail("decoder-layer execution-plan selection failed");
         std::cout << "DECODER_ADAPTER_READY backend=htp adapter_dir="
                   << options_.decoder_adapter_dir
                   << " runtime=shared_append hidden_storage=rpcmem"
@@ -5188,7 +5202,8 @@ class FullModelRunner {
                 << adapter_transient_regs
                 << " adapter_rejected_calls=" << adapter_rejected
                 << " granularity="
-                << (fused_ea_attention ? "fused" :
+                << (options_.decoder_execution_plan == "decoder-layer-separate-encode-attention" ? "integrated" :
+                    fused_ea_attention ? "fused" :
                     layer_append ? "layer" : "head")
                 << " executes_per_logical_call=" << append_executes_per_call
                 << " host_fallback=0 pid=" << getpid() << '\n';
@@ -5298,7 +5313,8 @@ class FullModelRunner {
                 << adapter_transient_regs
                 << " adapter_rejected_calls=" << adapter_rejected
                 << " granularity="
-                << (fused_ea_attention ? "fused" :
+                << (options_.decoder_execution_plan == "decoder-layer-separate-encode-attention" ? "integrated" :
+                    fused_ea_attention ? "fused" :
                     head_attention ? "head" : "layer")
                 << " executes_per_logical_call="
                 << attention_executes_per_call
@@ -5601,7 +5617,8 @@ class FullModelRunner {
   }
 
   bool decoder_layer_mode() const {
-    return options_.decoder_execution_plan == "decoder-layer";
+    return options_.decoder_execution_plan == "decoder-layer-separate-encode-attention" ||
+           options_.decoder_execution_plan == "decoder-layer-fused-encode-attention";
   }
 
   bool chunk_canary_mode() const {
@@ -5988,7 +6005,9 @@ class FullModelRunner {
         decode_metrics.prior_key_vectors = prior;
         decode_metrics.prior_value_vectors = prior;
         std::cout << "HTP_GRAPH step=" << step << " layer=" << layer
-                  << " op=decoder_layer graph=tq_decoder_layer_l"
+                  << " op=decoder_layer graph=tq_decoder_layer_"
+                  << (options_.decoder_execution_plan == "decoder-layer-separate-encode-attention" ? "split_" : "")
+                  << "l"
                   << three_digits(layer) << "_r" << rows
                   << " resident=1 pid=" << getpid() << '\n';
       } else if (options_.decoder_execution_plan == "layer-fused") {
@@ -6878,7 +6897,9 @@ void usage() {
                "[--kv-append-adapter-dir DIR] "
                "[--attention-backend cpu|htp] "
                "[--attention-adapter-dir DIR] "
-               "[--decoder-execution-plan auto|head-head|head-layer|layer-head|layer-layer|layer-fused|encode-attention|decoder-layer] "
+               "[--decoder-execution-plan auto|head-head|head-layer|layer-head|layer-layer|"
+               "decoder-layer-separate-encode-attention|decoder-layer-fused-encode-attention|"
+               "layer-fused|encode-attention|decoder-layer|decoder-layer-split|decoder-layer-fused] "
                "[--decoder-backend cpu|htp] "
                "[--decoder-adapter-dir DIR] "
                "[--cpu-attention-algorithm two-pass|packed-online] "

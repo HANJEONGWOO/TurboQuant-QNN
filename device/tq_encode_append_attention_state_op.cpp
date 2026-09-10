@@ -146,6 +146,67 @@ extern "C" uint32_t tqEncodeAppendAttentionTq4ChunkImpl(
       value_norm, context, nullptr, 0, &current);
 }
 
+// Split graph counterpart: the 32 current slots are explicit read-only
+// inputs produced by TqKvEncodeAppendAllHeadTq4 in the same QNN graph.
+// Only the wrapper changes; the attention arithmetic is the fused raw kernel.
+extern "C" uint32_t tqDecodeAttentionTq4ChunkImpl(
+    QHPI_RuntimeHandle* runtime, uint32_t num_outputs, QHPI_Tensor** outputs,
+    uint32_t num_inputs, const QHPI_Tensor* const* inputs) {
+  if (num_inputs != 46 || num_outputs != 1 || inputs == nullptr ||
+      outputs == nullptr || outputs[0] == nullptr ||
+      qhpi_tensor_raw_data(outputs[0]) == nullptr) return 1;
+  for (uint32_t i = 0; i < num_inputs; ++i) {
+    if (inputs[i] == nullptr || qhpi_tensor_raw_data(inputs[i]) == nullptr) return 1;
+  }
+  const QHPI_Shape q = qhpi_tensor_shape(inputs[0]);
+  const QHPI_Shape past = qhpi_tensor_shape(inputs[1]);
+  if (q.rank != 4 || q.dims[0] != 1 || q.dims[1] == 0 || q.dims[1] > 128 ||
+      q.dims[2] == 0 || q.dims[2] > 512 || q.dims[2] % kKvHeads != 0 ||
+      q.dims[3] != 128 || past.rank != 4 || past.dims[2] == 0 ||
+      past.dims[2] > std::numeric_limits<int32_t>::max()) return 1;
+  const auto rows = static_cast<uint32_t>(q.dims[1]);
+  const auto heads = static_cast<uint32_t>(q.dims[2]);
+  const auto capacity = static_cast<uint32_t>(past.dims[2]);
+  if (!shape4(inputs[1], 1, kKvHeads, capacity, 64) ||
+      !shape4(inputs[2], 1, kKvHeads, capacity, 64) ||
+      !shape4(inputs[3], 1, kKvHeads, capacity, 1) ||
+      !shape4(inputs[4], 1, kKvHeads, capacity, 1) ||
+      !shape4(outputs[0], 1, rows, heads, 128)) return 1;
+  int32_t position = 0, sequence_length = 0, selector = -1;
+  if (!scalar(inputs[11], &position) || position < 0 ||
+      !scalar(inputs[12], &sequence_length) || sequence_length <= 0 ||
+      !scalar(inputs[13], &selector) || selector != -1 ||
+      static_cast<uint64_t>(position) + rows !=
+          static_cast<uint32_t>(sequence_length) ||
+      static_cast<uint32_t>(sequence_length) > capacity) return 1;
+  const float* transforms[6];
+  for (uint32_t i = 0; i < 6; ++i) {
+    if (!shape4(inputs[5 + i], 1, 1, 1, i % 3 == 2 ? 16u : 128u)) return 1;
+    transforms[i] = static_cast<const float*>(qhpi_tensor_raw_data(inputs[5 + i]));
+  }
+  TqTq4RawCurrent current{};
+  for (uint32_t h = 0; h < kKvHeads; ++h) {
+    if (!shape4(inputs[14 + h], 1, 1, rows, 64) ||
+        !shape4(inputs[22 + h], 1, 1, rows, 64) ||
+        !shape4(inputs[30 + h], 1, 1, rows, 1) ||
+        !shape4(inputs[38 + h], 1, 1, rows, 1)) return 1;
+    // RawCurrent is shared with the writer; the attention helper only reads it.
+    current.packed_key[h] = static_cast<uint8_t*>(qhpi_tensor_raw_data(inputs[14 + h]));
+    current.packed_value[h] = static_cast<uint8_t*>(qhpi_tensor_raw_data(inputs[22 + h]));
+    current.key_norm[h] = static_cast<Float16*>(qhpi_tensor_raw_data(inputs[30 + h]));
+    current.value_norm[h] = static_cast<Float16*>(qhpi_tensor_raw_data(inputs[38 + h]));
+  }
+  const TqTq4RawGeometry geometry = {
+      rows, heads, kKvHeads, 128, capacity, static_cast<uint32_t>(position), selector};
+  return tqDecodeAttentionTq4Raw(runtime, &geometry, transforms,
+      static_cast<const float*>(qhpi_tensor_raw_data(inputs[0])),
+      static_cast<const uint8_t*>(qhpi_tensor_raw_data(inputs[1])),
+      static_cast<const uint8_t*>(qhpi_tensor_raw_data(inputs[2])),
+      static_cast<const Float16*>(qhpi_tensor_raw_data(inputs[3])),
+      static_cast<const Float16*>(qhpi_tensor_raw_data(inputs[4])),
+      static_cast<float*>(qhpi_tensor_raw_data(outputs[0])), nullptr, 0, &current);
+}
+
 #if TQ_EA_DDR_ONLY
 #define TQ_CHUNK_MEMORY QHPI_MemLoc_DDR_Only
 #else
@@ -167,6 +228,16 @@ static QHPI_Tensor_Signature_v1 chunk_outputs[] = {
     TQ_CHUNK_SIG8(QHPI_QUInt8), TQ_CHUNK_SIG8(QHPI_QUInt8),
     TQ_CHUNK_SIG8(QHPI_Float16), TQ_CHUNK_SIG8(QHPI_Float16),
     TQ_CHUNK_SIG(QHPI_Float32)};
+static QHPI_Tensor_Signature_v1 split_inputs[] = {
+    TQ_CHUNK_SIG(QHPI_Float32),
+    TQ_CHUNK_SIG(QHPI_QUInt8), TQ_CHUNK_SIG(QHPI_QUInt8),
+    TQ_CHUNK_SIG(QHPI_Float16), TQ_CHUNK_SIG(QHPI_Float16),
+    TQ_CHUNK_SIG(QHPI_Float32), TQ_CHUNK_SIG(QHPI_Float32), TQ_CHUNK_SIG(QHPI_Float32),
+    TQ_CHUNK_SIG(QHPI_Float32), TQ_CHUNK_SIG(QHPI_Float32), TQ_CHUNK_SIG(QHPI_Float32),
+    TQ_CHUNK_SIG(QHPI_Int32), TQ_CHUNK_SIG(QHPI_Int32), TQ_CHUNK_SIG(QHPI_Int32),
+    TQ_CHUNK_SIG8(QHPI_QUInt8), TQ_CHUNK_SIG8(QHPI_QUInt8),
+    TQ_CHUNK_SIG8(QHPI_Float16), TQ_CHUNK_SIG8(QHPI_Float16)};
+static QHPI_Tensor_Signature_v1 split_outputs[] = {TQ_CHUNK_SIG(QHPI_Float32)};
 #undef TQ_CHUNK_SIG8
 #undef TQ_CHUNK_SIG
 #undef TQ_CHUNK_MEMORY
@@ -200,6 +271,17 @@ static QHPI_OpInfo_v1 chunk_op = {
 
 void register_tq_encode_append_attention_state_ops() {
   qhpi_register_ops_v1(1, &chunk_op, THIS_PKG_NAME_STR);
+  static QHPI_Kernel_v1 split_kernel = chunk_kernel;
+  split_kernel.function_name = THIS_PKG_NAME_STR "::tqDecodeAttentionTq4ChunkImpl";
+  split_kernel.function = tqDecodeAttentionTq4ChunkImpl;
+  split_kernel.min_inputs = 46;
+  split_kernel.input_signature = split_inputs;
+  split_kernel.min_outputs = 1;
+  split_kernel.output_signature = split_outputs;
+  static QHPI_OpInfo_v1 split_op = chunk_op;
+  split_op.name = THIS_PKG_NAME_STR "::TqDecodeAttentionTq4Chunk";
+  split_op.kernels = &split_kernel;
+  qhpi_register_ops_v1(1, &split_op, THIS_PKG_NAME_STR);
 #if TQ_EA_DDR_ONLY && !defined(PREPARE_DISABLED)
   // A DDR-only kernel signature is a matcher, not a sufficient placement
   // directive: the centralized QNN pass otherwise inserts TCM conversions.
@@ -214,5 +296,11 @@ void register_tq_encode_append_attention_state_ops() {
   properties.is_flat.set_at_and_above(0);
   properties.is_main_memory.set_at_and_above(0);
   (void)hnnx::register_tensor_properties(THIS_PKG_NAME_STR, std::move(properties));
+  DefProperties::TensorInfoBuilder split_properties(
+      THIS_PKG_NAME_STR, DefProperties::Op("TqDecodeAttentionTq4Chunk"));
+  split_properties.num_outputs = 1;
+  split_properties.is_flat.set_at_and_above(0);
+  split_properties.is_main_memory.set_at_and_above(0);
+  (void)hnnx::register_tensor_properties(THIS_PKG_NAME_STR, std::move(split_properties));
 #endif
 }

@@ -31,6 +31,10 @@ from typing import Mapping, Sequence
 import numpy as np
 import torch
 import torch.nn.functional as functional
+from turboquant_qnn.runtime.execution_plans import (
+    DECODER_LAYER_ALIASES, DECODER_LAYER_PLANS, EXECUTION_PLANS,
+    canonical_execution_plan, decoder_layer_graph_name,
+)
 
 from scripts.runtime.full_model import (
     _parse_attention_backend_summary,
@@ -653,6 +657,12 @@ def run_host(args: argparse.Namespace) -> None:
     print(f"wrote {output}", flush=True)
 
 
+def _resolve_evidence_plan(plan: str, **backends: str) -> str:
+    # The scorer must still read immutable pre-alias logs and their old tags.
+    # New runs emit descriptive names; historical logs/tags remain immutable.
+    return plan if plan in DECODER_LAYER_ALIASES else _resolve_decoder_execution_plan(plan, **backends)
+
+
 def _device_evidence_tag(
     policy: str,
     attention_backend: str,
@@ -664,7 +674,7 @@ def _device_evidence_tag(
     decoder_backend: str = "cpu",
     decoder_execution_plan: str = "head-layer",
 ) -> str:
-    decoder_execution_plan = _resolve_decoder_execution_plan(
+    decoder_execution_plan = _resolve_evidence_plan(
         decoder_execution_plan, kv_append_backend=kv_append_backend,
         attention_backend=attention_backend,
     )
@@ -703,9 +713,9 @@ def _device_evidence_tag(
         or kv_store != "rpcmem"
     ):
         raise ValueError("explicit fused/granularity plans require HTP append, HTP attention and rpcmem")
-    if decoder_execution_plan in ("layer-fused", "decoder-layer") and policy != "tq4-lm-wht":
+    if decoder_execution_plan in ("layer-fused", *DECODER_LAYER_PLANS) and policy != "tq4-lm-wht":
         raise ValueError("fused plans require tq4-lm-wht")
-    if decoder_execution_plan == "decoder-layer" and decoder_backend != "htp":
+    if decoder_execution_plan in DECODER_LAYER_PLANS and decoder_backend != "htp":
         raise ValueError("decoder-layer requires the HTP resident decoder")
     if attention_backend == "htp":
         tag = f"{policy}.htp_attention"
@@ -951,11 +961,11 @@ def _verify_device_evidence(
     decoder_backend: str = "cpu",
     decoder_execution_plan: str = "head-layer",
 ) -> tuple[dict[str, object], dict[str, object]]:
-    decoder_execution_plan = _resolve_decoder_execution_plan(
+    decoder_execution_plan = _resolve_evidence_plan(
         decoder_execution_plan, kv_append_backend=kv_append_backend,
         attention_backend=attention_backend,
     )
-    if (decoder_execution_plan == "decoder-layer"
+    if (decoder_execution_plan in DECODER_LAYER_PLANS
             and manifest_weight_profile(manifest) != WEIGHT_PROFILE_ALL_FP16):
         raise ValueError("decoder-layer requires the all-FP16 linear artifact")
     evidence_tag = _device_evidence_tag(
@@ -995,7 +1005,7 @@ def _verify_device_evidence(
 
     num_layers = int(manifest["model"]["num_hidden_layers"])
     expected_htp_calls = CHUNK_COUNT * (
-        num_layers * (1 if decoder_execution_plan == "decoder-layer" else len(LINEAR_NAMES)) + 1
+        num_layers * (1 if decoder_execution_plan in DECODER_LAYER_PLANS else len(LINEAR_NAMES)) + 1
     )
     expected_kv_commits = CHUNK_COUNT * num_layers
     expected_chunk_report = {
@@ -1039,11 +1049,11 @@ def _verify_device_evidence(
     if not isinstance(kv_append, Mapping):
         raise RuntimeError("run metrics KV append backend evidence is missing")
     kv_heads = int(manifest["model"]["num_key_value_heads"])
-    fused = decoder_execution_plan in ("layer-fused", "decoder-layer")
+    fused = decoder_execution_plan in ("layer-fused", *DECODER_LAYER_PLANS)
     append_executes = (0 if fused else
                        1 if decoder_execution_plan.startswith("layer-") else kv_heads * 2)
     attention_executes = (
-        0 if decoder_execution_plan == "decoder-layer" else
+        0 if decoder_execution_plan in DECODER_LAYER_PLANS else
         int(manifest["model"]["num_attention_heads"])
         if decoder_execution_plan.endswith("-head") else 1
     )
@@ -1095,7 +1105,7 @@ def _verify_device_evidence(
         "adapter_rejected_calls": 0,
         "dispatch": (
             "cpu_reference" if attention_backend == "cpu" else
-            "one_decoder_layer_graph" if decoder_execution_plan == "decoder-layer" else
+            "one_decoder_layer_graph" if decoder_execution_plan in DECODER_LAYER_PLANS else
             "one_layer_fused_encode_append_attention" if fused else
             "one_query_head" if decoder_execution_plan.endswith("-head") else "one_layer_all_heads"
         ),
@@ -1116,7 +1126,7 @@ def _verify_device_evidence(
             "adapter_persistent_mem_registrations",
         ):
             value = attention.get(key)
-            if decoder_execution_plan == "decoder-layer" and key != "adapter_persistent_mem_registrations":
+            if decoder_execution_plan in DECODER_LAYER_PLANS and key != "adapter_persistent_mem_registrations":
                 if value != 0:
                     mismatched_attention[key] = (value, 0)
             elif not isinstance(value, int) or value <= 0:
@@ -1153,7 +1163,7 @@ def _verify_device_evidence(
         if kv_append != parsed_append or attention != parsed_attention:
             raise RuntimeError("run metrics append/attention counters differ from the log")
         capacity = None
-        if decoder_execution_plan == "decoder-layer":
+        if decoder_execution_plan in DECODER_LAYER_PLANS:
             capacity_mode = metrics.get("kv_capacity")
             if capacity_mode not in ("plan", "active"):
                 raise RuntimeError("decoder-layer KV capacity evidence is missing")
@@ -1212,7 +1222,7 @@ def _verify_device_evidence(
         != sha256_bytes(serialized_stage)
     ):
         raise RuntimeError("run metrics stage provenance binding differs")
-    if decoder_execution_plan == "decoder-layer":
+    if decoder_execution_plan in DECODER_LAYER_PLANS:
         receipt = provenance.get("decoder_layer_build_receipt")
         files = stage_provenance.get("files")
         receipt_name = "kv_attention/decoder_layer/decoder_layer_receipt.json"
@@ -1224,6 +1234,11 @@ def _verify_device_evidence(
                 or re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"]) is None
                 or receipt["sha256"] != files.get(receipt_name)):
             raise RuntimeError("decoder-layer build receipt is not bound to stage provenance")
+        if (decoder_execution_plan != "decoder-layer" and
+                (not isinstance(receipt.get("execution_plan"), str) or
+                 canonical_execution_plan(receipt["execution_plan"]) !=
+                 canonical_execution_plan(decoder_execution_plan))):
+            raise RuntimeError("decoder-layer build receipt execution plan differs")
         contexts = receipt.get("contexts")
         if not isinstance(contexts, list) or len(contexts) != num_layers:
             raise RuntimeError("decoder-layer context inventory differs")
@@ -1236,7 +1251,7 @@ def _verify_device_evidence(
                     or descriptor["layer"] != layer
                     or type(descriptor.get("context_index")) is not int
                     or descriptor["context_index"] != context_index
-                    or descriptor.get("graph_name") != f"tq_decoder_layer_l{layer:03d}_r128"
+                    or descriptor.get("graph_name") != decoder_layer_graph_name(layer, 128, decoder_execution_plan)
                     or descriptor.get("binary") != binary
                     or type(descriptor.get("bytes")) is not int or descriptor["bytes"] <= 0
                     or not isinstance(descriptor.get("sha256"), str)
@@ -1401,7 +1416,7 @@ def run_score_device(args: argparse.Namespace) -> None:
         "policy": args.policy,
         "kv_append_backend": getattr(args, "kv_append_backend", "cpu"),
         "decoder_backend": getattr(args, "decoder_backend", "cpu"),
-        "decoder_execution_plan": _resolve_decoder_execution_plan(
+        "decoder_execution_plan": _resolve_evidence_plan(
             getattr(args, "decoder_execution_plan", "head-layer"),
             kv_append_backend=getattr(args, "kv_append_backend", "cpu"),
             attention_backend=getattr(args, "attention_backend", "cpu"),
@@ -1542,8 +1557,7 @@ def parse_args() -> argparse.Namespace:
     )
     device.add_argument(
         "--decoder-execution-plan",
-        choices=("auto", "head-head", "head-layer", "layer-head", "layer-layer",
-                 "layer-fused", "encode-attention", "decoder-layer"),
+        choices=EXECUTION_PLANS,
         default="head-layer",
         help="verify the selected plan's exact evidence; default preserves legacy head-layer receipts",
     )

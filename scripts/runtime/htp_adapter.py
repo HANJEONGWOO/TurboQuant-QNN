@@ -128,6 +128,7 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         'static constexpr auto sg_opNameTqAttentionTq4 = "TqDecodeAttentionTq4";\n'
         'static constexpr auto sg_opNameTqEncodeAppendAttentionTq4 = "TqEncodeAppendAttentionTq4";\n'
         'static constexpr auto sg_opNameTqEncodeAppendAttentionTq4Chunk = "TqEncodeAppendAttentionTq4Chunk";\n'
+        'static constexpr auto sg_opNameTqDecodeAttentionTq4Chunk = "TqDecodeAttentionTq4Chunk";\n'
         'static constexpr auto sg_opNameTqDecoderRmsNorm = "TqDecoderRmsNorm";\n'
         'static constexpr auto sg_opNameTqDecoderHeadNormRope = "TqDecoderHeadNormRope";\n'
         'static constexpr auto sg_opNameTqDecoderCastF16F32 = "TqDecoderCastF16F32";\n'
@@ -140,7 +141,7 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         'static std::array<const char *, 4> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton}};',
-        'static std::array<const char *, 19> sg_opNames{\n'
+        'static std::array<const char *, 20> sg_opNames{\n'
         '    {sg_opNameRelu, sg_opNameMaxPool2d, sg_opNameSoftmax,\n'
         '     sg_opNameSoftmaxCrouton, sg_opNameTqKvAppendFp16,\n'
         '     sg_opNameTqKvAppendTq4, sg_opNameTqAttentionFp16,\n'
@@ -148,6 +149,7 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
         '     sg_opNameTqKvEncodeAppendAllHeadTq4,\n'
         '     sg_opNameTqAttentionTq4, sg_opNameTqEncodeAppendAttentionTq4,\n'
         '     sg_opNameTqEncodeAppendAttentionTq4Chunk,\n'
+        '     sg_opNameTqDecodeAttentionTq4Chunk,\n'
         '     sg_opNameTqDecoderRmsNorm,\n'
         '     sg_opNameTqDecoderHeadNormRope, sg_opNameTqDecoderCastF16F32,\n'
         '     sg_opNameTqDecoderCastF32F16, sg_opNameTqDecoderResidualRmsNorm,\n'
@@ -191,6 +193,10 @@ def patch_interface(path: Path, *, profiled: bool) -> None:
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqEncodeAppendAttentionTq4Chunk) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 16 ||
         opConfig.v1.numOfOutputs != 33)
+      return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
+  }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecodeAttentionTq4Chunk) {{
+    if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 46 ||
+        opConfig.v1.numOfOutputs != 1)
       return QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE;
   }} else if (std::string(opConfig.v1.typeName) == sg_opNameTqDecoderRmsNorm) {{
     if (opConfig.v1.numOfParams != 0 || opConfig.v1.numOfInputs != 3 ||

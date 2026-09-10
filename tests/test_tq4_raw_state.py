@@ -58,6 +58,8 @@ extern "C" uint32_t tqEncodeAppendAttentionTq4Impl(
     QHPI_RuntimeHandle*,uint32_t,QHPI_Tensor**,uint32_t,const QHPI_Tensor*const*);
 extern "C" uint32_t tqEncodeAppendAttentionTq4ChunkImpl(
     QHPI_RuntimeHandle*,uint32_t,QHPI_Tensor**,uint32_t,const QHPI_Tensor*const*);
+extern "C" uint32_t tqDecodeAttentionTq4ChunkImpl(
+    QHPI_RuntimeHandle*,uint32_t,QHPI_Tensor**,uint32_t,const QHPI_Tensor*const*);
 extern "C" uint32_t tqKvEncodeAppendAllHeadTq4Impl(
     QHPI_RuntimeHandle*,uint32_t,QHPI_Tensor**,uint32_t,const QHPI_Tensor*const*);
 QHPI_Tensor tensor(void* data,size_t a,size_t b,size_t c,size_t d) {
@@ -104,6 +106,11 @@ int main() {
   QHPI_Tensor* outputs[33];
   for(int i=0;i<32;++i) outputs[i]=&current[i];
   outputs[32]=&out;
+  const QHPI_Tensor* split_inputs[46]={&q,&past_k,&past_v,&past_nk,&past_nv,
+                                     &si,&ss,&cb,&si,&ss,&cb,&p,&seq,&sel};
+  for(int i=0;i<32;++i) split_inputs[14+i]=&current[i];
+  const QHPI_Tensor* append_inputs[]={&k,&v,&si,&ss,&cb,&si,&ss,&cb,&p};
+  QHPI_Tensor* split_outputs[]={&out};
   auto bind=[&](bool detached) {
     for(int h=0;h<kh;++h) {
       current[h]=tensor(detached?scratch.data()+h*pchunk:
@@ -142,8 +149,9 @@ int main() {
     return 0;
   }
 #endif
+  for(bool split: {false,true}) {
   for(bool detached: {false,true}) {
-    for(uint32_t slices: {1u,2u}) {
+    for(uint32_t slices: {1u,2u,6u,8u}) {
       std::fill(old.begin(),old.end(),0xa5);
       std::fill(state.begin(),state.end(),0xa5);
       for(int chunk=0;chunk<2;++chunk) {
@@ -169,7 +177,19 @@ int main() {
               query.data(),old.data()+pk,old.data()+pv,
               reinterpret_cast<const Float16*>(old.data()+nk),
               reinterpret_cast<const Float16*>(old.data()+nv),expected.data(),nullptr,0)==0);
-          assert(tqEncodeAppendAttentionTq4ChunkImpl(&runtime,33,outputs,16,inputs)==0);
+          if(!split) assert(tqEncodeAppendAttentionTq4ChunkImpl(&runtime,33,outputs,16,inputs)==0);
+        }
+        if(split) {
+          // QNN may independently choose thread counts for the two ops.
+          QHPI_RuntimeHandle encoder{3,0};
+          for(uint32_t slice=0;slice<3;++slice) {
+            encoder.slice=slice;
+            assert(tqKvEncodeAppendAllHeadTq4Impl(&encoder,32,outputs,9,append_inputs)==0);
+          }
+          for(uint32_t slice=0;slice<slices;++slice) {
+            runtime.slice=slice;
+            assert(tqDecodeAttentionTq4ChunkImpl(&runtime,1,split_outputs,46,split_inputs)==0);
+          }
         }
         // Check context BEFORE simulating any QNN output materialization.
         assert(std::memcmp(expected.data(),context.data(),context.size()*sizeof(float))==0);
@@ -187,6 +207,7 @@ int main() {
         assert(std::memcmp(old.data(),state.data(),total)==0);
       }
     }
+  }
   }
   QHPI_RuntimeHandle runtime{1,0};
   bind(true);
@@ -206,6 +227,22 @@ int main() {
   out.shape.dims[3]++;fail();out.shape.dims[3]--;
   void* saved=current[31].data;current[31].data=nullptr;fail();current[31].data=saved;
   cb.shape.dims[3]--;fail();cb.shape.dims[3]++;
+  auto split_fail=[&]() {
+    assert(tqDecodeAttentionTq4ChunkImpl(&runtime,1,split_outputs,46,split_inputs)==1);
+    assert(state==initial && scratch==initial_scratch && context==initial_context);
+  };
+  sequence--;split_fail();sequence++;
+  selector=0;split_fail();selector=-1;
+  position=-1;split_fail();position=rows;
+  sequence=cap+1;split_fail();sequence=2*rows;
+  past_k.shape.dims[3]++;split_fail();past_k.shape.dims[3]--;
+  current[31].shape.dims[2]++;split_fail();current[31].shape.dims[2]--;
+  out.shape.dims[3]++;split_fail();out.shape.dims[3]--;
+  saved=current[31].data;current[31].data=nullptr;split_fail();current[31].data=saved;
+  cb.shape.dims[3]--;split_fail();cb.shape.dims[3]++;
+  assert(tqDecodeAttentionTq4ChunkImpl(&runtime,1,split_outputs,45,split_inputs)==1);
+  assert(tqDecodeAttentionTq4ChunkImpl(&runtime,0,split_outputs,46,split_inputs)==1);
+  std::cout<<"SPLIT_STATE_SCALAR_PARITY_PASS chunks=2 slices=1,2,6,8 encode_slices=3 negatives=11\n";
   std::cout<<"CHUNK_STATE_SCALAR_PARITY_PASS chunks=2 slices=1,2 alias=direct,detached negatives=10\n";
 }
 """

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from scripts.runtime import full_model
 from turboquant_qnn.runtime.device_kv import DeviceKVLayout
+from turboquant_qnn.runtime.execution_plans import (
+    DECODER_LAYER_ALIASES, DECODER_LAYER_PLANS, EXECUTION_PLANS,
+    canonical_execution_plan, decoder_layer_graph_name,
+)
 from turboquant_qnn.runtime.full_model import (
     assert_minimal_stage, expected_stage_files, optional_stage_files,
     optional_attention_stage_files, optional_shared_htp_stage_files, sha256_file,
@@ -19,7 +24,7 @@ def test_alias_keeps_existing_fused_implementation_and_defaults() -> None:
     ) == "layer-fused"
     assert full_model._resolve_decoder_execution_plan(
         "decoder-layer", kv_append_backend="htp", attention_backend="htp"
-    ) == "decoder-layer"
+    ) == "decoder-layer-fused-encode-attention"
     assert full_model._resolve_decoder_execution_plan(
         "auto", kv_append_backend="htp", attention_backend="htp"
     ) == "layer-layer"
@@ -134,7 +139,8 @@ def test_decoder_layer_stage_is_all_or_nothing_and_requires_package() -> None:
         assert_minimal_stage((base | extra) - optional_attention_stage_files(), num_layers=36)
 
 
-def test_decoder_layer_receipt_binds_all_context_bytes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("plan", DECODER_LAYER_PLANS)
+def test_decoder_layer_receipt_binds_all_context_bytes(tmp_path: Path, plan: str) -> None:
     manifest = {"model": {"num_hidden_layers": 8, "num_key_value_heads": 8,
                           "head_dim": 128}}
     layout = DeviceKVLayout(8, 8, 128, 1024)
@@ -149,7 +155,7 @@ def test_decoder_layer_receipt_binds_all_context_bytes(tmp_path: Path) -> None:
         path = tmp_path / name
         path.write_bytes(bytes([layer // 4 + 1]))
         contexts.append({"layer": layer, "context_index": layer // 4, "binary": name,
-                         "graph_name": f"tq_decoder_layer_l{layer:03d}_r128",
+                         "graph_name": decoder_layer_graph_name(layer, 128, plan),
                          "state_layout": [
                              1, layout.total_bytes,
                              layout.key_indices_offset + layer * layout.index_layer_stride,
@@ -168,13 +174,29 @@ def test_decoder_layer_receipt_binds_all_context_bytes(tmp_path: Path) -> None:
                "kv_state_contract": "current_packed_split_io_slots_v1",
                "state_layout_words": 12, "op_package_runtime_sha256": packages,
                "contexts": contexts}
+    if plan != "decoder-layer":
+        receipt["execution_plan"] = plan
     receipt_path = tmp_path / "decoder_layer_receipt.json"
     receipt_path.write_text(json.dumps(receipt))
     def validate() -> None:
         full_model._validate_decoder_layer_receipt(tmp_path, tmp_path, manifest, tmp_path)
 
     validate()
+    other = "decoder-layer-fused-encode-attention" if canonical_execution_plan(plan) == "decoder-layer-separate-encode-attention" else "decoder-layer-separate-encode-attention"
+    with pytest.raises(RuntimeError, match="execution plan differs"):
+        full_model._validate_decoder_layer_receipt(
+            tmp_path, tmp_path, manifest, tmp_path, expected_execution_plan=other)
+    full_model._validate_decoder_layer_receipt(
+        tmp_path, tmp_path, manifest, tmp_path, expected_execution_plan=plan)
+    # Old build receipts must also bind successfully to a new CLI request,
+    # without changing the receipt or the graph names inside its contexts.
+    original_receipt_bytes = receipt_path.read_bytes()
+    full_model._validate_decoder_layer_receipt(
+        tmp_path, tmp_path, manifest, tmp_path,
+        expected_execution_plan=canonical_execution_plan(plan))
+    assert receipt_path.read_bytes() == original_receipt_bytes
     for key, value, error in (
+        ("execution_plan", "unknown", "execution plan differs"),
         ("schema_version", 1, "incompatible"),
         ("context_shard_layers", 1, "incompatible"),
         ("kv_state_contract", "output_only", "incompatible"),
@@ -200,3 +222,51 @@ def test_decoder_layer_receipt_binds_all_context_bytes(tmp_path: Path) -> None:
     (tmp_path / contexts[1]["binary"]).write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="inventory mismatch"):
         validate()
+
+
+def test_public_plan_order_and_split_routes_are_distinct() -> None:
+    assert EXECUTION_PLANS.index("layer-layer") < EXECUTION_PLANS.index("decoder-layer-separate-encode-attention")
+    assert EXECUTION_PLANS.index("decoder-layer-separate-encode-attention") < EXECUTION_PLANS.index("decoder-layer-fused-encode-attention")
+    for plan in ("decoder-layer-separate-encode-attention", "decoder-layer-fused-encode-attention"):
+        assert full_model._resolve_decoder_execution_plan(
+            plan, kv_append_backend="htp", attention_backend="htp") == plan
+        assert plan.replace("-", "_") != "decoder_layer"
+    assert decoder_layer_graph_name(1, 128, "decoder-layer-separate-encode-attention") == "tq_decoder_layer_split_l001_r128"
+    assert decoder_layer_graph_name(1, 128, "decoder-layer-fused-encode-attention") == decoder_layer_graph_name(1, 128, "decoder-layer")
+
+
+@pytest.mark.parametrize("plan", DECODER_LAYER_PLANS)
+def test_execution_marker_rejects_other_integrated_variant(plan: str) -> None:
+    marker = (f"TQ_EXECUTION_PLAN name={plan} kv_encode_granularity=layer "
+              "attention_granularity=layer kv_encode_executes_per_layer=1 "
+              "kv_encode_op_scope=all-head kv_encode_ops_per_graph=1 "
+              "attention_executes_per_layer=1 fusion=decoder-layer pid=7")
+    manifest = {"model": {"num_key_value_heads": 8, "num_attention_heads": 32}}
+    assert full_model._parse_execution_plan(marker, plan, manifest)["name"] == plan
+    canonical = canonical_execution_plan(plan)
+    assert full_model._parse_execution_plan(marker, canonical, manifest)["name"] == canonical
+    other = "decoder-layer-fused-encode-attention" if canonical == "decoder-layer-separate-encode-attention" else "decoder-layer-separate-encode-attention"
+    with pytest.raises(RuntimeError, match="differs from request"):
+        full_model._parse_execution_plan(marker, other, manifest)
+
+
+@pytest.mark.parametrize("alias, canonical", DECODER_LAYER_ALIASES.items())
+def test_legacy_plans_route_to_new_names_without_renaming_graphs(alias: str, canonical: str) -> None:
+    assert full_model._resolve_decoder_execution_plan(
+        alias, kv_append_backend="htp", attention_backend="htp") == canonical
+    assert decoder_layer_graph_name(1, 128, alias) == decoder_layer_graph_name(1, 128, canonical)
+
+
+@pytest.mark.parametrize("plan", DECODER_LAYER_PLANS)
+def test_staged_shell_normalizes_plan_before_native_args_and_output_tags(plan: str) -> None:
+    script = full_model._device_script(
+        "/data/local/tmp/test", {"execution_profile": "chunk_ppl_128"})
+    # Execute only option resolution; do not launch a runner or touch a device.
+    start = script.index('EXECUTION_PLAN="${13:-auto}"')
+    stop = script.index('BACKEND_ARGS=""', start)
+    command = ('KV_APPEND_BACKEND=htp\nATTENTION_BACKEND=htp\n' + script[start:stop]
+               + 'printf "%s\\n" "$EXECUTION_PLAN"\n')
+    result = subprocess.run(
+        ["sh", "-c", command, "plan-test", *(["unused"] * 12), plan],
+        text=True, capture_output=True, check=True)
+    assert result.stdout.strip() == canonical_execution_plan(plan)

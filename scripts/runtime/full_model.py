@@ -31,6 +31,9 @@ from typing import Iterable, Mapping
 import numpy as np
 
 from turboquant_qnn.runtime.decoder_timing import parse_decoder_timings
+from turboquant_qnn.runtime.execution_plans import (
+    DECODER_LAYER_PLANS, EXECUTION_PLANS, canonical_execution_plan, decoder_layer_graph_name,
+)
 import torch
 
 from turboquant_qnn.hf_cache import TurboQuantCache, cache_policy
@@ -2072,7 +2075,10 @@ def _device_script(remote_dir: str, manifest: Mapping[str, object]) -> str:
                 'if [ "$EXECUTION_PLAN" = auto ]; then '
                 'if [ "$KV_APPEND_BACKEND" = htp ] && [ "$ATTENTION_BACKEND" = htp ]; then '
                 'EXECUTION_PLAN=layer-layer; else EXECUTION_PLAN=head-layer; fi; fi',
-                'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|layer-fused|decoder-layer) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
+                'case "$EXECUTION_PLAN" in '
+                'decoder-layer-split) EXECUTION_PLAN=decoder-layer-separate-encode-attention ;; '
+                'decoder-layer-fused|decoder-layer) EXECUTION_PLAN=decoder-layer-fused-encode-attention ;; esac',
+                'case "$EXECUTION_PLAN" in head-head|head-layer|layer-head|layer-layer|decoder-layer-separate-encode-attention|decoder-layer-fused-encode-attention|layer-fused|decoder-layer) ;; *) echo "invalid execution plan" >&2; exit 64 ;; esac',
                 'BACKEND_ARGS=""',
                 'if [ "$KV_APPEND_BACKEND" = htp ]; then '
                 'export ADSP_LIBRARY_PATH="$ROOT/kv_append:$ADSP_LIBRARY_PATH"; '
@@ -2395,10 +2401,17 @@ def _verify_stage(stage_dir: Path, artifact_dir: Path, remote_dir: str) -> dict[
 
 def _validate_decoder_layer_receipt(
     directory: Path, artifact_dir: Path, manifest: Mapping[str, object],
-    adapter_dir: Path,
+    adapter_dir: Path, expected_execution_plan: str | None = None,
 ) -> dict[str, object]:
     """Bind every integrated context to its immutable source model and bytes."""
     receipt = json.loads((directory / "decoder_layer_receipt.json").read_text())
+    plan = receipt.get("execution_plan", "decoder-layer-fused-encode-attention")
+    if isinstance(plan, str):
+        plan = canonical_execution_plan(plan)
+    if (plan not in ("decoder-layer-separate-encode-attention", "decoder-layer-fused-encode-attention") or
+            (expected_execution_plan is not None and
+             plan != canonical_execution_plan(expected_execution_plan))):
+        raise RuntimeError("decoder-layer context execution plan differs from request")
     layers = int(manifest["model"]["num_hidden_layers"])
     if (receipt.get("schema_version") != 2
             or receipt.get("context_shard_layers") != 4
@@ -2447,7 +2460,7 @@ def _validate_decoder_layer_receipt(
         ]
         if (item.get("binary") != name
                 or item.get("context_index") != shard
-                or item.get("graph_name") != f"tq_decoder_layer_l{layer:03d}_r128"
+                or item.get("graph_name") != decoder_layer_graph_name(layer, 128, plan)
                 or item.get("state_layout") != state_layout
                 or item.get("sha256") != digest
                 or item.get("bytes") != size):
@@ -2819,7 +2832,7 @@ def _push_stage_files(
 
 
 _EXECUTION_PLAN_RE = re.compile(
-    r"^TQ_EXECUTION_PLAN name=(head-head|head-layer|layer-head|layer-layer|layer-fused|decoder-layer) "
+    r"^TQ_EXECUTION_PLAN name=(head-head|head-layer|layer-head|layer-layer|decoder-layer-separate-encode-attention|decoder-layer-fused-encode-attention|decoder-layer-split|decoder-layer-fused|layer-fused|decoder-layer) "
     r"kv_encode_granularity=(head|layer) attention_granularity=(head|layer) "
     r"kv_encode_executes_per_layer=(\d+) "
     r"(?:kv_encode_op_scope=(single-head|all-head) kv_encode_ops_per_graph=(\d+) )?"
@@ -2841,7 +2854,7 @@ def _parse_execution_plan(
      _pid) = matches[0]
     kv_heads = int(manifest["model"]["num_key_value_heads"])
     query_heads = int(manifest["model"]["num_attention_heads"])
-    layer_encode = requested.startswith("layer-") or requested == "decoder-layer"
+    layer_encode = requested.startswith("layer-") or requested in DECODER_LAYER_PLANS
     expected = {
         "name": requested,
         "kv_encode_granularity": "layer" if layer_encode else "head",
@@ -2850,11 +2863,13 @@ def _parse_execution_plan(
         "kv_encode_op_scope": "all-head" if layer_encode else "single-head",
         "kv_encode_ops_per_graph": 1,
         "attention_executes_per_layer": query_heads if requested.endswith("-head") else 1,
-        "fusion": ("decoder-layer" if requested == "decoder-layer" else
+        "fusion": ("decoder-layer" if requested in DECODER_LAYER_PLANS else
                    "encode-append-attention" if requested == "layer-fused" else "none"),
     }
     actual: dict[str, object] = {
-        "name": name,
+        # Preserve the requested historical spelling when scoring old evidence,
+        # but never accept the other op variant through alias normalization.
+        "name": requested if canonical_execution_plan(name) == canonical_execution_plan(requested) else name,
         "kv_encode_granularity": append_granularity,
         "attention_granularity": attention_granularity,
         "kv_encode_executes_per_layer": int(append_executes),
@@ -2884,7 +2899,7 @@ _KV_APPEND_SUMMARY_RE = re.compile(
     r"adapter_input_copy_bytes=(\d+) kv_output_staging_copies=(\d+) "
     r"adapter_sessions_created=(\d+) adapter_persistent_mem_registrations=(\d+) "
     r"adapter_transient_mem_registrations=(\d+) adapter_rejected_calls=(\d+) "
-    r"(?:granularity=(head|layer|fused|cpu) executes_per_logical_call=(\d+) )?"
+    r"(?:granularity=(head|layer|fused|integrated|cpu) executes_per_logical_call=(\d+) )?"
     r"host_fallback=0 pid=(\d+)$",
     re.MULTILINE,
 )
@@ -2906,6 +2921,7 @@ def _parse_kv_append_backend_summary(
     executes == appends * kv_heads * 2, zero staging copies, one session.
     """
 
+    execution_plan = canonical_execution_plan(execution_plan)
     matches = _KV_APPEND_SUMMARY_RE.findall(log)
     if len(matches) != 1:
         raise RuntimeError("device log must carry exactly one KV append backend summary")
@@ -2929,12 +2945,12 @@ def _parse_kv_append_backend_summary(
         "adapter_rejected_calls": int(rejected),
         "granularity": granularity or (
             "cpu" if backend == "cpu" else
-            ("fused" if execution_plan in ("layer-fused", "decoder-layer") else
+            (("integrated" if execution_plan == "decoder-layer-separate-encode-attention" else "fused") if execution_plan in ("layer-fused", *DECODER_LAYER_PLANS) else
              ("layer" if execution_plan.startswith("layer-") else "head"))
         ),
         "executes_per_logical_call": int(executes_per_call) if executes_per_call else (
             0 if backend == "cpu" else
-            (0 if execution_plan in ("layer-fused", "decoder-layer") else
+            (0 if execution_plan in ("layer-fused", *DECODER_LAYER_PLANS) else
              1 if execution_plan.startswith("layer-") else
              int(manifest["model"]["num_key_value_heads"]) * 2)
         ),
@@ -2947,7 +2963,7 @@ def _parse_kv_append_backend_summary(
     appends = int(execution["kv_commits"])
     kv_heads = int(manifest["model"]["num_key_value_heads"])
     layer_append = execution_plan.startswith("layer-")
-    fused = execution_plan in ("layer-fused", "decoder-layer")
+    fused = execution_plan in ("layer-fused", *DECODER_LAYER_PLANS)
     if backend == "htp":
         expected = {
             "htp_append_calls": appends,
@@ -2958,7 +2974,7 @@ def _parse_kv_append_backend_summary(
             "kv_output_staging_copies": 0,
             "adapter_sessions_created": 1,
             "adapter_rejected_calls": 0,
-            "granularity": "fused" if fused else ("layer" if layer_append else "head"),
+            "granularity": ("integrated" if execution_plan == "decoder-layer-separate-encode-attention" else "fused") if fused else ("layer" if layer_append else "head"),
             "executes_per_logical_call": 0 if fused else (1 if layer_append else kv_heads * 2),
         }
     else:
@@ -2993,7 +3009,7 @@ def _parse_kv_append_backend_summary(
             summary["cpu_attention_calls"] + summary["htp_attention_calls"],
             appends,
         )
-    if execution_plan == "decoder-layer":
+    if execution_plan in DECODER_LAYER_PLANS:
         for field in ("adapter_input_copies", "adapter_input_copy_bytes",
                       "adapter_transient_mem_registrations"):
             if summary[field] != 0:
@@ -3013,7 +3029,7 @@ _ATTENTION_SUMMARY_RE = re.compile(
     r"adapter_output_copy_bytes=(\d+) kv_output_staging_copies=(\d+) "
     r"adapter_sessions_created=(\d+) adapter_persistent_mem_registrations=(\d+) "
     r"adapter_plane_reregistrations=(\d+) adapter_rejected_calls=(\d+) "
-    r"(?:granularity=(head|layer|fused|cpu) executes_per_logical_call=(\d+) )?"
+    r"(?:granularity=(head|layer|fused|integrated|cpu) executes_per_logical_call=(\d+) )?"
     r"dispatch=(\S+) dense_kv_materialization_bytes=(\d+) "
     r"host_fallback=0 pid=(\d+)$",
     re.MULTILINE,
@@ -3027,6 +3043,7 @@ def _parse_attention_backend_summary(
 ) -> dict[str, object]:
     """Independently prove CPU or one-layer/all-head HTP attention dispatch."""
 
+    execution_plan = canonical_execution_plan(execution_plan)
     matches = _ATTENTION_SUMMARY_RE.findall(log)
     if len(matches) != 1:
         raise RuntimeError("device log must carry exactly one attention backend summary")
@@ -3050,11 +3067,11 @@ def _parse_attention_backend_summary(
         "adapter_rejected_calls": int(rejected),
         "granularity": granularity or (
             "cpu" if backend == "cpu" else
-            ("fused" if execution_plan in ("layer-fused", "decoder-layer") else
+            (("integrated" if execution_plan == "decoder-layer-separate-encode-attention" else "fused") if execution_plan in ("layer-fused", *DECODER_LAYER_PLANS) else
              ("head" if execution_plan.endswith("-head") else "layer"))
         ),
         "executes_per_logical_call": int(executes_per_call) if executes_per_call else (
-            0 if backend == "cpu" or execution_plan == "decoder-layer" else
+            0 if backend == "cpu" or execution_plan in DECODER_LAYER_PLANS else
             ((int(manifest["model"]["num_attention_heads"]) if manifest else 1)
              if execution_plan.endswith("-head") else 1)
         ),
@@ -3068,8 +3085,8 @@ def _parse_attention_backend_summary(
         )
     calls = int(execution["kv_commits"])
     head_attention = execution_plan.endswith("-head")
-    fused = execution_plan in ("layer-fused", "decoder-layer")
-    decoder_layer = execution_plan == "decoder-layer"
+    fused = execution_plan in ("layer-fused", *DECODER_LAYER_PLANS)
+    decoder_layer = execution_plan in DECODER_LAYER_PLANS
     query_heads = (
         int(manifest["model"]["num_attention_heads"])
         if manifest is not None
@@ -3088,7 +3105,7 @@ def _parse_attention_backend_summary(
         "adapter_rejected_calls": 0,
         "dense_kv_materialization_bytes": 0,
         "granularity": (
-            ("fused" if fused else ("head" if head_attention else "layer"))
+            (("integrated" if execution_plan == "decoder-layer-separate-encode-attention" else "fused") if fused else ("head" if head_attention else "layer"))
             if backend == "htp" else "cpu"
         ),
         "executes_per_logical_call": (
@@ -3247,7 +3264,7 @@ def _parse_decoder_backend_summary(
             or steps == 1
             else 2
         )
-        decoder_layer = execution_plan == "decoder-layer"
+        decoder_layer = execution_plan in DECODER_LAYER_PLANS
         expected_linear = steps if decoder_layer else int(execution["htp_calls"])
         expected = {
             "sessions_created": 1,
@@ -3316,7 +3333,7 @@ def _parse_decoder_layer_summary(
 ) -> dict[str, object] | None:
     lines = [line for line in log.splitlines() if line.startswith("DECODER_LAYER_SUMMARY ")]
     timing_lines = [line for line in log.splitlines() if line.startswith("DECODER_LAYER_TIMING ")]
-    if execution_plan != "decoder-layer":
+    if execution_plan not in DECODER_LAYER_PLANS:
         if lines or timing_lines:
             raise RuntimeError("separate decoder plan emitted decoder-layer execution evidence")
         return None
@@ -3524,17 +3541,7 @@ def _resolve_decoder_execution_plan(
     kv_append_backend: str,
     attention_backend: str,
 ) -> str:
-    if requested == "encode-attention":
-        return "layer-fused"
-    if requested not in (
-        "auto",
-        "head-head",
-        "head-layer",
-        "layer-head",
-        "layer-layer",
-        "layer-fused",
-        "decoder-layer",
-    ):
+    if requested not in EXECUTION_PLANS:
         raise ValueError("invalid --decoder-execution-plan")
     if requested == "auto":
         return (
@@ -3542,7 +3549,7 @@ def _resolve_decoder_execution_plan(
             if kv_append_backend == "htp" and attention_backend == "htp"
             else "head-layer"
         )
-    return requested
+    return canonical_execution_plan(requested)
 
 
 def _run_result_paths(
@@ -3628,9 +3635,9 @@ def run_device(args: argparse.Namespace) -> None:
         kv_append_backend=kv_append_backend,
         attention_backend=attention_backend,
     )
-    if decoder_execution_plan in ("layer-fused", "decoder-layer") and kv_mode != "tq4-lm-wht":
+    if decoder_execution_plan in ("layer-fused", *DECODER_LAYER_PLANS) and kv_mode != "tq4-lm-wht":
         raise ValueError(f"{decoder_execution_plan} execution currently requires tq4-lm-wht")
-    if decoder_execution_plan == "decoder-layer" and (
+    if decoder_execution_plan in DECODER_LAYER_PLANS and (
         decoder_backend != "htp" or profile != EXECUTION_PROFILE_CHUNK_PPL_128
         or manifest_weight_profile(manifest) != WEIGHT_PROFILE_ALL_FP16
     ):
@@ -3720,10 +3727,10 @@ def run_device(args: argparse.Namespace) -> None:
             stage_dir, manifest, attention_build_receipt
         )
     decoder_layer_receipt = None
-    if decoder_execution_plan == "decoder-layer":
+    if decoder_execution_plan in DECODER_LAYER_PLANS:
         decoder_layer_receipt = _validate_decoder_layer_receipt(
             stage_dir / "kv_attention/decoder_layer", artifact_dir, manifest,
-            stage_dir / "kv_attention",
+            stage_dir / "kv_attention", expected_execution_plan=decoder_execution_plan,
         )
         capacity = (active_tq4_capacity(manifest) if kv_capacity == "active"
                     else int(manifest["device_kv_interface"]["max_tokens"]))
@@ -4029,6 +4036,7 @@ def run_device(args: argparse.Namespace) -> None:
     if decoder_layer_receipt is not None:
         receipt_path = stage_dir / "kv_attention/decoder_layer/decoder_layer_receipt.json"
         metrics["provenance"]["decoder_layer_build_receipt"] = {
+            "execution_plan": decoder_layer_receipt.get("execution_plan", "decoder-layer-fused-encode-attention"),
             "path": receipt_path.relative_to(stage_dir).as_posix(),
             "sha256": sha256_file(receipt_path),
             "schema_version": decoder_layer_receipt["schema_version"],
@@ -4184,10 +4192,12 @@ def parse_args() -> argparse.Namespace:
     )
     run.add_argument(
         "--decoder-execution-plan",
-        choices=("auto", "head-head", "head-layer", "layer-head", "layer-layer", "layer-fused", "encode-attention", "decoder-layer"),
+        choices=EXECUTION_PLANS,
         default="auto",
         help=(
             "KV encode-and-append / attention graph dispatch granularity; "
+            "decoder-layer-separate-encode-attention and decoder-layer-fused-encode-attention "
+            "both use one graph per decoder layer, with separate or fused encode/attention ops; "
             "auto selects layer-layer for joint HTP and head-layer otherwise"
         ),
     )

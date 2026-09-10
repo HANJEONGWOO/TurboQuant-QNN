@@ -1,0 +1,841 @@
+{
+  "schema_version": 1,
+  "experiment": "decoder-layer-split-vs-fused",
+  "status": "PASS_WITH_MEASUREMENT_LIMITATIONS",
+  "host_dates": [
+    "2026-09-09",
+    "2026-09-10"
+  ],
+  "device_clock_note": "Device wall clock reported 2026-05-30; session dates use the host. Latencies use monotonic timers.",
+  "implementation": {
+    "comparison_order": [
+      "layer-layer",
+      "decoder-layer-split",
+      "decoder-layer-fused"
+    ],
+    "legacy_runtime_alias": {
+      "decoder-layer": "decoder-layer-fused"
+    },
+    "default_changed": false,
+    "default_when_both_kv_backends_htp": "layer-layer",
+    "split": {
+      "graph_scope": "complete decoder layer including Projection and MLP",
+      "graphs_per_layer": 1,
+      "encode_append_op": "TqKvEncodeAppendAllHeadTq4",
+      "attention_op": "TqDecodeAttentionTq4Chunk",
+      "current_slot_tensor_edges": 32,
+      "attention_inputs": 46,
+      "attention_outputs": 1
+    },
+    "fused": {
+      "graph_scope": "complete decoder layer including Projection and MLP",
+      "graphs_per_layer": 1,
+      "encode_append_attention_op": "TqEncodeAppendAttentionTq4Chunk"
+    },
+    "attention_arithmetic": "Same tqDecodeAttentionTq4Raw kernel; no full-cache FP16 materialization",
+    "io_contract": "CURRENT_PACKED single application-owned allocation; four read-only past planes and 32 fully written current-slot outputs",
+    "context_packaging": {
+      "graphs_per_context": 4,
+      "layer_graphs": 36,
+      "decoder_contexts": 9
+    },
+    "flags_require_matching_context_stage": true
+  },
+  "full_model_comparison": {
+    "schema_version": 1,
+    "status": "PASS",
+    "conditions": {
+      "model": "Qwen/Qwen3-4B",
+      "device": "S26 Ultra SM-S948N",
+      "soc": "SM8850",
+      "htp_arch": "V81",
+      "qairt": "2.48.0.260626",
+      "layers": 36,
+      "query_heads": 32,
+      "kv_heads": 8,
+      "head_dim": 128,
+      "batch": 1,
+      "linear_profile": "all_fp16_v1",
+      "kv_policy": "tq4-lm-wht",
+      "contract": "CURRENT_PACKED",
+      "kv_store": "rpcmem",
+      "capacity": 1024,
+      "decoder_backend": "htp",
+      "kv_append_backend": "htp",
+      "attention_backend": "htp",
+      "teacher_forced": true,
+      "chunks": 8,
+      "rows_per_chunk": 128,
+      "input_tokens": 1024,
+      "target_count": 1023,
+      "measurement_repetitions": 1,
+      "profiled": false,
+      "cpu_shadow_calls": 0,
+      "intermediate_dumps": false,
+      "timing_scope": "full_step_including_final_norm_lm_head",
+      "qnn_timer": "host_graph_execute_wall",
+      "exclusions": [
+        "Context/slot preparation",
+        "Embedding/hidden loading",
+        "Final logits file writes"
+      ],
+      "interpretation": "Common model, math, precision, KV contract and workload; integrated split/fused both package four layer graphs per context. Split uses a new stage/package/context build. Historical timings are reused, not contemporaneous matched-package performance controls."
+    },
+    "comparison_order": [
+      "layer-layer",
+      "decoder-layer-split",
+      "decoder-layer-fused"
+    ],
+    "results": [
+      {
+        "plan": "layer-layer",
+        "captured_plan": "layer-layer",
+        "reused_historical_measurement": true,
+        "pid": 27267,
+        "decoder_ns": 1015279991800,
+        "qnn_graph_execute_ns": 1013593101223,
+        "qnn_calls": 4912,
+        "step_decoder_ns": [
+          60100458571,
+          84653544031,
+          100788060534,
+          116930810476,
+          136949542812,
+          154297065827,
+          170307244310,
+          191253265239
+        ],
+        "step_qnn_graph_execute_ns": [
+          59933075922,
+          84399162523,
+          100590205958,
+          116753915527,
+          136744268425,
+          154081675504,
+          170086142077,
+          191004655287
+        ],
+        "ppl": 11.001205053580117,
+        "summed_nll_fp32": 2453.1589279174805,
+        "evidence": {
+          "runner_log": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-layer-layer-full8/device_run.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer.log",
+            "bytes": 290642,
+            "sha256": "d943a3ae834bf9a5f1ced60cdc0b38b5b1f7f2047fa530e9528e7d2c787ec01e"
+          },
+          "metrics": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-layer-layer-full8/device_phase5_metrics.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer.json",
+            "bytes": 62109,
+            "sha256": "80bf2b07fa4b877ba6e729bc8cd3ef17f3014550fe587d5def94f5b50f5773f6"
+          },
+          "ppl": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-layer-layer-full8/ppl.json",
+            "bytes": 9273,
+            "sha256": "27c67b93d50cae969464061a1abc58710021fccee32a78da5bba65ad45110e04"
+          },
+          "cache": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-layer-layer-full8/outputs_tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer/tq_cache_tq4-lm-wht.htp_attention.htp_decoder.plan_layer_layer.bin",
+            "bytes": 38930944,
+            "sha256": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+          }
+        },
+        "decoder_ns_reduction_vs_layer_layer_pct": 0,
+        "decoder_ns_reduction_vs_fused_pct": -7.774712519355886,
+        "qnn_graph_execute_ns_reduction_vs_layer_layer_pct": 0,
+        "qnn_graph_execute_ns_reduction_vs_fused_pct": -7.662219478762533
+      },
+      {
+        "plan": "decoder-layer-split",
+        "captured_plan": "decoder-layer-split",
+        "reused_historical_measurement": false,
+        "pid": 9604,
+        "decoder_ns": 933111183136,
+        "qnn_graph_execute_ns": 932476992397,
+        "qnn_calls": 304,
+        "step_decoder_ns": [
+          50209382846,
+          70823902838,
+          89132091894,
+          107452425324,
+          125389769536,
+          144656752705,
+          163773641760,
+          181673216233
+        ],
+        "step_qnn_graph_execute_ns": [
+          50146003364,
+          70765103251,
+          89062922882,
+          107381966683,
+          125293771096,
+          144563378118,
+          163677124885,
+          181586722118
+        ],
+        "ppl": 11.001205053580117,
+        "summed_nll_fp32": 2453.1589279174805,
+        "evidence": {
+          "runner_log": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/results/split-full8/device_run.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer_split.log",
+            "bytes": 132300,
+            "sha256": "fd006cc3a6393a27313f2508a8c02822c7a63499db24c038bf5c778160374e82"
+          },
+          "metrics": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/results/split-full8/device_phase5_metrics.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer_split.json",
+            "bytes": 74409,
+            "sha256": "e7e51748991b08123a1f93bb1174adc5f4e6ea89014abd04adf3102ed6c08f06"
+          },
+          "ppl": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/results/split-full8/ppl.json",
+            "bytes": 21831,
+            "sha256": "b5b02387951dd70da3e17817e34c8b8b9dbcb5999fac1c04e8681f8f1617db4e"
+          },
+          "cache": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/results/split-full8/outputs_tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer_split/tq_cache_tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer_split.bin",
+            "bytes": 38930944,
+            "sha256": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+          }
+        },
+        "decoder_ns_reduction_vs_layer_layer_pct": 8.093216583370477,
+        "decoder_ns_reduction_vs_fused_pct": 0.947728386940494,
+        "qnn_graph_execute_ns_reduction_vs_layer_layer_pct": 8.00282763646728,
+        "qnn_graph_execute_ns_reduction_vs_fused_pct": 0.953802375717927
+      },
+      {
+        "plan": "decoder-layer-fused",
+        "captured_plan": "decoder-layer",
+        "reused_historical_measurement": true,
+        "pid": 27776,
+        "decoder_ns": 942039155630,
+        "qnn_graph_execute_ns": 941456628082,
+        "qnn_calls": 304,
+        "step_decoder_ns": [
+          50012707845,
+          73396760649,
+          90405127986,
+          108084644178,
+          127842955212,
+          144863201663,
+          164718059156,
+          182715698941
+        ],
+        "step_qnn_graph_execute_ns": [
+          49956375920,
+          73327510075,
+          90339161422,
+          108019585322,
+          127776911772,
+          144769106355,
+          164623098432,
+          182644878784
+        ],
+        "ppl": 11.001205053580117,
+        "summed_nll_fp32": 2453.1589279174805,
+        "evidence": {
+          "runner_log": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-full8/device_run.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer.log",
+            "bytes": 131245,
+            "sha256": "1b9bbbbadfdd68f6e1439f66a2ba2ab6b0ad91f9aeca52f3111f9b85c53fd3d9"
+          },
+          "metrics": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-full8/device_phase5_metrics.chunk_ppl_128.tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer.json",
+            "bytes": 74104,
+            "sha256": "b3a6846fa1705afd083416287575328e9d3416ffc72715b8436f0b847e900246"
+          },
+          "ppl": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-full8/ppl.json",
+            "bytes": 21698,
+            "sha256": "70561a3b699dcdbd51af8b0800b27dd31ed5c20766e6dbf8b25a50a241680887"
+          },
+          "cache": {
+            "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-optimization-20260908/results/final-decoder-layer-full8/outputs_tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer/tq_cache_tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer.bin",
+            "bytes": 38930944,
+            "sha256": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b"
+          }
+        },
+        "decoder_ns_reduction_vs_layer_layer_pct": 7.21385595712869,
+        "decoder_ns_reduction_vs_fused_pct": 0,
+        "qnn_graph_execute_ns_reduction_vs_layer_layer_pct": 7.1169064838701335,
+        "qnn_graph_execute_ns_reduction_vs_fused_pct": 0
+      }
+    ],
+    "parity": [
+      {
+        "candidate": "layer-layer",
+        "reference": "decoder-layer-fused",
+        "cache": {
+          "label": "fused vs layer-layer KV",
+          "bytes": 38930944,
+          "identical": true
+        },
+        "logits": [
+          {
+            "label": "chunk_000_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8"
+          },
+          {
+            "label": "chunk_001_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "448b205e4ccaef608f39b6bdced09e158540d72546499147cb7808ac98584e22"
+          },
+          {
+            "label": "chunk_002_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "a24522693b064f0daef49aa7205ad70e2d2c4c5b5bcbac11f3343165f843fd0e"
+          },
+          {
+            "label": "chunk_003_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "8a2c2b0b4cb6fd0b77ee01e1f597f83ff3488000adaefa82e1e0a2e69d915605"
+          },
+          {
+            "label": "chunk_004_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "b089fe49acc009e0d1178b05304dc28754f5779da144f2c3c271531c1307ac49"
+          },
+          {
+            "label": "chunk_005_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "58c1556955b51ce59e6ccb2072513f22a0b318bf688d1beeaff34379aa87986c"
+          },
+          {
+            "label": "chunk_006_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "6d885e19837047751fc930561229f9343579251169cf01c59f1e19c10aabd143"
+          },
+          {
+            "label": "chunk_007_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "6528c9b6fc42c7487c04a74f0d30b7ec104408508eb6cba6cbc7140e9b9832a5"
+          }
+        ],
+        "argmax": "EXACT",
+        "ppl_and_summed_nll": "EXACT"
+      },
+      {
+        "candidate": "decoder-layer-split",
+        "reference": "decoder-layer-fused",
+        "cache": {
+          "label": "fused vs decoder-layer-split KV",
+          "bytes": 38930944,
+          "identical": true
+        },
+        "logits": [
+          {
+            "label": "chunk_000_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "4228217e9d13598d737cd6b40cf057af4c3c3ca952e221bc44031269094575b8"
+          },
+          {
+            "label": "chunk_001_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "448b205e4ccaef608f39b6bdced09e158540d72546499147cb7808ac98584e22"
+          },
+          {
+            "label": "chunk_002_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "a24522693b064f0daef49aa7205ad70e2d2c4c5b5bcbac11f3343165f843fd0e"
+          },
+          {
+            "label": "chunk_003_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "8a2c2b0b4cb6fd0b77ee01e1f597f83ff3488000adaefa82e1e0a2e69d915605"
+          },
+          {
+            "label": "chunk_004_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "b089fe49acc009e0d1178b05304dc28754f5779da144f2c3c271531c1307ac49"
+          },
+          {
+            "label": "chunk_005_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "58c1556955b51ce59e6ccb2072513f22a0b318bf688d1beeaff34379aa87986c"
+          },
+          {
+            "label": "chunk_006_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "6d885e19837047751fc930561229f9343579251169cf01c59f1e19c10aabd143"
+          },
+          {
+            "label": "chunk_007_logits.f32",
+            "bytes": 77791232,
+            "identical": true,
+            "sha256": "6528c9b6fc42c7487c04a74f0d30b7ec104408508eb6cba6cbc7140e9b9832a5"
+          }
+        ],
+        "argmax": "EXACT",
+        "ppl_and_summed_nll": "EXACT"
+      }
+    ],
+    "source_manifest": {
+      "path": "/home/hjw/git/TurboQuant-QNN/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/manifest.json",
+      "bytes": 716826,
+      "sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+    },
+    "historical_receipt": {
+      "path": "/home/hjw/git/TurboQuant-QNN/benchmarks/qwen3-4b-decoder-layer-optimization.json",
+      "bytes": 55535,
+      "sha256": "ad1315ae9e019de63c49cb643ee9e2e231899055041b34bd75dc76e10e111a63"
+    },
+    "audit_script": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/audit_comparison.py",
+      "bytes": 6575,
+      "sha256": "8250e2c6187dc57414a07807b8729639301481dadce2b35521f7b207b3d45701"
+    },
+    "limitations": [
+      "Split is one fresh measurement; Layer-Layer and fused are reused historical single runs.",
+      "Different measurement sessions and op-package/context builds; not a paired thermal-controlled trial.",
+      "GraphExecute is synchronous host wall time, not pure DSP kernel time.",
+      "All 36 layers plus final norm and LM head over eight 128-token chunks; not M=1 decode TPOT.",
+      "Energy and total device/HTP memory are not measured by this experiment."
+    ]
+  },
+  "build_and_source_provenance": {
+    "base_commit": "c88217e5d34b4e0252236575539246e066f5ebf6",
+    "native_source_sha256": "36eb1300854ee8a256d274209f3721ff0db8cb9564275abfd5c079e7900b2dce",
+    "source_files_sha256": {
+      "device/runtime/turboquant_full_model.cpp": "95bc6ce25d6dc256f27f434ba75a4a7a9c00971e905b57e76abfaaa4c870926e",
+      "device/tq_decoder_layer_api.h": "1d3528ad416585654dc47fbe7bd6b4ff6795e576ae589256eba030e752c18361",
+      "device/tq_decoder_layer_htp.cpp": "b85137bd1fcf8a29f504587fe1af46a3d50f07a4939d97a83026a1b6477c6b90",
+      "device/tq_decoder_layer_probe.cpp": "d2f1c2d3a239b13cb681ec928fd9db3e54c92ef8e74090101e5624c5807e5d6b",
+      "device/tq_encode_append_attention_state_op.cpp": "5eb8d77f2ef97f2107d7930fd5741dde593296d0bf20af05582d7b072de7f487",
+      "device/tq_htp_decoder_layer_model.cpp": "d5434aecdd68aaa63d5b900fa37cc8e07a2ebf1a1778b2fc2d5650f631afb20b",
+      "scripts/runtime/decoder_layer.py": "fc955360df3da2af86e7fd76040c216db76a2cf5ce5df6bc71be1d42b51e204a",
+      "scripts/runtime/full_model.py": "84b7c00194399b952c784b94791437b2e9204a5c5771e8028966660371562a4b",
+      "scripts/runtime/htp_adapter.py": "1164bc8d5640731445477803d78a8b77afd7fc423747aafc4037bb439f09ef01",
+      "scripts/validation/chunk128_ppl.py": "8a5e819a2466597d05fdb86f00d707f051ccee0100535daaca4323f592603df7",
+      "src/turboquant_qnn/runtime/decoder_timing.py": "9e96b4ce99ee5ebc62b719062e7be1e7b041430147117d64e9ef8f48175dc75d",
+      "src/turboquant_qnn/runtime/full_model.py": "873bba3016df95c5a2ef4cc61ee77893852470a1b4773ae0f4146f72dd57e77b",
+      "tests/fixtures/decoder_layer_adapter_mock.cpp": "fe5f36b92514477f9cb054ff66a444b24b9ab449ad0968db4e21a33bdc750247",
+      "tests/test_decoder_layer_adapter.py": "616288cf1bdda59fe7cda93448f0c7cb6b866ce8173ee1e407ea972bbe13bfb6",
+      "tests/test_decoder_layer_execution.py": "5ac783d54ec12b97c246ec519dcd57f3ef2db8d54b8a9a33120cda8dd4294904",
+      "tests/test_decoder_timing_parser.py": "3d13ed5b6feef4e5d727fa6affe0522ce18af76d7edd41a9ad87ab37618bf386",
+      "tests/test_phase2_chunk128_ppl.py": "aa66f50c84ec701b3982efe5a8e128c398095f4f340a67bc3823ea23c3541fbb",
+      "tests/test_tq4_raw_state.py": "f388b26e4d90dd80d082db866d90a0f4c1e8fdb1c0f7ea91c223d6014238ff75",
+      "src/turboquant_qnn/runtime/execution_plans.py": "445feced3c3f8f432c68a6a751ef7cfcae8b8b97f58cca20d9a99107604ed15c"
+    },
+    "package_build_receipt": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/adapter/op_package_build_receipt.json",
+      "bytes": 1993,
+      "sha256": "02c80edcc20bc2969b77029b21883c9a9ec10216fb86598d95d6867b1dacce1b"
+    },
+    "package_artifacts": {
+      "libOpPkgExample_arm.so": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/adapter/libOpPkgExample_arm.so",
+        "bytes": 411248,
+        "sha256": "6e4b079aa11fd147eb68178f3803a290ff7d1bbc94341fd06437d285334c3b78"
+      },
+      "libOpPkgExample_v81skel.so": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/adapter/libOpPkgExample_v81skel.so",
+        "bytes": 111896,
+        "sha256": "e6f1ab126fd016c7b8bb392b3e3cb61d44fcf410b67a61385c94080e3f16ecfa"
+      },
+      "libOpPkgExample_x86.so": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/adapter/libOpPkgExample_x86.so",
+        "bytes": 3066752,
+        "sha256": "2d563ea4c811eb217b02e2f67c1be4386628ad67ed876832219fb569c05cf5d9"
+      }
+    },
+    "compile_definitions": {
+      "TQ_EA_DDR_ONLY": 1,
+      "TQ_USE_TENSOR_PROPERTIES": 1
+    },
+    "variants": {
+      "split": {
+        "stage": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/stage-split/stage_provenance.json",
+          "bytes": 42679,
+          "sha256": "c807ad47e8cc40e12dd933fc0cef83a9c12a3e24cfb54c0bbbcf942143e5d078"
+        },
+        "remote_dir": "/data/local/tmp/tq-decoder-layer-split-20260909",
+        "build_receipt": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/contexts-split/decoder_layer_receipt.json",
+          "bytes": 1696812,
+          "sha256": "892c9376e66af051d19c1a2f04896d794b5a88548fb214aef8de21a267991c06"
+        },
+        "staged_build_receipt": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/stage-split/kv_attention/decoder_layer/decoder_layer_receipt.json",
+          "bytes": 1696812,
+          "sha256": "892c9376e66af051d19c1a2f04896d794b5a88548fb214aef8de21a267991c06"
+        },
+        "runner": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/stage-split/turboquant_full_model",
+          "bytes": 1913736,
+          "sha256": "1160343d8999ca1abe7bf70bfafd00c68c659437bd92351b958851de7c4fcbdd"
+        },
+        "contexts": [
+          {
+            "binary": "decoder_layers_s000_r128.SM8850.bin",
+            "context_index": 0,
+            "bytes": 808503424,
+            "sha256": "c9a2cdc6fb3d50c96700ee1a6211a8b154252ce95c2bb2d53375e68f6233fe8e"
+          },
+          {
+            "binary": "decoder_layers_s001_r128.SM8850.bin",
+            "context_index": 1,
+            "bytes": 808503424,
+            "sha256": "9567d20eb79520879011c71a8aa2e019ed12344435ab3ca46063afa7ef5625e4"
+          },
+          {
+            "binary": "decoder_layers_s002_r128.SM8850.bin",
+            "context_index": 2,
+            "bytes": 808503424,
+            "sha256": "36aa7bbfd7f52046884b1531fbc7d97a172ef42f77f8725802361efb86f5a4b3"
+          },
+          {
+            "binary": "decoder_layers_s003_r128.SM8850.bin",
+            "context_index": 3,
+            "bytes": 808503424,
+            "sha256": "26a4bef17fd4dbc8a3e4ba8664bde0562ce27fb202a2d39b566d35285f77efeb"
+          },
+          {
+            "binary": "decoder_layers_s004_r128.SM8850.bin",
+            "context_index": 4,
+            "bytes": 808503424,
+            "sha256": "07a16feef2f19b1d225a10f20a3065f98ebedf9ce3ebfdf315e287f0355d3467"
+          },
+          {
+            "binary": "decoder_layers_s005_r128.SM8850.bin",
+            "context_index": 5,
+            "bytes": 808503424,
+            "sha256": "0e81b1ea9bdcd65085b06cc1b6ead37416f0958347721571d902d60efecbabdb"
+          },
+          {
+            "binary": "decoder_layers_s006_r128.SM8850.bin",
+            "context_index": 6,
+            "bytes": 808503424,
+            "sha256": "d93c8bdcbe2fa5632fab1e20eee0360b418e781da726e513b3351173713caca3"
+          },
+          {
+            "binary": "decoder_layers_s007_r128.SM8850.bin",
+            "context_index": 7,
+            "bytes": 808503424,
+            "sha256": "124821a2fded70125c6b314b8cced5e202f36c1e0eee444707bb1397186803c2"
+          },
+          {
+            "binary": "decoder_layers_s008_r128.SM8850.bin",
+            "context_index": 8,
+            "bytes": 808503424,
+            "sha256": "6e44f7274cb37beb2620366f74f7741142c3dec213b9d1b470f9fb2446e28f61"
+          }
+        ],
+        "source_weights_equal_historical_all_36_layers": true
+      },
+      "fused": {
+        "stage": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/stage-fused/stage_provenance.json",
+          "bytes": 42679,
+          "sha256": "05b1a1cbbcbc00ac6bfe781977d58ac29e77b1680e6969f9aad6a3e201b061ed"
+        },
+        "remote_dir": "/data/local/tmp/tq-decoder-layer-fused-20260909",
+        "build_receipt": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/contexts-fused/decoder_layer_receipt.json",
+          "bytes": 1696380,
+          "sha256": "79e1673e1239a27f3a857351cb39bff9ca1d9061f584519ad2a2281a7383ede7"
+        },
+        "staged_build_receipt": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/stage-fused/kv_attention/decoder_layer/decoder_layer_receipt.json",
+          "bytes": 1696380,
+          "sha256": "79e1673e1239a27f3a857351cb39bff9ca1d9061f584519ad2a2281a7383ede7"
+        },
+        "runner": {
+          "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/stage-fused/turboquant_full_model",
+          "bytes": 1913736,
+          "sha256": "1160343d8999ca1abe7bf70bfafd00c68c659437bd92351b958851de7c4fcbdd"
+        },
+        "contexts": [
+          {
+            "binary": "decoder_layers_s000_r128.SM8850.bin",
+            "context_index": 0,
+            "bytes": 808503296,
+            "sha256": "e8d87de7c59b2c7e7222e9b4050de42a25804f3d215c088aa445013e74669eb7"
+          },
+          {
+            "binary": "decoder_layers_s001_r128.SM8850.bin",
+            "context_index": 1,
+            "bytes": 808503296,
+            "sha256": "f4adf9807aa81ee4625a221093f8d8f3d0295e255c1dc3f3f20fe94a5b548ae4"
+          },
+          {
+            "binary": "decoder_layers_s002_r128.SM8850.bin",
+            "context_index": 2,
+            "bytes": 808503296,
+            "sha256": "bc9a9d0eb932382021d7f8473ac18570f46b038bd35dcf86f5d8cebc8d6121cf"
+          },
+          {
+            "binary": "decoder_layers_s003_r128.SM8850.bin",
+            "context_index": 3,
+            "bytes": 808503296,
+            "sha256": "b40fe415d34610a8d54a90c29f73042c611420413105579414c1aaef680fe9dc"
+          },
+          {
+            "binary": "decoder_layers_s004_r128.SM8850.bin",
+            "context_index": 4,
+            "bytes": 808503296,
+            "sha256": "406d9015ee3f74d476e41187d16d1dbcdb661457f0bf7a8db4f24c150bda6244"
+          },
+          {
+            "binary": "decoder_layers_s005_r128.SM8850.bin",
+            "context_index": 5,
+            "bytes": 808503296,
+            "sha256": "ce568cd6d85622393322e9f34bbe72dfea6b6f81fe3cb559cbf61843964f8bc5"
+          },
+          {
+            "binary": "decoder_layers_s006_r128.SM8850.bin",
+            "context_index": 6,
+            "bytes": 808503296,
+            "sha256": "45030df02988c8fe347b4f9015ad756485bd044a340132637f4fb5bc892a87c2"
+          },
+          {
+            "binary": "decoder_layers_s007_r128.SM8850.bin",
+            "context_index": 7,
+            "bytes": 808503296,
+            "sha256": "6576a355872122bef9915e54e81030c993228c1069e183b9ef70f5e6aa4f525f"
+          },
+          {
+            "binary": "decoder_layers_s008_r128.SM8850.bin",
+            "context_index": 8,
+            "bytes": 808503296,
+            "sha256": "b1822cb853c4d0bd7cd3a8d8e7a96d9ec1e6f8dd0798f6ab73548e10e6d29504"
+          }
+        ],
+        "source_weights_equal_historical_all_36_layers": true
+      }
+    },
+    "probe_evidence": {
+      "split-layer0-hardware-complete-sdk.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/split-layer0-hardware-complete-sdk.log",
+        "bytes": 2256,
+        "sha256": "497c8a3bb4e6d55d72f01f35e8e85328e35f8d2e9ed13661490355a41c45362e"
+      },
+      "fused-layer0-hardware.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/fused-layer0-hardware.log",
+        "bytes": 2256,
+        "sha256": "91e23c7d54b357f898e2a2e71ee4ac3736b8016738251f0a702264095dd21e71"
+      },
+      "negative-fused-with-split-context.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/negative-fused-with-split-context.log",
+        "bytes": 475,
+        "sha256": "cf24355b6fd4333ecf316b6a84ea5f00608b71ce36f099a776f019c02560f32c"
+      },
+      "negative-split-with-fused-context.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/negative-split-with-fused-context.log",
+        "bytes": 481,
+        "sha256": "a77da712fbce56bd2ced23609c33cc16ce0e3bb2047ab748c4e56d2920ad332a"
+      },
+      "split-layer0-op-profile.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/split-layer0-op-profile.log",
+        "bytes": 23943,
+        "sha256": "f1a9c1830e5b414878298d8cd6c5ad6cf1d038448530a7ec71178b127304db45"
+      },
+      "split-layer0-op-profile.json": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/split-layer0-op-profile.json",
+        "bytes": 80036,
+        "sha256": "ecf86260b67b926df01a4b364a5f8942056e5b14a3f7b064eac148f62c5113b2"
+      },
+      "hardware-probe-artifact-sha256.txt": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/hardware-probe-artifact-sha256.txt",
+        "bytes": 830,
+        "sha256": "346dbe72b5ce22aab3698018baa05393a51f052897b997ce0b1867db9b7c71d2"
+      },
+      "fused-context-byte-parity.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/fused-context-byte-parity.log",
+        "bytes": 315,
+        "sha256": "d6e229b8e0862f74c64311938c93cf5333ec43434046f06003d78341c3a773e7"
+      },
+      "tests-final.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/tests-final.log",
+        "bytes": 945,
+        "sha256": "d486d3285a76af24a73769f864decbf67eaa80a9b232838a3481eddc23751325"
+      },
+      "tests-split-kernels.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/tests-split-kernels.log",
+        "bytes": 261,
+        "sha256": "cf4181d2b817916c41b2e29f68b9c38c9d01209da487fd4a2d4b4df13b21b4cb"
+      },
+      "tests-routing-final.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/tests-routing-final.log",
+        "bytes": 180,
+        "sha256": "b66afc4162a5e075940e7333c86e2ba0c51555611dc2a735da988d25e9f24177"
+      },
+      "tests-scorer-final.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/tests-scorer-final.log",
+        "bytes": 99,
+        "sha256": "b28b97c29115794a8934d50f852be3624a82c852dafc432b174e055f5d0ebda1"
+      },
+      "adapter-build.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/adapter-build.log",
+        "bytes": 89916,
+        "sha256": "3e8d82a5bd105e4a79455c59c32e60650fdb654f0f8c5699893171350a2f6128"
+      },
+      "contexts-split-build.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/contexts-split-build.log",
+        "bytes": 2169,
+        "sha256": "94a1a0b61cdf91c89e870510baf52c287e60c9b1df6c93d009956ee40c11006e"
+      },
+      "contexts-fused-full-build.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/contexts-fused-full-build.log",
+        "bytes": 1953,
+        "sha256": "1ece33a4827ce315779e47d6582591edbb7c0368d42ce315836786ac8b147180"
+      },
+      "stage-split.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/stage-split.log",
+        "bytes": 118,
+        "sha256": "4a7b1900364bfcf4a524abca6001adf2f8ac7d5c4174f1fd6e32f7dc403c64fe"
+      },
+      "stage-fused.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/stage-fused.log",
+        "bytes": 118,
+        "sha256": "43c1959af13e8e3bd1811ba774ea1934590744ee240b5724d00a2d9bd41e8ae9"
+      },
+      "split-full8-command.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/split-full8-command.log",
+        "bytes": 200009,
+        "sha256": "474fd4ed46a9db8f929bf19f73f80e0f95e057c52f8ed610b656f3098a994cfc"
+      },
+      "split-full8-score.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/split-full8-score.log",
+        "bytes": 316,
+        "sha256": "fa6062f079408cc877056a6815db4cafe38bbf5d07b1e00149c9f7693d587e5b"
+      },
+      "comparison-audit.json": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/comparison-audit.json",
+        "bytes": 13804,
+        "sha256": "817d2297aaada85833d9e5d0fc44fd2e38654c760ab84261ca96e5218ba47102"
+      },
+      "historical-fused-rescored.json": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/historical-fused-rescored.json",
+        "bytes": 21704,
+        "sha256": "895c5bad9392b607e64a7d22ca580b733953900fb2ad48fa4c854703d80a8daf"
+      },
+      "historical-fused-rescored.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/historical-fused-rescored.log",
+        "bytes": 860,
+        "sha256": "2593483f7ab3c8548e17599b6590f81d8325c7d1847dfb4cfda458320cee444c"
+      },
+      "historical-fused-rescored-retry.log": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/historical-fused-rescored-retry.log",
+        "bytes": 324,
+        "sha256": "001a328a60eced568573dcff7ed11d8726a55a38e2e20ca3c64706ef2fb88fb9"
+      },
+      "device-before-full-run.txt": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/device-before-full-run.txt",
+        "bytes": 11567,
+        "sha256": "5398aa2de3458fecc1787047e492e8ea7d71c8370330037743ed0896d9be07ca"
+      },
+      "device-after-full-run.txt": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/device-after-full-run.txt",
+        "bytes": 13024,
+        "sha256": "754659fbe94067c0130e5bd0930cc3150980859638153925f331060a573b8f54"
+      }
+    },
+    "collector": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/probe/collect_receipt_evidence.py",
+      "bytes": 6254,
+      "sha256": "3e6f19f0d37c37f48f3516789b0cc95ab0a57ecfdeb9ac9373b83bbd0590c006"
+    }
+  },
+  "validation": {
+    "fresh_full_model_measurements": {
+      "layer-layer": 0,
+      "decoder-layer-split": 1,
+      "decoder-layer-fused": 0
+    },
+    "current_fused_package_hardware_scope": "Layer-0 independent reference, two positions and replay only; full-model fused timings and outputs are historical.",
+    "direct_fused_context_parity": {
+      "shards": 9,
+      "verdict": "BYTE_EXACT",
+      "evidence": "build_and_source_provenance.probe_evidence.fused-context-byte-parity.log"
+    },
+    "split_full_model_counters": {
+      "integrated_graph_executes": 288,
+      "final_norm_graph_executes": 8,
+      "lm_head_graph_executes": 8,
+      "total_qnn_calls": 304,
+      "integrated_execute_ns": 931408273337,
+      "persistent_mem_registrations": 9414,
+      "invocation_mem_registrations": 0,
+      "hidden_host_roundtrips": 0,
+      "cpu_elementwise_fallbacks": 0,
+      "host_staging_copies": 0,
+      "dense_kv_materialization_bytes": 0,
+      "host_fallback": false
+    },
+    "hardware_layer0": {
+      "plans": [
+        "decoder-layer-split",
+        "decoder-layer-fused"
+      ],
+      "positions": [
+        0,
+        128
+      ],
+      "executions_per_plan": 3,
+      "first_hidden": "BYTE_EXACT_INDEPENDENT_REFERENCE",
+      "prior_committed_slots": "UNCHANGED",
+      "unused_tail": "UNCHANGED",
+      "other_layers": "UNCHANGED",
+      "metadata": "UNCHANGED",
+      "replay": "BYTE_EXACT",
+      "committed_write_rejection": "PASS",
+      "capacity_rejection": "PASS"
+    },
+    "wrong_context_variant": {
+      "directions": [
+        "fused request / split binary",
+        "split request / fused binary"
+      ],
+      "verdict": "REJECTED_BEFORE_CONTEXT_CREATE"
+    },
+    "independent_split_op_profile": {
+      "scope": "separate layer-0 probe, not benchmark",
+      "executed_nodes": [
+        "encode_append:OpId_48",
+        "attention:OpId_49"
+      ],
+      "verdict": "DISTINCT_OPS_OBSERVED",
+      "times_used_in_table": false
+    },
+    "host_suite": {
+      "passed": 733,
+      "skipped": 8,
+      "subtests_passed": 69
+    },
+    "host_kernel_tests": "Actual wrappers against independent raw reference; two chunks, aliased/detached current outputs, different encode/attention slice counts and 11 attention input negative controls.",
+    "strict_android_builds": [
+      "production runner",
+      "diagnostic probe"
+    ],
+    "old_evidence_unchanged": true,
+    "source_manifest_unchanged": true,
+    "source_build_binding": "Package source bytes verified against current source with only the two recorded builder-injected defines; runtime native source hash matches both stages."
+  },
+  "interpretation": [
+    "Split preserved byte-exact KV/logits and exact PPL/NLL. Its decoder-step sum was 8.09% below historical Layer-Layer.",
+    "Split was 0.95% below historical Fused; a single observation across different sessions does not establish split superiority or a causal op-fusion effect.",
+    "The graphExecute total includes all decoder operations, Projection/MLP, final norm and LM head. It is not KV+Attention-only or pure DSP time.",
+    "Prepared split and fused stages are separate and share identical runner and package bytes. Only the split stage was deployed for the new full-model benchmark."
+  ],
+  "workflow_notes": [
+    "An initial diagnostic probe was missing core QNN V81 SDK libraries in its new working directory and failed device creation (14001). Deploying the complete SDK library set fixed the probe; successful hardware logs are bound above.",
+    "The first historical host rescoring attempt failed with transient read ENOMEM during concurrent host work. Retrying the identical command after that work completed succeeded; raw device outputs were not rewritten and no native measurement was repeated.",
+    "The split stage was generated before a shell-only legacy-alias normalization fix. Its canonical split path is unaffected; measured stage bytes were not restamped. The fused stage includes that shell fix and both stages have identical current native runner bytes.",
+    "No commit or tag was created; generated models/stages/logits remain outside the repository."
+  ]
+}

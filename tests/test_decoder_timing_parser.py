@@ -8,6 +8,8 @@ from turboquant_qnn.runtime.decoder_timing import COMPONENTS, SCOPE, parse_decod
 PLANS = (
     "head-head", "head-layer", "layer-head", "layer-layer", "layer-fused",
     "encode-attention", "decoder-layer",
+    "decoder-layer-separate-encode-attention", "decoder-layer-fused-encode-attention",
+    "decoder-layer-split", "decoder-layer-fused",
 )
 COUNTS_4B = {
     "head-head": (144, 108, 1, 289, 576, 1152, 0),
@@ -17,6 +19,10 @@ COUNTS_4B = {
     "layer-fused": (144, 108, 1, 289, 0, 36, 0),
     "encode-attention": (144, 108, 1, 289, 0, 36, 0),
     "decoder-layer": (0, 0, 1, 1, 0, 0, 36),
+    "decoder-layer-separate-encode-attention": (0, 0, 1, 1, 0, 0, 36),
+    "decoder-layer-fused-encode-attention": (0, 0, 1, 1, 0, 0, 36),
+    "decoder-layer-split": (0, 0, 1, 1, 0, 0, 36),
+    "decoder-layer-fused": (0, 0, 1, 1, 0, 0, 36),
 }
 
 

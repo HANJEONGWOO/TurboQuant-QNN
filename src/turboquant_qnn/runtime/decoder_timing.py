@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from .execution_plans import DECODER_LAYER_PLANS, EXECUTION_PLANS
 
 
 COMPONENTS = ("projection", "mlp", "lm_head", "glue", "append", "attention", "integrated")
@@ -99,12 +100,12 @@ def parse_decoder_timings(log: str, *, plan: str, layers: int, kv_heads: int,
     if not present:
         return None
     plan = {"encode-attention": "layer-fused"}.get(plan, plan)
-    if plan not in ("head-head", "head-layer", "layer-head", "layer-layer", "layer-fused", "decoder-layer"):
+    if plan not in EXECUTION_PLANS or plan == "auto":
         raise ValueError("unknown decoder timing execution plan")
     if min(layers, kv_heads, query_heads, pid, steps) <= 0:
         raise ValueError("invalid decoder timing geometry")
-    integrated = plan == "decoder-layer"
-    fused = plan in ("layer-fused", "decoder-layer")
+    integrated = plan in DECODER_LAYER_PLANS
+    fused = plan in ("layer-fused", *DECODER_LAYER_PLANS)
     expected = (0 if integrated else layers * 4,
                 0 if integrated else layers * 3, 1,
                 1 if integrated else layers * 8 + 1,

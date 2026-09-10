@@ -334,6 +334,17 @@ int run(const std::map<std::string, std::string>& args) {
   adapter_ok(tq_decoder_layer_htp_configure_shared(runtime.provider, runtime.backend,
                runtime.device, args.at("system").c_str(), error, sizeof(error)),
              "adapter configure", error);
+  auto plan = args.at("decoder-execution-plan");
+  if (plan == "decoder-layer-split")
+    plan = "decoder-layer-separate-encode-attention";
+  if (plan == "decoder-layer-fused" || plan == "decoder-layer")
+    plan = "decoder-layer-fused-encode-attention";
+  require(plan == "decoder-layer-separate-encode-attention" ||
+              plan == "decoder-layer-fused-encode-attention",
+          "invalid decoder execution plan");
+  adapter_ok(tq_decoder_layer_htp_set_split(plan == "decoder-layer-separate-encode-attention" ? 1U : 0U),
+             "adapter plan", error);
+  std::printf("DECODER_LAYER_PROBE_PLAN name=%s\n", plan.c_str());
   adapter_ok(tq_decoder_layer_htp_prepare(args.at("contexts").c_str(), prepare_layers, rows,
                &workspace, &kv, error, sizeof(error)), "adapter prepare", error);
   if (prepare_only) {
@@ -430,6 +441,7 @@ int main(int argc, char** argv) {
         {"rows", "128"}, {"hidden-size", "2560"}, {"intermediate-size", "9728"},
         {"query-heads", "32"}, {"kv-heads", "8"}, {"capacity", "1024"},
         {"cache-layers", "36"}, {"plane-alignment", "64"},
+        {"decoder-execution-plan", "decoder-layer-fused-encode-attention"},
         {"prepare-layers", "1"}, {"prepare-only", "0"}};
     require(argc % 2 == 1,
             "usage: --contexts DIR --arm SO --v81 SO [--hidden F32 --reference-hidden F32] "

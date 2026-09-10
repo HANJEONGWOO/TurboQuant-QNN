@@ -19,6 +19,9 @@ import numpy as np
 
 from turboquant_qnn.runtime.qnn_env import QnnEnv
 from turboquant_qnn.runtime.device_kv import DeviceKVLayout
+from turboquant_qnn.runtime.execution_plans import (
+    DECODER_LAYER_PLANS, canonical_execution_plan, decoder_layer_graph_name,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_SOURCE = ROOT / "device/tq_htp_decoder_layer_model.cpp"
@@ -233,6 +236,10 @@ def verify_build_sources(receipt: dict, manifest_path: Path,
 
 
 def build(args: argparse.Namespace) -> None:
+    execution_plan = canonical_execution_plan(
+        getattr(args, "decoder_execution_plan", "decoder-layer-fused-encode-attention"))
+    if execution_plan not in ("decoder-layer-separate-encode-attention", "decoder-layer-fused-encode-attention"):
+        raise ValueError("decoder context builder requires a decoder-layer plan")
     artifact = args.artifact_dir.resolve()
     output = args.output_dir.resolve()
     validate_output_location(artifact, output)
@@ -276,6 +283,7 @@ def build(args: argparse.Namespace) -> None:
                               "or --force for an intentional rebuild")
     contexts = []
     receipt = {"schema_version": 2, "context_shard_layers": CONTEXT_SHARD_LAYERS,
+               "execution_plan": execution_plan,
                "status": "BUILDING", "requested_layers": layers,
                "source_manifest_sha256": sha256(manifest_path),
                "model": model, "rows": args.rows, "capacity": args.capacity,
@@ -292,7 +300,7 @@ def build(args: argparse.Namespace) -> None:
     publish_receipt(output, receipt)
     for context_index, shard_layers in shards:
         base = f"decoder_layers_s{context_index:03d}_r{args.rows}"
-        graph_names = [f"tq_decoder_layer_l{layer:03d}_r{args.rows}"
+        graph_names = [decoder_layer_graph_name(layer, args.rows, execution_plan)
                        for layer in shard_layers]
         with tempfile.TemporaryDirectory(prefix=base + "-", dir=output) as temporary:
             work = Path(temporary)
@@ -308,6 +316,7 @@ def build(args: argparse.Namespace) -> None:
                 definitions = {
                     "TQ_LAYER_GRAPH_NAME": json.dumps(graph_name),
                     "TQ_LAYER_DEBUG": int(args.debug_outputs),
+                    "TQ_LAYER_SPLIT_KV_OPS": int(execution_plan == "decoder-layer-separate-encode-attention"),
                     "TQ_LAYER_ROWS": args.rows, "TQ_LAYER_CAPACITY": args.capacity,
                     "TQ_LAYER_HIDDEN": int(model["hidden_size"]),
                     "TQ_LAYER_INTERMEDIATE": int(model["intermediate_size"]),
@@ -389,6 +398,9 @@ def main() -> None:
     parser.add_argument("--rows", type=int, default=128)
     parser.add_argument("--capacity", type=int, default=1024)
     parser.add_argument("--layers", default="0", help="comma-separated indices, or all")
+    parser.add_argument("--decoder-execution-plan",
+                        choices=DECODER_LAYER_PLANS,
+                        default="decoder-layer-fused-encode-attention")
     parser.add_argument("--debug-outputs", action="store_true")
     parser.add_argument("--force", action="store_true",
                         help="intentionally rebuild an existing output directory")

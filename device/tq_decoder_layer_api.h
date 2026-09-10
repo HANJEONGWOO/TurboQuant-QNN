@@ -28,6 +28,10 @@ uint32_t tq_decoder_layer_htp_configure_shared(
     const char* system_library, char* error_message,
     uint64_t error_message_bytes);
 
+// Select the split graph-name namespace after configure and before prepare.
+// Default is fused (legacy graph names). Wrong variant artifacts fail closed.
+uint32_t tq_decoder_layer_htp_set_split(uint32_t split);
+
 // Bind four complete per-layer past KV planes, and preregister every fixed-row
 // current output slot directly in the original CURRENT_PACKED allocation.
 // Each head output is fully written; no graph in-place alias is required.

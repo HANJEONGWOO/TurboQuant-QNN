@@ -12,6 +12,7 @@ import torch.nn.functional as functional
 
 import scripts.validation.chunk128_ppl as chunk_ppl
 import scripts.runtime.full_model as full_model_script
+from turboquant_qnn.runtime.execution_plans import DECODER_LAYER_PLANS, decoder_layer_graph_name
 from turboquant_qnn.runtime.full_model import (
     DEFAULT_MODEL,
     DEFAULT_MODEL_REVISION,
@@ -447,7 +448,7 @@ def _device_evidence(
     hidden_size = int(manifest["model"].get("hidden_size", 2560))
     steps = 8
     commits = layers * steps
-    integrated = decoder_execution_plan == "decoder-layer"
+    integrated = decoder_execution_plan in DECODER_LAYER_PLANS
     if decoder_execution_plan != "head-layer":
         execution["kv_commits"] = commits
         execution["htp_calls"] = steps * (layers * (1 if integrated else 7) + 1)
@@ -559,7 +560,8 @@ def _device_evidence(
     append_summary = _kv_append_backend_summary(kv_append_backend, attention_backend)
     attention_summary = _attention_backend_summary(attention_backend)
     if decoder_execution_plan != "head-layer":
-        fused = decoder_execution_plan in ("layer-fused", "decoder-layer")
+        fused = decoder_execution_plan in ("layer-fused", *DECODER_LAYER_PLANS)
+        integrated_granularity = "integrated" if chunk_ppl.canonical_execution_plan(decoder_execution_plan) == "decoder-layer-separate-encode-attention" else "fused"
         layer_encode = decoder_execution_plan.startswith("layer-") or integrated
         head_attention = decoder_execution_plan.endswith("-head")
         query_heads = int(manifest["model"]["num_attention_heads"])
@@ -591,7 +593,7 @@ def _device_evidence(
                 if prepared_layer_slots else append_summary["adapter_persistent_mem_registrations"]
             ),
             adapter_transient_mem_registrations=0 if layer_encode or fused else commits * 16,
-            granularity="fused" if fused else "layer" if layer_encode else "head",
+            granularity=integrated_granularity if fused else "layer" if layer_encode else "head",
             executes_per_logical_call=append_per_call,
         )
         attention_summary.update(
@@ -600,7 +602,7 @@ def _device_evidence(
             adapter_input_copy_bytes=0 if integrated else 1024,
             adapter_output_copies=0 if integrated else commits,
             adapter_output_copy_bytes=0 if integrated else 1024,
-            granularity="fused" if fused else "head" if head_attention else "layer",
+            granularity=integrated_granularity if fused else "head" if head_attention else "layer",
             executes_per_logical_call=attention_per_call,
             dispatch="one_decoder_layer_graph" if integrated else
                      "one_layer_fused_encode_append_attention" if fused else
@@ -655,13 +657,15 @@ def _device_evidence(
         for layer in range(layers):
             context_index = layer // 4
             binary = f"decoder_layers_s{context_index:03d}_r128.SM8850.bin"
-            contexts.append({"layer": layer, "graph_name": f"tq_decoder_layer_l{layer:03d}_r128",
+            contexts.append({"layer": layer, "graph_name": decoder_layer_graph_name(layer, 128, decoder_execution_plan),
                              "context_index": context_index,
                              "binary": binary, "sha256": "7" * 64, "bytes": 123})
             stage_provenance["files"]["kv_attention/decoder_layer/" + binary] = "7" * 64
         extra_provenance["decoder_layer_build_receipt"] = {
             "path": receipt_path, "sha256": "6" * 64, "contexts": contexts,
             "schema_version": 2, "context_shard_layers": 4}
+        if decoder_execution_plan != "decoder-layer":
+            extra_provenance["decoder_layer_build_receipt"]["execution_plan"] = decoder_execution_plan
     run_metrics = tmp_path / f"device_phase5_metrics.chunk_ppl_128.{evidence_tag}.json"
     run_metrics.write_text(
         json.dumps(
@@ -716,7 +720,7 @@ def _device_evidence(
     return logits_dir, runner_log, run_metrics, execution, manifest_path
 
 
-@pytest.mark.parametrize("plan", [None, "decoder-layer", "encode-attention"])
+@pytest.mark.parametrize("plan", [None, *DECODER_LAYER_PLANS, "encode-attention"])
 def test_score_device_cli_keeps_legacy_default_and_accepts_integrated_plans(monkeypatch, plan) -> None:
     argv = ["chunk128_ppl.py", "score-device", "--output", "score.json",
             "--logits-dir", "outputs", "--policy", "tq4-lm-wht",
@@ -728,7 +732,7 @@ def test_score_device_cli_keeps_legacy_default_and_accepts_integrated_plans(monk
     assert args.decoder_execution_plan == (plan or "head-layer")
 
 
-@pytest.mark.parametrize("plan", ["head-head", "layer-head", "layer-layer", "layer-fused", "decoder-layer"])
+@pytest.mark.parametrize("plan", ["head-head", "layer-head", "layer-layer", *DECODER_LAYER_PLANS, "layer-fused"])
 @pytest.mark.parametrize("layers", [28, 36])
 def test_full_ppl_evidence_binds_selected_execution_plan(tmp_path, monkeypatch, plan, layers) -> None:
     manifest = _chunk_manifest()
@@ -759,7 +763,7 @@ def test_full_ppl_evidence_binds_selected_execution_plan(tmp_path, monkeypatch, 
     if plan in ("layer-head", "layer-layer"):
         assert metrics["kv_append_backend"]["adapter_persistent_mem_registrations"] == 9 + 8 * layers * 32
         assert metrics["kv_append_backend"]["adapter_transient_mem_registrations"] == 0
-    if plan == "decoder-layer":
+    if plan in DECODER_LAYER_PLANS:
         assert verified["htp_calls"] == 8 * (layers + 1)
         assert metrics["decoder_layer"]["graph_executes"] == 8 * layers
         assert metrics["decoder_layer"]["persistent_mem_registrations"] == {28: 7322, 36: 9414}[layers]

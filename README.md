@@ -35,10 +35,21 @@ Python 구현은 `src/turboquant_qnn/runtime/`, 검증 도구는
 [Current runtime guide](docs/current_runtime.md)에 정리했습니다.
 
 전체 decoder layer를 하나의 QNN graph로 실행하는 실험은
-`--decoder-execution-plan decoder-layer`로 선택합니다. 비교 설정인
+`--decoder-execution-plan decoder-layer-separate-encode-attention` 또는
+`--decoder-execution-plan decoder-layer-fused-encode-attention`으로 선택합니다.
+비교 순서는 `layer-layer` → `decoder-layer-separate-encode-attention` →
+`decoder-layer-fused-encode-attention`입니다. `encode`는 TurboQuant KV
+Encode-and-Append 전체를 뜻합니다. Separate는 동일 Graph 내부의
+Encode-and-Append / Attention을 별도 Custom Op로, Fused는 통합 Custom Op로
+실행합니다. 기존 `decoder-layer-split`은 Separate의 호환 alias이며,
+`decoder-layer-fused`와 `decoder-layer`는 Fused의 호환 alias입니다.
+새 실행 로그와 결과 디렉터리는 새 이름을 사용하고 과거 측정 기록은 보존합니다.
+각 variant에는 해당 계획으로 빌드한 context가 필요합니다. 비교 설정인
 `layer-layer`와 `encode-attention`도 유지하며 기본 실행 계획은 변경하지 않습니다.
 지원 범위, DDR 배치 최적화, 정확성 검증 및 동일 범위 시간 측정 방법은
 [Decoder-layer 실행과 최적화](docs/decoder-layer.md)에 정리했습니다.
+세 설정을 같은 runner/package와 시작 온도 조건으로 모두 새로 측정한 표는
+[9월 10일 동일 세션 재측정](docs/decoder-layer.md#september-10-same-session-remeasurement)에 있습니다.
 
 이 저장소는 정확성을 우선하는 CPU reference 구현부터 시작하여 TurboQuant를
 Qualcomm NPU로 이식하기 위한 프로젝트입니다. HF evaluator는 CUDA 모델과 CPU

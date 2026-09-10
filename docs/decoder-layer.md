@@ -1,8 +1,25 @@
 # One QNN graph per decoder layer
 
-`--decoder-execution-plan decoder-layer` composes the complete repeated decoder
-layer into one QNN graph. The graph contains multiple existing custom ops and
-native FullyConnected ops; it is not a single custom op.
+Comparison order is `layer-layer` → `decoder-layer-separate-encode-attention` →
+`decoder-layer-fused-encode-attention`.
+Both decoder-layer plans compose the complete repeated decoder layer into one
+QNN graph. `decoder-layer-separate-encode-attention` uses separate
+Encode-and-Append and Attention custom ops; `decoder-layer-fused-encode-attention`
+uses the existing combined custom op. Here `encode` includes the entire
+TurboQuant KV Encode-and-Append operation. The
+graph contains multiple custom and native FullyConnected ops, not one custom
+op for the entire layer. `decoder-layer-split` remains a compatibility alias for
+Separate; `decoder-layer-fused` and `decoder-layer` are aliases for Fused.
+New CLI logs/result tags use the descriptive canonical spelling. QNN graph
+names, context binaries and build receipts are not renamed or rewritten;
+existing contexts for the corresponding variant remain usable after rebuilding
+the runner and restaging. Historical tables below keep the original plan names,
+paths and immutable evidence (Split means Separate Encode–Attention, and Fused
+means Fused Encode–Attention).
+
+When rescoring historical logs, pass their original plan name to `score-device`
+so it locates the original result tags. For new runs, use the new canonical name
+for scoring, even if the run was launched through a compatibility alias.
 
 ```text
 RMSNorm -> Q/K/V Projection -> Q/K HeadNorm + RoPE
@@ -16,6 +33,25 @@ KV, CURRENT_PACKED, batch 1, head dimension 128, and the chunk128 profile.
 Qwen3-4B is the measurement model. Existing `layer-layer` and `layer-fused`
 execution remain available; `encode-attention` is an alias for `layer-fused`.
 The `auto` default is unchanged.
+
+For the split plan, `TqKvEncodeAppendAllHeadTq4` writes 32 complete current-slot
+outputs. `TqDecodeAttentionTq4Chunk` consumes those exact tensors as 32 explicit
+input edges in addition to query, four read-only past planes, transforms and
+controls (46 inputs / one context output). It calls the same raw attention
+kernel as fused; there is no dense KV expansion or CPU intermediary. QNN can
+choose different thread counts for the two ops. Their partitioning remains by
+KV head and does not require cross-op thread-count equality. APP_READ current
+outputs remain bound to their final cache slots while also feeding attention.
+
+The builder accepts the same `--decoder-execution-plan` values (split, fused,
+legacy alias); use a separate context and stage directory for each variant.
+The build receipt records the canonical plan. Split graph names contain
+`tq_decoder_layer_split_`, and the runtime validates this namespace before
+context execution, so a wrong-variant context is rejected even through a direct
+native invocation. Staging/run/scoring also bind plan, context bytes and package
+hashes. Other execution plans can use either stage normally. The inactive append
+and attention adapter counters use `granularity=integrated` for split: zero
+standalone graph calls does not mean those two ops were fused.
 
 Four consecutive layer graphs share one context binary (36 graphs / 9 decoder
 contexts for 4B). This is context packaging, not fusion across layers. QNN's
@@ -78,8 +114,11 @@ TQ_ARTIFACT="$PWD/.phase2_full_model/qwen3-4b-all-fp16-chunk128-v81"
 TQ_BASE_STAGE=/mnt/d/TurboQuant-QNN/stages/decoder-layer-minimal-sharded-final-20260907
 TQ_WORK=/mnt/d/TurboQuant-QNN/stages/decoder-layer-experiment
 TQ_ADAPTER="$TQ_WORK/adapter"
-TQ_CONTEXTS="$TQ_WORK/contexts"
-TQ_STAGE="$TQ_WORK/runtime"
+TQ_PLAN=decoder-layer-separate-encode-attention
+# Or decoder-layer-fused-encode-attention; use separate output directories.
+TQ_CONTEXTS="$TQ_WORK/contexts-$TQ_PLAN"
+TQ_STAGE="$TQ_WORK/runtime-$TQ_PLAN"
+TQ_REMOTE="/data/local/tmp/tq-$TQ_PLAN-experiment"
 TQ_RESULTS="$TQ_WORK/results"
 
 venv/bin/python scripts/turboquant_adapter.py build-adapter \
@@ -106,10 +145,12 @@ arithmetic and graph dispatch count are unchanged.
 ```bash
 venv/bin/python scripts/runtime/decoder_layer.py \
   --artifact-dir "$TQ_ARTIFACT" --output-dir "$TQ_CONTEXTS" \
-  --adapter-dir "$TQ_ADAPTER" --rows 128 --capacity 1024 --layers all
+  --adapter-dir "$TQ_ADAPTER" --rows 128 --capacity 1024 --layers all \
+  --decoder-execution-plan "$TQ_PLAN"
 
 venv/bin/python scripts/turboquant_full_model.py stage \
   --artifact-dir "$TQ_ARTIFACT" --stage-dir "$TQ_STAGE" \
+  --remote-dir "$TQ_REMOTE" \
   --sdk-root "$QNN_SDK_ROOT" --ndk-root "$ANDROID_NDK_ROOT" \
   --kv-append-adapter-dir "$TQ_ADAPTER" \
   --attention-adapter-dir "$TQ_ADAPTER" \
@@ -125,18 +166,22 @@ as a full-model production context set. Use separate directories for those
 layer-0 diagnostic builds. Existing output directories require an intentional
 `--force` rebuild.
 
-Run each selected plan once with the same flags:
+Run a selected plan with the same flags. To reproduce the comparison, use the
+order `layer-layer`, `decoder-layer-separate-encode-attention`,
+`decoder-layer-fused-encode-attention`, selecting its
+matching stage for each integrated plan. The initial split experiment reused
+historical Layer-Layer/fused timing rows; the September 10 same-session
+comparison below remeasured all three instead.
 
 ```bash
-for TQ_PLAN in layer-layer encode-attention decoder-layer; do
   venv/bin/python scripts/turboquant_full_model.py run \
     --artifact-dir "$TQ_ARTIFACT" --stage-dir "$TQ_STAGE" \
+    --remote-dir "$TQ_REMOTE" \
     --results-dir "$TQ_RESULTS/$TQ_PLAN" \
     --adb /mnt/c/adb/adb.exe --resume-remote \
     --kv-mode tq4-lm-wht --kv-store rpcmem --kv-capacity active \
     --kv-append-backend htp --attention-backend htp --decoder-backend htp \
     --decoder-execution-plan "$TQ_PLAN"
-done
 ```
 
 This runs eight 128-token chunks (1024 input tokens / 1023 scored targets),
@@ -144,8 +189,7 @@ without profiling, intermediate dumps or CPU attention shadow. Score each
 run from its own log, metrics and output directory. For example:
 
 ```bash
-TQ_PLAN=decoder-layer
-TQ_TAG=tq4-lm-wht.htp_attention.htp_decoder.plan_decoder_layer
+TQ_TAG=tq4-lm-wht.htp_attention.htp_decoder.plan_${TQ_PLAN//-/_}
 venv/bin/python scripts/turboquant_ppl.py score-device \
   --phase5-artifact-dir "$TQ_ARTIFACT" \
   --logits-dir "$TQ_RESULTS/$TQ_PLAN/outputs_$TQ_TAG" \
@@ -161,6 +205,10 @@ For a separate one-chunk correctness canary, add `--chunk-limit 1` and use a
 new results directory. That mode enables mandatory CPU attention shadow and
 is not PPL-eligible. Do not mix its step time with the unshadowed full-eight
 comparison above.
+
+The scorer retains `--decoder-execution-plan decoder-layer` for reading old
+logs with their original tags; use the canonical fused/split name to score new
+logs. It never silently relabels or rewrites historical metrics.
 
 `--results-dir` redirects runner logs, metrics, pulled logits/intermediates, and
 KV snapshots away from historical artifact evidence. Omitting it preserves the
@@ -273,7 +321,162 @@ The report preserves raw events and separates alternate inclusive profiling
 trees. Leaf operation work cycles may overlap and are not elapsed critical-path
 time. Missing per-op events are reported as unavailable, not estimated.
 
-## September 8 hardware results
+## September 10 same-session remeasurement
+
+All three rows below are **new measurements**, run sequentially in the order
+Layer-Layer → Split → Fused on the same S26 Ultra. No historical timing row
+is reused in this table. The native runner and unified op package are identical
+across plans; 375 shared stage files, including model inputs and common model
+artifacts, match by SHA. Split/Fused use their matching integrated contexts,
+both packaged as four layer graphs per context. Runtime code, precision and
+the default execution plan were not changed for this rerun.
+
+Conditions: Qwen3-4B, all-FP16 linear, TQ4-LM-WHT KV, CURRENT_PACKED, rpcmem
+capacity 1024, batch 1, eight teacher-forced chunks of 128 tokens. Each plan
+ran once in a fresh native process, without profiling, CPU attention shadow,
+intermediate dumps or an additional HTP warmup. OS page caches were not flushed.
+
+After deployment and SHA verification, each process launch waited until
+current HAL AP ≤35.0°C, battery ≤32.5°C, skin ≤34.0°C and Android thermal
+status 0 were observed three times, at least 30 seconds apart. USB power and
+inactive screen state were also checked. The actual launch temperatures were:
+
+| Plan | AP (°C) | Battery (°C) | Skin (°C) | Thermal status |
+| --- | ---: | ---: | ---: | ---: |
+| Layer-Layer | 33.6 | 32.5 | 33.6 | 0 |
+| Split | 33.6 | 32.4 | 33.6 | 0 |
+| Fused | 33.6 | 32.4 | 33.6 | 0 |
+
+The following sums cover **all 36 layers plus final RMSNorm and LM head over
+all eight steps**, not an individual layer or a single-token decode step.
+Deployment, cooling, context preparation, initial embedding/hidden loading and
+final logits file writes are excluded from the timing table.
+
+| Execution plan | Decoder-step sum (s) | Step reduction vs Layer-Layer | All QNN graphExecute wall (s) | QNN reduction vs Layer-Layer | QNN calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `layer-layer` | 1014.802 | — | 1013.215 | — | 4912 |
+| `decoder-layer-split` | 937.474 | 7.62% | 936.849 | 7.54% | 304 |
+| `decoder-layer-fused` | 931.616 | 8.20% | 931.029 | 8.11% | 304 |
+
+Fused had the shortest observed time in this session. Relative to Split, its
+decoder-step sum was **5.858s / 0.625% shorter**, and its QNN wall sum was
+**5.820s / 0.621% shorter**. The approximately 8% difference from Layer-Layer
+was much larger than the approximately 0.6% Split/Fused difference. The earlier
+mixed-session table ranked Split ahead of Fused; that ranking is not reproduced
+here. Neither single-run ranking establishes a repeatable small op-fusion gain.
+
+These are matched-start, same-session observations, **not three-run medians**.
+Each plan still has n=1, with fixed order and no variance/confidence interval.
+Temperature/status were sampled before launch and after native return, not
+continuously inside the timed workload; DVFS and background OS activity remain
+uncontrolled. No claim of equal sustained clocks or absence of all throttling
+is inferred from the launch readings.
+
+The QNN column is synchronous **host wall time around graphExecute**, including
+Projection, MLP, dispatch/waiting, graph switching and any internal transfers.
+It is not pure DSP kernel time or Encode-and-Append + Attention-only time.
+This chunk128 workload does not measure M=1 decode TPOT, energy or total
+device/HTP memory usage.
+
+Correctness and evidence checks passed independently for each new run:
+
+- PPL **11.001205053580117**, summed NLL **2453.1589279174805**, 1023 targets,
+  exactly equal across all three new runs and the previous verified result.
+- Entire **38,930,944-byte KV allocation** and all eight full logits files
+  byte-identical between the fresh Layer-Layer reference, Split and Fused;
+  all eight reported chunk argmax values also match.
+- Exact expected call counts and timing sums, zero CPU fallback, profiling,
+  attention shadow or intermediate dumps. Integrated plans each executed
+  288 layer graphs plus eight final-norm and eight LM-head graphs.
+- Each new log, metrics file, PPL and output set is separately hash-bound.
+  Historical host receipts/results and source manifest were preserved. Old
+  on-device outputs were moved aside, not deleted, before stage reuse.
+
+The current comparison receipt is
+[`qwen3-4b-decoder-layer-matched-20260910.json`](../benchmarks/qwen3-4b-decoder-layer-matched-20260910.json).
+Raw runs, cooling snapshots, sequential driver, scorer logs and independent
+comparison audit are under
+`/mnt/d/TurboQuant-QNN/stages/decoder-layer-matched-20260910/`.
+The driver only wraps the canonical runner with a pre-launch cooling gate and
+old-output preservation; it does not modify on-device code or timers. It
+refuses to overwrite an existing session. For another run, use new result and
+preservation directories. The source/stage hashes, exact commands and UTC
+ordering are recorded in the session evidence; device wall-clock dates are
+not used because the device reports May 30.
+
+## Earlier mixed-session split/fused comparison (historical)
+
+Order: **Layer-Layer → Split → Fused**. Split and Fused both execute the whole
+decoder layer, including Projection and MLP, in one graph. Only the KV
+Encode-and-Append / Attention boundary changes: two custom ops in Split,
+one combined custom op in Fused. Layer-Layer retains separate stage graphs.
+
+The new Split measurement used S26 Ultra / SM8850, Qwen3-4B, all-FP16 linear,
+TQ4-LM-WHT KV, CURRENT_PACKED, rpcmem capacity 1024, batch 1 and eight
+teacher-forced chunks of 128 tokens. It ran once, without profiling, CPU
+attention shadow or intermediate dumps. Layer-Layer and Fused below reuse
+the verified September 8 single-run measurements without altering their logs.
+All times sum the 36 layers plus final RMSNorm/LM head over eight steps.
+
+| Execution plan | Decoder-step sum (s) | Step reduction vs Layer-Layer | All QNN graphExecute wall (s) | QNN reduction vs Layer-Layer | QNN calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `layer-layer` (historical) | 1015.280 | — | 1013.593 | — | 4912 |
+| `decoder-layer-split` (new) | 933.111 | 8.09% | 932.477 | 8.00% | 304 |
+| `decoder-layer-fused` (historical `decoder-layer`) | 942.039 | 7.21% | 941.457 | 7.12% | 304 |
+
+Split was 8.928s (0.95%) shorter than the historical Fused decoder-step sum,
+and 8.980s (0.95%) shorter in same-scope QNN wall time. This does **not**
+establish that splitting is faster: these are different-session single runs,
+not a paired thermal-controlled experiment. The defensible observation is
+that this split implementation preserved correctness and had similar measured
+latency to Fused. A claim of additional op-fusion benefit is not supported
+by this comparison. The default remains Layer-Layer when both KV backends
+are HTP; it was not changed based on this one observation.
+
+The QNN column includes Projection, MLP and all other step graphs. It is
+synchronous **host wall time around graphExecute**, not pure DSP kernel time
+or Encode-and-Append + Attention-only time. Neither preparation nor final
+logit file writes are included. This is chunk128 teacher forcing, not M=1
+decode TPOT. No energy or total device/HTP memory result is inferred.
+
+All three plans reproduced PPL **11.001205053580117** and summed NLL
+**2453.1589279174805** over 1023 targets. The entire **38,930,944-byte KV
+allocation**, all eight complete logits files and reported chunk argmax values
+were byte/exact identical. Metadata and unused allocation bytes are included
+in the KV comparison. No tolerance was relaxed.
+
+Additional verification:
+
+- Split: 288 integrated layer graph calls + 8 final norm + 8 LM head = 304;
+  9,414 persistent registrations, zero invocation-time registrations, zero
+  host staging copies, dense-KV materialization or CPU fallback.
+- Split and rebuilt Fused layer-0 hardware probes passed positions 0/128,
+  independent first-hidden comparison, committed/tail/metadata preservation,
+  capacity/committed-write rejection and byte-identical retry.
+- A separate detailed Split probe exposed `encode_append:OpId_48` and
+  `attention:OpId_49` as distinct executed nodes. Its profiled times were
+  excluded from the full-model table; no per-op full-model time is estimated.
+- Wrong-variant contexts were rejected in both directions before context
+  execution. All nine rebuilt Fused context binaries were byte-identical to
+  the historical optimized contexts. The newly built package was validated
+  by the Fused probe, not by a second Fused full-model measurement.
+- Host suite: **733 passed, 8 skipped, 69 subtests passed**. Production Android
+  runner and probe builds passed strict warning flags. The source manifest and
+  historical result evidence remained unchanged.
+
+Receipt with exact nanoseconds, source/build hashes, raw-log paths, output
+hashes, direct byte comparisons and limitations:
+[`qwen3-4b-decoder-layer-split.json`](../benchmarks/qwen3-4b-decoder-layer-split.json).
+New generated files are under
+`/mnt/d/TurboQuant-QNN/stages/decoder-layer-split-20260909/`, outside the repo.
+The ready `stage-split` and `stage-fused` directories use matching contexts;
+their remote roots are `/data/local/tmp/tq-decoder-layer-split-20260909` and
+`/data/local/tmp/tq-decoder-layer-fused-20260909` respectively. Only Split was
+deployed for the new full-model measurement. Select the matching stage and
+remote root with the corresponding canonical flag. Do not point a Split
+request at the Fused context set or overwrite the original result directory.
+
+## September 8 hardware results (historical)
 
 All three plans used the same verified final stage on S26 Ultra / SM8850,
 Qwen3-4B, all-FP16 linear weights/activations, TQ4-LM-WHT KV, CURRENT_PACKED,

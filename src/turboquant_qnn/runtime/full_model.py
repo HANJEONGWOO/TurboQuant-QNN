@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
+from .execution_plans import DECODER_LAYER_PLANS, decoder_layer_graph_name
 
 from .device_kv import (
     QNN_DATATYPE_UFIXED_POINT_16,
@@ -1912,10 +1913,10 @@ def expected_event_stream(
             else "decode"
         )
         for layer in range(int(model["num_hidden_layers"])):
-            if execution_plan == "decoder-layer":
+            if execution_plan in DECODER_LAYER_PLANS:
                 events.append((
                     "HTP", step, str(layer), "decoder_layer",
-                    f"tq_decoder_layer_l{layer:03d}_r{rows}",
+                    decoder_layer_graph_name(layer, rows, execution_plan),
                 ))
                 events.append(("KV", step, layer, prior, prior + rows))
                 continue
@@ -1972,7 +1973,7 @@ def verify_device_log(
         match for line in lines if (match := _CONTEXT_MMAP_RE.fullmatch(line))
     ]
     shards = manifest["context_shards"]
-    if execution_plan == "decoder-layer":
+    if execution_plan in DECODER_LAYER_PLANS:
         if (manifest_execution_profile(manifest) != EXECUTION_PROFILE_CHUNK_PPL_128
                 or manifest_weight_profile(manifest) != WEIGHT_PROFILE_ALL_FP16
                 or expected_kv_mode != "tq4-lm-wht"):

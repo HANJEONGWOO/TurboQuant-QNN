@@ -55,6 +55,7 @@ struct Configuration {
   // Opt-in diagnostic only; zero leaves the production execution unprofiled.
   QnnProfile_Level_t profile_level = 0;
   bool configured = false;
+  bool split = false;
 };
 Configuration g_config;
 TqDecoderLayerCounters g_counters{};
@@ -729,8 +730,8 @@ Shard* load_shard(Session* session, const std::string& directory,
   // production prepare requires all four consecutive layer graphs per shard.
   for (uint32_t i = 0; i < graph_count; ++i) {
     char expected[96]{};
-    std::snprintf(expected, sizeof(expected), "tq_decoder_layer_l%03u_r%u",
-                  first_layer + i, session->rows);
+    std::snprintf(expected, sizeof(expected), "tq_decoder_layer_%sl%03u_r%u",
+                  g_config.split ? "split_" : "", first_layer + i, session->rows);
     require(shard->graphs.count(expected) == 1,
             std::string("decoder-layer shard lacks expected graph: ") + expected);
   }
@@ -767,7 +768,8 @@ void load_layer(Session* session, const std::string& directory, uint32_t index,
                   uint32_t requested_layers) {
   Shard* shard = load_shard(session, directory, index / kLayersPerShard, requested_layers);
   char graph_name[96]{};
-  std::snprintf(graph_name, sizeof(graph_name), "tq_decoder_layer_l%03u_r%u", index, session->rows);
+  std::snprintf(graph_name, sizeof(graph_name), "tq_decoder_layer_%sl%03u_r%u",
+                g_config.split ? "split_" : "", index, session->rows);
   const auto found = shard->graphs.find(graph_name);
   require(found != shard->graphs.end(), "decoder-layer graph is absent from its shard");
   const GraphIo& io = found->second;
@@ -949,6 +951,13 @@ extern "C" uint32_t tq_decoder_layer_htp_configure_shared(
     return reject(error_message, error_message_bytes,
                   "unknown decoder-layer configuration failure", TQ_STATUS_EXECUTION_ERROR);
   }
+}
+
+extern "C" uint32_t tq_decoder_layer_htp_set_split(uint32_t split) {
+  if (!g_config.configured || g_session != nullptr || split > 1)
+    return TQ_STATUS_INVALID_ARGUMENT;
+  g_config.split = split != 0;
+  return TQ_STATUS_OK;
 }
 
 extern "C" uint32_t tq_decoder_layer_htp_prepare(

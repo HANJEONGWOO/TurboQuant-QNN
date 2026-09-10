@@ -309,7 +309,18 @@ int main(int argc, char** argv) {
   assert(argc == 2);
   install_mock();
   const std::string selected = argv[1];
-  if (selected == "dedup") dedup_contract();
+  if (selected == "plan_selection") {
+    assert(tq_decoder_layer_htp_set_split(1) != TQ_STATUS_OK);
+    g_config.configured = true;
+    assert(tq_decoder_layer_htp_set_split(2) != TQ_STATUS_OK);
+    assert(!g_config.split);
+    assert(tq_decoder_layer_htp_set_split(1) == TQ_STATUS_OK && g_config.split);
+    assert(tq_decoder_layer_htp_set_split(0) == TQ_STATUS_OK && !g_config.split);
+    g_session = std::make_unique<Session>();
+    assert(tq_decoder_layer_htp_set_split(1) != TQ_STATUS_OK && !g_config.split);
+    g_session.reset();
+  }
+  else if (selected == "dedup") dedup_contract();
   else if (selected == "normal_teardown") shared_teardown(false);
   else if (selected == "partial_prepare_failure") shared_teardown(true);
   else if (selected == "profile_environment") profiling_environment();
