@@ -9,6 +9,7 @@
 namespace {
 struct MockState {
   uint32_t register_calls = 0;
+  uint32_t registered_handles = 0;
   uint32_t deregister_calls = 0;
   uint32_t context_frees = 0;
   uint32_t metadata_frees = 0;
@@ -85,17 +86,22 @@ Qnn_ErrorHandle_t register_mock(Qnn_ContextHandle_t context,
                                 const Qnn_MemDescriptor_t* descriptor,
                                 uint32_t count, Qnn_MemHandle_t* handle) {
   assert(context != nullptr && mock.freed_contexts.count(context) == 0);
-  assert(count == 1 && descriptor->memType == QNN_MEM_TYPE_CUSTOM);
-  const auto* htp = static_cast<const QnnMemHtp_Descriptor_t*>(descriptor->customInfo);
-  assert(htp != nullptr && htp->type == QNN_HTP_MEM_SHARED_BUFFER);
-  assert(htp->sharedBufferConfig.fd >= 0 && htp->sharedBufferConfig.offset < htp->size);
+  assert(count > 0 && count <= 256);
+  for (uint32_t i = 0; i < count; ++i) {
+    assert(descriptor[i].memType == QNN_MEM_TYPE_CUSTOM);
+    const auto* htp = static_cast<const QnnMemHtp_Descriptor_t*>(descriptor[i].customInfo);
+    assert(htp != nullptr && htp->type == QNN_HTP_MEM_SHARED_BUFFER);
+    assert(htp->sharedBufferConfig.fd >= 0 && htp->sharedBufferConfig.offset < htp->size);
+    handle[i] = nullptr;
+  }
   ++mock.register_calls;
   if (mock.register_calls == mock.fail_at_register) {
-    *handle = nullptr;
     return QNN_COMMON_ERROR_GENERAL;
   }
-  *handle = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t{1000} + mock.register_calls);
-  assert(mock.active.emplace(*handle, context).second);
+  for (uint32_t i = 0; i < count; ++i) {
+    handle[i] = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t{1000} + ++mock.registered_handles);
+    assert(mock.active.emplace(handle[i], context).second);
+  }
   return QNN_SUCCESS;
 }
 
@@ -152,6 +158,48 @@ Qnn_Tensor_t tensor(uint32_t* dims, Qnn_DataType_t type = QNN_DATATYPE_FLOAT_32)
   output.v1.dimensions = dims;
   output.v1.dataType = type;
   return output;
+}
+
+void batch_contract(bool failure) {
+  if (failure) mock.fail_at_register = 2;
+  bool rejected = false;
+  {
+    Session session;
+    session.shards.push_back(make_shard(1));
+    auto layer = make_layer(session.shards[0].get());
+    layer->defer_registrations = true;
+    uint8_t allocation[32768]{};
+    uint32_t dims[] = {1, 1, 1, 16};
+    std::vector<Qnn_Tensor_t> tensors(512, tensor(dims));
+    try {
+      for (size_t i = 0; i < tensors.size(); ++i)
+        register_tensor(layer.get(), &tensors[i], allocation, sizeof(allocation), i * 64, 64);
+      flush_registrations(layer.get());
+    } catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected == failure);
+    assert(mock.register_calls == 2 && tqmem::batch_calls == 2);
+    assert(mock.active.size() == (failure ? 256 : 512));
+    if (!failure) {
+      std::set<Qnn_MemHandle_t> handles;
+      for (const auto& t : tensors) assert(handles.insert(t.v1.memHandle).second && t.v1.memHandle != nullptr);
+    }
+  }
+  assert(mock.active.empty());
+  assert(mock.deregister_calls == (failure ? 256 : 512));
+}
+
+void retention_contract() {
+  const std::vector<std::string> names{"a", "b", "c", "d"};
+  tqresidency::policy = {};
+  assert(tqresidency::select(names, true, 0).size() == 1);
+  tqresidency::policy = {true, true, 2, 1};
+  const auto selected = tqresidency::select(names, true, 0);
+  assert(selected.size() == 3 && selected[2] == nullptr);
+  assert(std::string(selected[0]) == "a" && std::string(selected[1]) == "b");
+  assert(tqresidency::select(names, false, 0).size() == 1);
+  assert(tqresidency::select(names, true, 1).size() == 1);
+  tqresidency::policy = {true, false, 256, 2};
+  assert(tqresidency::select(names, false, 1).size() == 5);
 }
 
 void dedup_contract() {
@@ -264,8 +312,10 @@ void profiling_execute(const std::string& failure) {
   mock.profile_failure = failure;
   alignas(8) uint8_t controls[128]{};
   uint8_t metadata[128]{};
-  g_session = std::make_unique<Session>();
+  g_sessions[128] = std::make_unique<Session>();
+  g_session = g_sessions.at(128).get();
   g_session->rows = 128;
+  g_session->slot_count = 2;
   g_session->kv.max_tokens = 256;
   g_session->kv.sequence_metadata = metadata;
   g_session->control.data = controls;
@@ -301,7 +351,53 @@ void profiling_execute(const std::string& failure) {
   assert(tq_decoder_layer_htp_execute(128, 0, 128, 256, error, sizeof(error)) == TQ_STATUS_OK);
   assert(mock.profiles.empty() && mock.profiles_created == mock.profiles_freed);
   assert(g_counters.graph_executes == mock.graph_calls);
-  g_session.reset();
+  g_session = nullptr;
+  g_sessions.clear();
+}
+
+void row_shape_schedule() {
+  g_config.qnn.graphExecute = graph_execute_mock;
+  alignas(8) uint8_t controls[2][128]{};
+  uint8_t metadata[128]{};
+  for (uint32_t index = 0; index < 2; ++index) {
+    const uint32_t rows = index == 0 ? 128U : 1U;
+    auto session = std::make_unique<Session>();
+    session->rows = rows; session->first_position = index == 0 ? 0U : 128U;
+    session->slot_count = index == 0 ? 1U : 2U;
+    session->kv.max_tokens = 256; session->kv.sequence_metadata = metadata;
+    session->control.data = controls[index]; session->control.bytes = 128;
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+      auto graph = std::make_unique<Layer>();
+      graph->graph = reinterpret_cast<Qnn_GraphHandle_t>(uintptr_t{6000} + layer);
+      graph->slot_outputs.resize(session->slot_count);
+      session->layers.push_back(std::move(graph));
+    }
+    g_sessions.emplace(rows, std::move(session));
+  }
+  char error[1024]{};
+  assert(tq_decoder_layer_htp_execute(128, 0, 0, 128, error, sizeof(error)) == TQ_STATUS_OK);
+  const auto first_calls = mock.graph_calls;
+  // A shape switch in the middle of a layer sweep cannot execute or commit.
+  assert(tq_decoder_layer_htp_execute(1, 0, 128, 129, error, sizeof(error)) != TQ_STATUS_OK);
+  assert(mock.graph_calls == first_calls && g_session->rows == 128);
+  assert(tq_decoder_layer_htp_execute(128, 1, 0, 128, error, sizeof(error)) == TQ_STATUS_OK);
+  for (uint32_t position = 128; position < 130; ++position) {
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+      std::memcpy(metadata + layer*kLayerMetadataBytes, &position, sizeof(position));
+      assert(tq_decoder_layer_htp_execute(1, layer, position, position+1, error, sizeof(error)) == TQ_STATUS_OK);
+    }
+  }
+  assert(mock.graph_calls == 6);
+  assert(tq_decoder_layer_htp_execute(1, 0, 130, 131, error, sizeof(error)) != TQ_STATUS_OK);
+  assert(tq_decoder_layer_htp_execute(16, 0, 0, 16, error, sizeof(error)) != TQ_STATUS_OK);
+  assert(mock.graph_calls == 6);
+  for (uint32_t layer = 0; layer < 2; ++layer) {
+    uint32_t actual = 0;
+    std::memcpy(&actual, metadata + layer*kLayerMetadataBytes, sizeof(actual));
+    assert(actual == 129); // Logical commit remains application-owned.
+  }
+  g_session = nullptr;
+  g_sessions.clear();
 }
 }  // namespace
 
@@ -316,11 +412,17 @@ int main(int argc, char** argv) {
     assert(!g_config.split);
     assert(tq_decoder_layer_htp_set_split(1) == TQ_STATUS_OK && g_config.split);
     assert(tq_decoder_layer_htp_set_split(0) == TQ_STATUS_OK && !g_config.split);
-    g_session = std::make_unique<Session>();
+    g_sessions[128] = std::make_unique<Session>();
+    g_session = g_sessions.at(128).get();
     assert(tq_decoder_layer_htp_set_split(1) != TQ_STATUS_OK && !g_config.split);
-    g_session.reset();
+    g_session = nullptr;
+    g_sessions.clear();
   }
   else if (selected == "dedup") dedup_contract();
+  else if (selected == "batch") batch_contract(false);
+  else if (selected == "batch_failure") batch_contract(true);
+  else if (selected == "retention") retention_contract();
+  else if (selected == "row_shapes") row_shape_schedule();
   else if (selected == "normal_teardown") shared_teardown(false);
   else if (selected == "partial_prepare_failure") shared_teardown(true);
   else if (selected == "profile_environment") profiling_environment();

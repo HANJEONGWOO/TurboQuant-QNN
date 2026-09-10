@@ -60,6 +60,7 @@ def adapter_mock_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     [
         "dedup", "normal_teardown", "partial_prepare_failure", "profile_environment",
         "plan_selection",
+        "batch", "batch_failure", "retention", "row_shapes",
         "profile_disabled", "profile_tree", "profile_cycle", "profile_event_data",
         "profile_excess", "profile_create", "profile_graph", "profile_free",
     ],

@@ -252,8 +252,9 @@ def build(args: argparse.Namespace) -> None:
         raise ValueError("minimal decoder-layer supports exactly 8 KV heads")
     if not 1 <= args.rows <= 128 or args.capacity < args.rows or args.capacity % 32:
         raise ValueError("rows must be in [1,128]; capacity >= rows and divisible by 32")
+    weights_only = getattr(args, "source_weights_only", False)
     for graph in manifest["graphs"].values():
-        if graph["qnn"].get("numeric_format") != "fp16":
+        if not weights_only and graph["qnn"].get("numeric_format") != "fp16":
             raise ValueError("decoder-layer requires an all-FP16 source artifact")
     layers = (list(range(int(model["num_hidden_layers"])))
               if args.layers == "all" else [int(v) for v in args.layers.split(",")])
@@ -284,6 +285,8 @@ def build(args: argparse.Namespace) -> None:
     contexts = []
     receipt = {"schema_version": 2, "context_shard_layers": CONTEXT_SHARD_LAYERS,
                "execution_plan": execution_plan,
+               "source_weights_only": weights_only,
+               "output_numeric_format": "fp16",
                "status": "BUILDING", "requested_layers": layers,
                "source_manifest_sha256": sha256(manifest_path),
                "model": model, "rows": args.rows, "capacity": args.capacity,
@@ -402,6 +405,8 @@ def main() -> None:
                         choices=DECODER_LAYER_PLANS,
                         default="decoder-layer-fused-encode-attention")
     parser.add_argument("--debug-outputs", action="store_true")
+    parser.add_argument("--source-weights-only", action="store_true",
+                        help="build native FP16 from verified BF16 weights; do not reuse source DLCs or contexts")
     parser.add_argument("--force", action="store_true",
                         help="intentionally rebuild an existing output directory")
     build(parser.parse_args())

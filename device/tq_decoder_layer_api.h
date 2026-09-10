@@ -47,6 +47,15 @@ uint32_t tq_decoder_layer_htp_prepare(
     const TqKvBufferDescriptor* kv, char* error_message,
     uint64_t error_message_bytes);
 
+// Additive bounded schedule API. Different row shapes share one KV allocation;
+// switching shapes is permitted only after a complete layer sweep.
+uint32_t tq_decoder_layer_htp_prepare_positions(
+    const char* context_directory, uint32_t layers, uint32_t rows,
+    uint32_t first_position, uint32_t slot_count,
+    const TqDecoderWorkspaceDescriptor* workspace,
+    const TqKvBufferDescriptor* kv, char* error_message,
+    uint64_t error_message_bytes);
+
 // Only position/sequence_length are written by this adapter. Position must
 // equal sequence_metadata[layer].committed_tokens; an already committed slot
 // is never overwritten. Exactly one execute is submitted on a valid call.

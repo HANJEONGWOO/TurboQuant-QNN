@@ -96,6 +96,14 @@ SiLU/multiply와 hidden recurrence까지 HTP-accessible rpcmem으로 옮겼습�
 > 다시 측정할 수 있습니다. 4B 수치와 해석은
 > [Phase 2 대표 PPL baseline](#phase-2-대표-ppl-baseline)에 정리했습니다.
 
+M=1 런타임 최적화는 **1.7B를 개발·원인 분리용**, **4B를 최종 검증·대표 품질
+baseline**으로 구분합니다. 1.7B의 메모리 여유를 이용해 graph 유지 정책을 먼저
+검증하되, 그 속도나 TQ4 품질을 4B 결과로 대신하지 않습니다.
+[M=1 실행 및 최적화 옵션](docs/decoder-benchmark.md#m1-decode-runtime-optimization)에
+별도 FP16 companion 생성, TTFT/TPOT 측정과 기존 설정으로 돌아가는 방법을 정리했습니다.
+현재 1.7B 성능 기준은 검증된 Fused 경로입니다. 새 1.7B Separate companion은
+교차-plan KV/logit 검증 미통과로 진단 전용이며, 일반 시간 측정은 차단합니다.
+
 CPU reference는 TurboQuant Algorithm 1을 따르며, Algorithm 2에서 제안한
 QJL residual correction의 orthogonal 변형도 제공합니다. 또한 향후 HTP custom
 operation으로 옮기기 쉬운 signed Walsh-Hadamard 변형을 포함합니다.

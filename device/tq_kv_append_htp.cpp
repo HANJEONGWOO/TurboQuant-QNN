@@ -88,6 +88,7 @@
 #include <new>
 #include <string>
 #include <tuple>
+#include "tq_mem_registration.h"
 #include <utility>
 #include <vector>
 
@@ -982,6 +983,14 @@ extern "C" uint32_t tq_kv_append_htp_prepare_layer_slots(
     const TqKvBufferDescriptor* buffer, const uint32_t* row_shapes,
     const uint32_t* positions, uint32_t schedule_count,
     char* error_message, uint64_t error_message_bytes) {
+  return tq_kv_append_htp_prepare_layer_slots_budgeted(buffer, row_shapes, positions,
+      schedule_count, kMaxLayerSlotHandles, error_message, error_message_bytes);
+}
+
+extern "C" uint32_t tq_kv_append_htp_prepare_layer_slots_budgeted(
+    const TqKvBufferDescriptor* buffer, const uint32_t* row_shapes,
+    const uint32_t* positions, uint32_t schedule_count, uint64_t handle_budget,
+    char* error_message, uint64_t error_message_bytes) {
   auto report = [&](const char* message) {
     if (error_message != nullptr && error_message_bytes != 0) {
       const size_t available = static_cast<size_t>(error_message_bytes - 1);
@@ -1014,9 +1023,9 @@ extern "C" uint32_t tq_kv_append_htp_prepare_layer_slots(
     const uint32_t outputs_per_layer = tq4 ? 32u : 16u;
     const uint64_t handles_per_step =
         static_cast<uint64_t>(b.num_layers) * outputs_per_layer;
-    if (handles_per_step > kMaxLayerSlotHandles ||
-        schedule_count > kMaxLayerSlotHandles / handles_per_step) {
-      report("layer append slot schedule exceeds the 65536-handle safety limit");
+    if (handle_budget == 0 || handle_budget > 262144 || handles_per_step > handle_budget ||
+        schedule_count > handle_budget / handles_per_step) {
+      report("layer append slot schedule exceeds the explicit handle budget");
       return TQ_STATUS_INVALID_ARGUMENT;
     }
     std::vector<std::pair<uint32_t, uint32_t>> schedule;
@@ -1083,6 +1092,8 @@ extern "C" uint32_t tq_kv_append_htp_prepare_layer_slots(
         output.tensors.assign(graph.gi->outputTensors,
                               graph.gi->outputTensors + outputs_per_layer);
         output.handles.reserve(outputs_per_layer);
+        std::vector<tqmem::Item> batch;
+        batch.reserve(outputs_per_layer);
         for (uint32_t index = 0; index < outputs_per_layer; ++index) {
           const uint32_t plane = index / kLayerSlotHeads;
           const uint32_t head = index % kLayerSlotHeads;
@@ -1105,13 +1116,23 @@ extern "C" uint32_t tq_kv_append_htp_prepare_layer_slots(
             return TQ_STATUS_INVALID_ARGUMENT;
           }
           auto handle = std::unique_ptr<MemHandle>(new MemHandle());
-          if (!session.reg(graph.ctx, fd, b.allocation_bytes, offset,
+          if (tqmem::batched) {
+            const auto& tensor = output.tensors[index];
+            batch.push_back({fd, b.allocation_bytes, offset, tRank(tensor), tDims(tensor), tDataType(tensor)});
+          } else if (!session.reg(graph.ctx, fd, b.allocation_bytes, offset,
                            output.tensors[index], handle.get())) {
             report("memRegister(layer append current slot) failed");
             return TQ_STATUS_EXECUTION_ERROR;
           }
           tSetMem(output.tensors[index], handle->get());
           output.handles.push_back(std::move(handle));
+        }
+        if (tqmem::batched) {
+          const auto handles = tqmem::register_batch(session.q, graph.ctx, batch);
+          for (uint32_t index = 0; index < outputs_per_layer; ++index) {
+            output.handles[index]->adopt(&session.q, handles[index]);
+            tSetMem(output.tensors[index], handles[index]);
+          }
         }
       }
     }

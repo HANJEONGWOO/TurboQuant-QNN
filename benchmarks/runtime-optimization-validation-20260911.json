@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "work_root": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN",
+  "timing_report": "benchmarks/qwen3-1.7b-m1-runtime-optimization-20260911.json",
+  "timing_report_sha256": "a96be5d573e99950ae5684d10cc745d13f0eed4ebfacfd8503b5d5cc9d7dcb1e",
+  "hardware_smokes": [
+    {
+      "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/results/fused-final-smoke",
+      "metrics_sha256": "1face9b304b055006a1e7ad9ccc92144d60eae26b05bbb63624932e1f14b6532",
+      "runner_sha256": "6b3bf3136f70178dad5a4432425bf023f341ea240bf5a7e86f2c1409b87ec12a",
+      "status": "BYTE_EXACT",
+      "generated_tokens": 3,
+      "plan": "decoder-layer-fused-encode-attention",
+      "policy": [
+        "--graph-residency",
+        "retained",
+        "--graph-retain-count",
+        "4",
+        "--graph-retain-contexts",
+        "7",
+        "--graph-retain-phase",
+        "decode",
+        "--mem-registration",
+        "batched"
+      ]
+    },
+    {
+      "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/results/layer-layer-switching-control",
+      "metrics_sha256": "c4045501b60b12b3e0020ed33ac97f1514a0aa8773e578ef581c7ba44c1cdf92",
+      "runner_sha256": "6b3bf3136f70178dad5a4432425bf023f341ea240bf5a7e86f2c1409b87ec12a",
+      "status": "BYTE_EXACT",
+      "generated_tokens": 3,
+      "plan": "layer-layer",
+      "policy": [
+        "--graph-residency",
+        "switching",
+        "--mem-registration",
+        "individual"
+      ]
+    },
+    {
+      "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/results/layer-layer-bounded-final-smoke",
+      "metrics_sha256": "e785f3dc3537c666518b2321687ec7e865f8c47b29fc35b45819b92d4e071cbb",
+      "runner_sha256": "6b3bf3136f70178dad5a4432425bf023f341ea240bf5a7e86f2c1409b87ec12a",
+      "status": "BYTE_EXACT",
+      "generated_tokens": 3,
+      "plan": "layer-layer",
+      "policy": [
+        "--graph-residency",
+        "retained",
+        "--graph-retain-count",
+        "4",
+        "--graph-retain-contexts",
+        "1",
+        "--graph-retain-phase",
+        "decode",
+        "--mem-registration",
+        "batched"
+      ]
+    },
+    {
+      "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-4b/final-m1-smoke",
+      "metrics_sha256": "8f4b3b7ed12da63bcfacd205e34c46aab182420aa4d8bf1847863b8bf059d61f",
+      "runner_sha256": "6b3bf3136f70178dad5a4432425bf023f341ea240bf5a7e86f2c1409b87ec12a",
+      "status": "BYTE_EXACT",
+      "generated_tokens": 3,
+      "plan": "decoder-layer-fused-encode-attention",
+      "policy": [
+        "--graph-residency",
+        "retained",
+        "--graph-retain-count",
+        "2",
+        "--graph-retain-contexts",
+        "1",
+        "--graph-retain-phase",
+        "decode",
+        "--mem-registration",
+        "batched"
+      ]
+    },
+    {
+      "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/results/separate-final-smoke",
+      "status": "CROSS_PLAN_FAIL_DIAGNOSTIC_ONLY",
+      "control": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/results/separate-switching-control",
+      "control_metrics_sha256": "e3474b691525d0057f22512592fb8b45eb8acb6f2f8b2ac1bca84f48c49de69b",
+      "same_plan_optimization_logits_kv_byte_exact": true,
+      "cross_plan_reference": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/results/fused-switching-diag",
+      "first_kv_difference": "layer=0 plane=K head=6 token=0",
+      "first_logits_max_abs": 4.98779296875,
+      "greedy_tokens_equal": true,
+      "candidate_log_sha256": "25e182f1a416d5a5f4e5fe00c3cefe1054e7bd9b001cfa191d8b888ecc5f4f4a",
+      "candidate_settings_sha256": "542db52fc7295c5f9f3210201e920bf95d49065ee794e59b14eed14d266bacf1"
+    }
+  ],
+  "host_tests": {
+    "passed": 883,
+    "skipped": 8,
+    "subtests_passed": 69
+  },
+  "known_failed_retention": {
+    "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/results/layer-layer-final-smoke-v2",
+    "graphs": 28,
+    "decode_contexts": 8,
+    "graph_execute_error": 5005,
+    "cause_evidence": "weight-buffer mapping/allocation failures in QnnDsp log; switching and bounded 4x1 pass"
+  },
+  "quality": {
+    "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-4b/prefill-reuse-quality-v2",
+    "quality_sha256": "395fe0c388b48b2861245f3702a4e2157087dd1ae32192fc71dedeeae9503c85",
+    "status": "BYTE_EXACT_PPL_PASS",
+    "score": {
+      "summed_nll_fp32": 2453.1589279174805,
+      "target_count": 1023,
+      "perplexity": 11.001205053580117,
+      "scored_rows": [
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        128,
+        127
+      ],
+      "vocab_size": 151936
+    },
+    "runner_sha256": "6b3bf3136f70178dad5a4432425bf023f341ea240bf5a7e86f2c1409b87ec12a",
+    "kv_capacity": "active",
+    "kv_tokens": 1024,
+    "cache_sha256": "ad6d98a6aa2d39357b7942ab3e735c6b9124a3f3c5cfe97d864c3a23bc40ae7b",
+    "reference_metrics_sha256": "ac59d78aeec2421038f5b982d9646cb1385382f2ab33b90f4b35463cd0cd8b16",
+    "source_stage_sha_verified_before_and_after": true,
+    "source_manifest_sha256": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284",
+    "harness_source_sha256": "1cfd31fd9ad6b08866b033212d3bdbdf004e9d3beb011c4f4729bd8873976f3c",
+    "scorer_source_sha256": "9a79468fbc7b010ad68afb4ffc8d904dbd127ffc40f1c59eef730baa7cefcc97",
+    "torch_version": "2.13.0+cu126",
+    "invocation_mem_registrations": 0,
+    "host_fallback": false
+  },
+  "limits": [
+    "No 4B full-residency or new warmed 4B speed claim",
+    "1.7B Separate remains diagnostic-only pending cross-plan investigation",
+    "One observation per warmed 1.7B timing arm",
+    "Batched registration does not remove expensive setup or logical handle count"
+  ],
+  "precision": {
+    "linear": "IEEE FP16",
+    "kv": "TQ4-LM-WHT",
+    "contract": "CURRENT_PACKED"
+  },
+  "source_manifests_unchanged": {
+    ".phase2_full_model/qwen3-1.7b-all-w16a16-chunk128-v81/manifest.json": "32f22aa58a5a912e34e75d998e1883972bee8e712c0786eb7be1c8b7c6485a24",
+    ".phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/manifest.json": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+  },
+  "storage_cleanup": {
+    "user_authorized_old_4b_separate_decode_context_copies": {
+      "files": 9,
+      "bytes": 7276530744
+    },
+    "new_task_device_output_duplicates": {
+      "ar_files": 32,
+      "ar_bytes": 345839104,
+      "quality_files": 9,
+      "quality_bytes": 661260800
+    },
+    "host_outputs_and_artifacts_preserved": true,
+    "device_native_profile_and_token_logs_preserved": true,
+    "context_rotation": "Only hash-verified device copies of newly built 1.7B contexts were rotated. Host context artifacts remain available.",
+    "final_device_state": {
+      "restored_stage": "/data/local/tmp/tq-ar-17b-fused-20260911",
+      "host_stage": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-1.7b/stage-fused",
+      "deploy_exit_code": 0,
+      "stage_sha_verified_after_restore": true,
+      "data_available_kib_after_restore": 584756,
+      "layer_layer_and_separate_contexts": "Device copies absent after rotation; complete host stages preserved for redeployment."
+    }
+  },
+  "rejected_quality_attempt": {
+    "path": "/mnt/d/TurboQuant-QNN/stages/runtime-optimization-20260911.cvHWoN/qwen3-4b/prefill-reuse-quality",
+    "reason": "Harness requested plan=4096 instead of reference active=1024; failed at prepare, no PPL result. Fixed and tested before successful v2 run."
+  }
+}

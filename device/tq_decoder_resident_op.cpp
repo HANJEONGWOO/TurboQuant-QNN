@@ -8,6 +8,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+// Build-time ablation; no graph signature, transport, or rounding change.
+#ifndef TQ_PREFILL_REUSE
+#define TQ_PREFILL_REUSE 0
+#endif
 
 namespace {
 
@@ -103,9 +110,20 @@ uint32_t tqDecoderHeadNormRopeImpl(QHPI_RuntimeHandle*, uint32_t,
   constexpr uint32_t kMaxHeadDimension = 256;
   if (dimension > kMaxHeadDimension) return 1;
   float normalized[kMaxHeadDimension];
+  float row_cosine[kMaxHeadDimension / 2];
+  float row_sine[kMaxHeadDimension / 2];
   const uint32_t half = dimension / 2;
   for (uint32_t row = 0; row < rows; ++row) {
     const float position = static_cast<float>(position_start + row);
+    if (TQ_PREFILL_REUSE && rows > 1) {
+      for (uint32_t channel = 0; channel < half; ++channel) {
+        const float frequency = inverse_frequency[channel];
+        if (!std::isfinite(frequency)) return 2;
+        const float angle = position * frequency;
+        row_cosine[channel] = cosf(angle);
+        row_sine[channel] = sinf(angle);
+      }
+    }
     for (uint32_t head = 0; head < heads; ++head) {
       const size_t base =
           (static_cast<size_t>(row) * heads + head) * dimension;
@@ -126,8 +144,8 @@ uint32_t tqDecoderHeadNormRopeImpl(QHPI_RuntimeHandle*, uint32_t,
         const float frequency = inverse_frequency[channel];
         if (!std::isfinite(frequency)) return 2;
         const float angle = position * frequency;
-        const float cosine = cosf(angle);
-        const float sine = sinf(angle);
+        const float cosine = TQ_PREFILL_REUSE && rows > 1 ? row_cosine[channel] : cosf(angle);
+        const float sine = TQ_PREFILL_REUSE && rows > 1 ? row_sine[channel] : sinf(angle);
         const float first = normalized[channel];
         const float second = normalized[channel + half];
         output[base + channel] = first * cosine - second * sine;
@@ -220,10 +238,39 @@ uint32_t tqDecoderSiluMultiplyImpl(QHPI_RuntimeHandle*, uint32_t,
       static_cast<const Float16*>(qhpi_tensor_raw_data(inputs[1]));
   auto* output = static_cast<Float16*>(qhpi_tensor_raw_data(outputs[0]));
   if (gate == nullptr || up == nullptr || output == nullptr) return 1;
+  // Memoize the EXACT FP32 scalar result by FP16 input bits, not an
+  // approximate activation LUT. Private to this invocation (thread safe).
+  // M=1 stays scalar; large prefill reuses repeated FP16 values. Bounded DSP
+  // scratch: 256 KiB values + 8 KiB validity, independent of sequence length.
+  struct Memo {
+    float* values = nullptr;
+    uint8_t* valid = nullptr;
+    ~Memo() { std::free(values); }
+  } memo;
+  if (TQ_PREFILL_REUSE && count >= 65536) {
+    memo.values = static_cast<float*>(std::malloc(65536 * sizeof(float) + 8192));
+    if (memo.values == nullptr) return 3;  // fail closed, no silent fallback
+    memo.valid = reinterpret_cast<uint8_t*>(memo.values + 65536);
+    std::memset(memo.valid, 0, 8192);
+  }
   for (uint64_t index = 0; index < count; ++index) {
     const float value = static_cast<float>(gate[index]);
-    const float product = (value / (1.0f + expf(-value))) *
-                          static_cast<float>(up[index]);
+    float silu;
+    if (memo.values != nullptr) {
+      static_assert(sizeof(Float16) == sizeof(uint16_t), "FP16 storage required");
+      uint16_t bits;
+      std::memcpy(&bits, gate + index, sizeof(bits));
+      const uint32_t byte = bits >> 3;
+      const uint8_t mask = static_cast<uint8_t>(1u << (bits & 7u));
+      if ((memo.valid[byte] & mask) == 0) {
+        memo.values[bits] = value / (1.0f + expf(-value));
+        memo.valid[byte] |= mask;
+      }
+      silu = memo.values[bits];
+    } else {
+      silu = value / (1.0f + expf(-value));
+    }
+    const float product = silu * static_cast<float>(up[index]);
     if (!std::isfinite(product)) return 2;
     output[index] = Float16(product);
   }

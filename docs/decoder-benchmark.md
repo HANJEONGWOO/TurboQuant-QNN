@@ -1,5 +1,8 @@
 # Decoder benchmark: seven measured quantities
 
+The chunk128 benchmark below and the [M=1 companion](#m1-decode-runtime-optimization)
+are separate workloads; neither timing table substitutes for the other.
+
 Compare `layer-layer`, `decoder-layer-separate-encode-attention`, then
 `decoder-layer-fused-encode-attention` on S26. The workload is Qwen3-4B,
 all-FP16 linear, TQ4-LM-WHT KV, CURRENT_PACKED, capacity 1024, batch 1,
@@ -135,3 +138,201 @@ failed transfers do not replace an existing destination. Its original logits
 were retained under `recovery-preserved/` before recollection. The completed
 native run was not repeated, and its recovery record binds the unchanged raw
 log and the collector script.
+
+## M=1 decode runtime optimization
+
+### September 11: 1.7B development measurements
+
+The [four-arm result table](../benchmarks/qwen3-1.7b-m1-runtime-optimization-20260911.md)
+and [receipt](../benchmarks/qwen3-1.7b-m1-runtime-optimization-20260911.json)
+compare **Fused against itself**, changing retention, prefill reuse and then
+registration batching. This is not a Layer-Layer/Separate/Fused speed ranking.
+All four runs use the same runner binary, row-shape contexts and source weights;
+the package overlay changes only prefill glue. Each arm is one observation.
+
+- Switching to retained decode graphs reduces observed TPOT from 3.134 to
+  1.166 s; the complete opt-in combination records 1.147 s. Generated 128-token
+  sequences and the complete final KV allocation are identical in all four runs.
+- Prefill reuse changes observed TTFT from 27.442 to 23.125 s in the retained
+  arms. The final combined arm records 21.464 s versus 29.932 s initially.
+  Differences between close values must not be presented as significant.
+- Batching registers the same 114,996 integrated handles. It groups 112,896
+  additional slot bindings into 448 API calls; the other bindings retain their
+  existing setup path. Setup is still 67.893 s, versus 71.913 s in the preceding
+  arm and 66.447 s initially. **It does not solve expensive registration setup.**
+- Short, separately profiled three-output diagnostics show load-binary events
+  in 21 then 28 decoder-layer invocations for the two switching M=1 steps,
+  versus zero in both retained steps. Those diagnostics also check exact logits
+  and KV bytes; their latency does not enter the warmed 128-output table.
+
+The table binds runner SHA `61391318f414484afcafbb6bf190637b51fa1b6cabea04391f54d21b6c40d6d5`.
+A subsequent prepare-only hardening publishes the active row-session pointer
+after successful map insertion, preventing a dangling pointer on allocation
+failure. It changes neither graph math nor the measured normal execution path;
+final-source smoke evidence is kept separately rather than rewriting these runs.
+
+These 1.7B results do not establish 4B full residency or a 4B latency improvement.
+1.7B remains the development model; the existing 4B quality baseline is unchanged.
+The final-source 4B Fused M=1 smoke (2 retained graphs in 1 decode context,
+prefill reuse, batched registration) matches all three diagnostic logits,
+generated tokens and the complete KV allocation of its earlier scalar control.
+This short un-warmed check is not a new 4B timing baseline.
+
+The final-source 4B WikiText regression also **passes on S26**: all eight
+chunk logits and the complete 38,930,944-byte KV allocation are byte-identical
+to the retained September 10 Fused reference. The canonical scorer returns
+PPL **11.001205053580117**, summed FP32 NLL **2453.1589279174805**, 1023 targets.
+The run uses FP16 linears, TQ4-LM-WHT, CURRENT_PACKED, prefill reuse and batched
+registration with switching for this prefill-only workload. It reports 288
+integrated decoder executes, zero invocation registrations, zero intermediate
+copies and no CPU fallback. Original source-stage hashes pass before and after.
+See the [final validation receipt](../benchmarks/runtime-optimization-validation-20260911.json)
+for the separate successful checks and the deliberately unaccepted 1.7B
+Separate/full-retention experiments. Host tests: 883 passed, 8 skipped
+(69 subtests); native final-source smoke runner SHA is `6b3bf3136f70178dad5a4432425bf023f341ea240bf5a7e86f2c1409b87ec12a`.
+
+After validation, the 1.7B Fused device stage was restored and SHA-verified.
+Layer-Layer and Separate context copies were rotated off the device; their
+complete host stages and all host measurement outputs remain available.
+Only hash-verified device copies were removed, including the explicitly approved
+old 4B Separate M=1 contexts. Device `/data` has 584,756 KiB free after restoration;
+another large deployment requires a deliberate storage rotation, not deleting
+the host evidence or original 4B baseline.
+
+### Model roles and reproduction
+
+Use Qwen3-1.7B for development and bottleneck isolation; keep Qwen3-4B as the
+representative quality baseline and final validation target. Both use the same
+runtime code, model-derived geometry and command-line options. A smaller model
+is not a guarantee of graph residency: verify QNN load events independently.
+Its weaker TQ4 PPL also does not become the project's representative quality result.
+
+`scripts/runtime/autoregressive.py` creates **derived, native IEEE-FP16**
+companions for rows 128 and 1. It consumes hash-verified BF16 weights and FP32
+constants only, even when the source artifact contains older W16A16 graphs.
+No old quantized DLC/context is relabelled as FP16; no calibration or model
+download is needed when those source weights are already present. Source
+artifacts remain immutable, and contexts are inventoried for exact names,
+row shapes, IO types and sizes. Integrated plans need only two linear LM-head
+contexts; their projections are already in the decoder-layer contexts.
+
+```bash
+# Repeat with --rows 128; use --scope all for Layer-Layer.
+PYTHONPATH=.:src venv/bin/python -m scripts.runtime.autoregressive build-linears \
+  --artifact-dir .phase2_full_model/qwen3-1.7b-all-w16a16-chunk128-v81 \
+  --output-dir /mnt/d/path/to/new-decode-linears --rows 1 --scope lm-head
+
+# For each integrated row shape, the existing decoder builder accepts the
+# explicit --source-weights-only option. It still verifies all consumed weights.
+PYTHONPATH=.:src venv/bin/python -m scripts.runtime.autoregressive stage --help
+PYTHONPATH=.:src venv/bin/python -m scripts.runtime.autoregressive deploy --help
+```
+
+`stage --plan` selects `layer-layer`, `decoder-layer-separate-encode-attention`
+or `decoder-layer-fused-encode-attention`; supply both row-shape decoder
+directories for an integrated plan. `deploy --resume` skips SHA-matching files
+and refuses changed files. A fresh deployment may use `--reuse-stage-dir`
+to share identical library/static content from an existing device stage using
+symlinks. Context binaries and token IDs are always copied: native context mmap
+uses `O_NOFOLLOW`, and this Android device refuses hardlinks. No logs/results
+are shared, and deployment refuses to overwrite changed files. Do not remove
+the source stage while symlink dependents remain; this is a disk-space optimization, not
+sharing of live QNN contexts between processes. No automatic old-artifact deletion.
+
+```bash
+PYTHONPATH=.:src venv/bin/python -m scripts.validation.decode_benchmark \
+  --stage-dir /mnt/d/path/to/stage-fused \
+  --results-dir /mnt/d/path/to/new-result \
+  --generated-tokens 128 --warmup-runs 1 --warmup-generated-tokens 3 \
+  --measurement-runs 1 -- \
+  --graph-residency retained --graph-retain-count 4 \
+  --graph-retain-contexts 7 --graph-retain-phase decode \
+  --mem-registration batched
+```
+
+These are **explicit experimental settings**, not changed defaults:
+
+| Option | Baseline/default | Opt-in behavior |
+|---|---|---|
+| `--graph-residency` | `switching` | `retained` requests a bounded ordered graph set using QNN GRAPH_RETENTION_ORDER. |
+| `--graph-retain-count` | Used only with `retained` | Graphs per eligible context. Integrated 1.7B has 4 decoder graphs/context; Layer-Layer has 28 projection graphs/context. |
+| `--graph-retain-contexts` | Used only with `retained` | Eligible contexts per runtime owner, not a global byte budget. Integrated decoder coverage is 7 contexts for 1.7B, versus 9 for 4B; its LM head has a separate owner. Layer-Layer has 8/10 linear contexts including the LM head. |
+| `--graph-retain-phase` | `decode` | `all` also selects prefill graphs, increasing memory pressure. |
+| `--mem-registration` | `individual` | `batched` groups setup-time current-output registrations; it does not change their number, offsets or registered bytes. |
+| `htp_adapter --prefill-kernel-mode` | `scalar` | `reuse` reuses RoPE sin/cos across heads and memoizes exact FP16-input SiLU values within a prefill invocation. |
+
+QNN may evict requested retained graphs under memory/VA pressure. Persistent
+binary mapping is retained in both modes. The legacy log's
+`memory_limit_hint_mb=512` name is misleading: on this SDK a nonzero hint
+enables graph switching; it is **not an enforced 512 MiB budget**. No alternate
+unbounded residency policy or silent fallback is substituted.
+
+Full graph coverage is not a validated universal preset. On the new 1.7B
+Layer-Layer companion, requesting 28 graphs across 8 decode contexts produced
+weight-buffer mapping/allocation errors and graphExecute 5005 at the first
+prefill gate projection. The same context binaries pass with switching and
+match the Fused diagnostic logits/KV exactly. Keep this failed experiment
+separate from the successful integrated Fused 4-graphs × 7-context result;
+use a bounded, independently validated retention set for each execution plan.
+The final-source Layer-Layer smoke passes with 4 retained graphs in 1 decode
+context, prefill reuse and batched registration: three generated tokens, all
+three logits and the complete KV allocation match its switching/scalar control.
+The control also matches the Fused diagnostic. These are correctness checks,
+not entries in the warmed performance table.
+
+The new 1.7B Separate context is **diagnostic-only**, not an accepted speed or
+quality baseline. Its optimized and switching/scalar runs have byte-identical
+three-token logits/KV, but both differ from Layer-Layer/Fused (first differing
+cache data: layer 0, K head 6; first final-logit max absolute difference 4.988).
+Matching the three greedy tokens does not waive that failed cross-plan gate.
+The timing runner rejects nondiagnostic 1.7B Separate runs. Existing 4B Separate
+results remain untouched; this failure does not establish a 4B regression.
+
+Prefill reuse preserves scalar evaluation/rounding order, uses a private
+270,336-byte SiLU lookup workspace per active prefill invocation and keeps M=1
+scalar. It is not a quantization approximation. Build a separate unprofiled
+DDR package and pass `decode_benchmark --runtime-package-dir`; the original
+stage and context binaries stay unchanged. Both the QNN SDK skel and custom
+package skel must be visible at the overlay process's cwd. Unrelated package
+source/define changes are rejected. Gate each math/package change using
+`--generated-tokens 3 --warmup-runs 0 --diagnostic-logits --reference RESULT`:
+all selected logits and the complete KV snapshot must be byte-identical.
+Add `--profile` only for a separate diagnostic; it cannot enter the timing table.
+
+The measured workload is 128 prompt tokens, then 128 selected outputs: the
+first output comes from prefill and the remaining 127 require actual greedy
+M=1 feedback. EOS is deliberately ignored to keep work equal. Warmup executes
+prefill and two M=1 steps in the same process; KV is reset without context
+reprepare before measurement. TTFT starts at ready prompt IDs and ends after
+first-token selection; setup/tokenization/file output are outside it. TPOT
+uses actual consecutive selected-token timestamps, not chunk128 time divided
+by 128. Mean/p50/p95 and decode token/s are reported.
+
+The original cooling gates above are unchanged. CPU time, process storage
+reads (not DRAM traffic), page faults, graph wall/calls, sampled phase RSS,
+named copy boundaries and setup registration counters remain separately
+scoped. Diagnostic logit copies/hash scans/file writes are disabled in timing
+runs. `AR_RESOURCES` covers **warmup plus measurement**, while per-token counters
+allow measured-only aggregation. PPL is `null`: WikiText teacher forcing needs
+its own quality regression. No energy claim follows from these counters.
+
+`scripts/validation/decode_report.py --case LABEL=RESULT ... --output-json NEW
+--output-markdown NEW` re-parses hash-bound evidence, rejects profiled/nonwarmed
+data, checks identical workloads, launch thresholds, generated tokens and full
+KV hashes, and renders setup/TTFT/TPOT/memory/CPU/IO tables. Compare observations
+as single measurements, not statistically established rankings.
+
+For the separate 4B quality gate, `scripts/validation/runtime_quality_regression.py`
+reuses the immutable chunk128 Fused stage through a new isolated root. It verifies
+all original host/device bytes before and after execution, binds the new runner
+and runtime package, checks existing backend/commit validators, compares all
+eight logits and the full KV snapshot with the retained reference, and runs the
+same canonical FP32 chunk scorer. This gate does not replace its own outcome with
+the historical PPL. It requires enough free device storage for the outputs and
+never deletes previous stages automatically. See `--help` for explicit source,
+reference and original/runtime package paths.
+The reference uses **active=1024**, although the immutable plan says 4096. The
+harness checks this reference capacity explicitly before deployment and uses it
+for both native execution and output validation. An initial harness attempt
+incorrectly selected plan capacity and failed during adapter preparation;
+it produced no quality result and is not part of the accepted evidence.

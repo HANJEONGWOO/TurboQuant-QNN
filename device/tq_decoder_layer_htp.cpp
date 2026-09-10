@@ -1,5 +1,7 @@
 // One graphExecute per full decoder layer, with persistent rpcmem bindings.
 #include "tq_decoder_layer_api.h"
+#include "tq_graph_residency.h"
+#include "tq_mem_registration.h"
 
 #include "HTP/QnnHtpMem.h"
 #include "QnnContext.h"
@@ -336,6 +338,8 @@ struct Shard {
   Qnn_ContextHandle_t context = nullptr;
   std::map<std::string, GraphIo> graphs;
   std::map<RegistrationKey, Qnn_MemHandle_t> handles;
+  std::vector<std::string> retention_names;
+  std::vector<const char*> retention_order;
   Shard() = default;
   Shard(const Shard&) = delete;
   Shard& operator=(const Shard&) = delete;
@@ -363,6 +367,10 @@ struct Layer {
   std::vector<std::vector<Qnn_Tensor_t>> slot_outputs;
   std::map<std::string, TqDecoderResidentTensor> views;
   bool output_valid = false;
+  bool defer_registrations = false;
+  std::vector<tqmem::Item> pending_descriptors;
+  std::vector<Qnn_Tensor_t*> pending_tensors;
+  std::vector<Qnn_MemHandle_t*> pending_handles;
   Layer() = default;
   Layer(const Layer&) = delete;
   Layer& operator=(const Layer&) = delete;
@@ -370,6 +378,7 @@ struct Layer {
 
 struct Session {
   uint32_t rows = 0;
+  uint32_t first_position = 0, slot_count = 0;
   uint32_t next_layer = 0;
   uint32_t active_position = 0;
   TqDecoderWorkspaceDescriptor workspace{};
@@ -381,7 +390,8 @@ struct Session {
   std::vector<std::unique_ptr<Shard>> shards;
   std::vector<std::unique_ptr<Layer>> layers;
 };
-std::unique_ptr<Session> g_session;
+std::map<uint32_t, std::unique_ptr<Session>> g_sessions;
+Session* g_session = nullptr;
 
 const QnnSystemContext_GraphInfo_t* binary_graphs(
     const QnnSystemContext_BinaryInfo_t& info, uint32_t* count) {
@@ -431,6 +441,19 @@ void tensor_check(const Qnn_Tensor_t& tensor, Qnn_DataType_t type,
             "decoder-layer tensor dimension mismatch");
 }
 
+void flush_registrations(Layer* layer) {
+  if (layer->pending_descriptors.empty()) return;
+  const auto start = Clock::now();
+  const auto handles = tqmem::register_batch(g_config.qnn, layer->context, layer->pending_descriptors);
+  g_counters.mem_registration_ns += elapsed(start);
+  for (size_t i = 0; i < handles.size(); ++i) {
+    *layer->pending_handles[i] = handles[i];
+    bind_handle(layer->pending_tensors[i], handles[i]);
+  }
+  g_counters.persistent_mem_registrations += handles.size();
+  layer->pending_descriptors.clear(); layer->pending_tensors.clear(); layer->pending_handles.clear();
+}
+
 void register_tensor(Layer* layer, Qnn_Tensor_t* tensor, uint8_t* allocation,
                      uint64_t total, uint64_t offset, uint64_t bytes) {
   require(allocation != nullptr && inside(total, offset, bytes),
@@ -450,6 +473,13 @@ void register_tensor(Layer* layer, Qnn_Tensor_t* tensor, uint8_t* allocation,
   if (!registration.second) {
     require(handle != nullptr, "decoder-layer shared memhandle is not registered");
     bind_handle(tensor, handle);
+    return;
+  }
+  if (layer->defer_registrations) {
+    layer->pending_descriptors.push_back({fd, total, offset, rank(*tensor), dimensions(*tensor), dtype(*tensor)});
+    layer->pending_tensors.push_back(tensor);
+    layer->pending_handles.push_back(&handle);
+    if (layer->pending_descriptors.size() == 256) flush_registrations(layer);
     return;
   }
   QnnMemHtp_Descriptor_t htp{};
@@ -597,7 +627,7 @@ void bind_io(Session* session, Layer* layer, uint32_t index) {
     require(output_names.insert(name).second, "duplicate decoder-layer output");
     KvSlot slot;
     if (current_slot_name(name, &slot)) {
-      bind_current_slot(session, layer, index, 0, &tensor, slot);
+      bind_current_slot(session, layer, index, session->first_position, &tensor, slot);
       continue;
     }
     const TqDecoderResidentTensor* view = nullptr;
@@ -660,18 +690,21 @@ void bind_io(Session* session, Layer* layer, uint32_t index) {
               std::string("decoder-layer graph lacks current output: ") + name);
     }
   }
-  const uint32_t slots = session->kv.max_tokens / session->rows;
+  const uint32_t slots = session->slot_count;
   layer->slot_outputs.reserve(slots);
   layer->slot_outputs.push_back(layer->outputs);
+  layer->defer_registrations = tqmem::batched;
   for (uint32_t slot_index = 1; slot_index < slots; ++slot_index) {
     auto outputs = layer->outputs;
     for (auto& tensor : outputs) {
       KvSlot slot;
       if (current_slot_name(tensor_name(tensor), &slot))
-        bind_current_slot(session, layer, index, slot_index * session->rows, &tensor, slot);
+        bind_current_slot(session, layer, index, session->first_position + slot_index * session->rows, &tensor, slot);
     }
     layer->slot_outputs.push_back(std::move(outputs));
   }
+  flush_registrations(layer);
+  layer->defer_registrations = false;
 }
 
 Shard* load_shard(Session* session, const std::string& directory,
@@ -737,12 +770,20 @@ Shard* load_shard(Session* session, const std::string& directory,
   }
   QnnContext_Config_t memory = QNN_CONTEXT_CONFIG_INIT;
   memory.option = QNN_CONTEXT_CONFIG_MEMORY_LIMIT_HINT;
-  // Match the existing linear runtime's verified context-switching limit.
+  // Nonzero enables switching; not a numeric resident-memory budget.
   memory.memoryLimitHint = 512;
   QnnContext_Config_t persistent = QNN_CONTEXT_CONFIG_INIT;
   persistent.option = QNN_CONTEXT_CONFIG_PERSISTENT_BINARY;
   persistent.isPersistentBinary = 1;
-  const QnnContext_Config_t* configs[] = {&memory, &persistent, nullptr};
+  auto& retention_names = shard->retention_names;
+  for (const auto& graph : shard->graphs) retention_names.push_back(graph.first);
+  shard->retention_order = tqresidency::select(retention_names, session->rows == 1, shard_index);
+  const auto& retained = shard->retention_order;
+  QnnContext_Config_t retention = QNN_CONTEXT_CONFIG_INIT;
+  retention.option = QNN_CONTEXT_CONFIG_GRAPH_RETENTION_ORDER;
+  retention.graphRetentionOrder = retained.data();
+  const QnnContext_Config_t* configs[] = {
+      &memory, &persistent, retained.size() > 1 ? &retention : nullptr, nullptr};
   prepare_diagnostic(first_layer, "before_context_create");
   const auto create_start = Clock::now();
   const auto create_status = g_config.qnn.contextCreateFromBinary(
@@ -758,6 +799,8 @@ Shard* load_shard(Session* session, const std::string& directory,
                  static_cast<unsigned long long>(create_status));
   prepare_diagnostic(first_layer, "after_context_create");
   check(create_status, "decoder-layer contextCreateFromBinary");
+  std::fprintf(stderr, "GRAPH_RETENTION owner=decoder shard=%u rows=%u requested_graphs=%zu\n",
+               shard_index, session->rows, retained.size() - 1);
   require(shard->context != nullptr, "decoder-layer contextCreateFromBinary returned null");
   session->shards.push_back(std::move(shard));
   ++g_counters.contexts_loaded;
@@ -870,7 +913,8 @@ void validate_descriptors(uint32_t layers, uint32_t rows,
 }
 
 void clear() {
-  g_session.reset();
+  g_session = nullptr;
+  g_sessions.clear();
   if (g_config.system_library != nullptr) dlclose(g_config.system_library);
   if (g_config.rpc_library != nullptr) dlclose(g_config.rpc_library);
   g_config = Configuration{};
@@ -965,15 +1009,46 @@ extern "C" uint32_t tq_decoder_layer_htp_prepare(
     const TqDecoderWorkspaceDescriptor* workspace,
     const TqKvBufferDescriptor* kv, char* error_message,
     uint64_t error_message_bytes) {
+  return tq_decoder_layer_htp_prepare_positions(context_directory, layers, rows, 0,
+      kv != nullptr && rows != 0 ? kv->max_tokens / rows : 0,
+      workspace, kv, error_message, error_message_bytes);
+}
+
+extern "C" uint32_t tq_decoder_layer_htp_prepare_positions(
+    const char* context_directory, uint32_t layers, uint32_t rows,
+    uint32_t first_position, uint32_t slot_count,
+    const TqDecoderWorkspaceDescriptor* workspace,
+    const TqKvBufferDescriptor* kv, char* error_message,
+    uint64_t error_message_bytes) {
   error_text(error_message, error_message_bytes, "");
-  if (!g_config.configured || g_session != nullptr || context_directory == nullptr ||
-      context_directory[0] == '\0' || workspace == nullptr || kv == nullptr)
+  if (!g_config.configured || g_sessions.count(rows) != 0 || context_directory == nullptr ||
+      context_directory[0] == '\0' || workspace == nullptr || kv == nullptr || rows == 0 ||
+      slot_count == 0 || first_position % rows != 0 || first_position >= kv->max_tokens ||
+      slot_count > (kv->max_tokens - first_position) / rows ||
+      (g_session != nullptr && g_session->next_layer != 0))
     return reject(error_message, error_message_bytes,
                   "decoder-layer prepare requires configured, unprepared runtime and descriptors");
   try {
     validate_descriptors(layers, rows, *workspace, *kv);
+    if (g_session != nullptr)
+      require(g_session->kv.allocation_base == kv->allocation_base &&
+                  g_session->kv.allocation_identity == kv->allocation_identity &&
+                  g_session->kv.allocation_bytes == kv->allocation_bytes &&
+                  g_session->kv.max_tokens == kv->max_tokens &&
+                  g_session->kv.num_layers == kv->num_layers &&
+                  g_session->kv.num_kv_heads == kv->num_kv_heads &&
+                  g_session->kv.head_dim == kv->head_dim &&
+                  g_session->kv.packed_k_offset == kv->packed_k_offset &&
+                  g_session->kv.packed_v_offset == kv->packed_v_offset &&
+                  g_session->kv.k_metadata_offset == kv->k_metadata_offset &&
+                  g_session->kv.v_metadata_offset == kv->v_metadata_offset &&
+                  g_session->kv.sequence_metadata_offset == kv->sequence_metadata_offset &&
+                  g_session->layers.size() == layers,
+              "row shapes must share the original KV allocation and layer count");
     auto session = std::make_unique<Session>();
     session->rows = rows;
+    session->first_position = first_position;
+    session->slot_count = slot_count;
     session->workspace = *workspace;
     session->kv = *kv;
     session->control.allocate(128);
@@ -981,7 +1056,10 @@ extern "C" uint32_t tq_decoder_layer_htp_prepare(
     session->layers.reserve(layers);
     for (uint32_t i = 0; i < layers; ++i)
       load_layer(session.get(), context_directory, i, layers);
-    g_session = std::move(session);
+    // Publish the borrowed pointer only after map allocation succeeds. An OOM
+    // during insertion must leave the previous row-shape session valid.
+    const auto inserted = g_sessions.emplace(rows, std::move(session));
+    g_session = inserted.first->second.get();
     return TQ_STATUS_OK;
   } catch (const std::exception& error) {
     return reject(error_message, error_message_bytes, error.what(), TQ_STATUS_EXECUTION_ERROR);
@@ -996,12 +1074,17 @@ extern "C" uint32_t tq_decoder_layer_htp_execute(
     uint32_t sequence_length, char* error_message,
     uint64_t error_message_bytes) {
   error_text(error_message, error_message_bytes, "");
+  const auto selected = g_sessions.find(rows);
+  if (selected != g_sessions.end() && (g_session == nullptr || g_session->next_layer == 0))
+    g_session = selected->second.get();
   if (g_session != nullptr)
     for (auto& item : g_session->layers) item->output_valid = false;
   if (g_session == nullptr || rows != g_session->rows ||
       layer >= g_session->layers.size() ||
       layer != g_session->next_layer ||
       (layer != 0 && position != g_session->active_position) ||
+      position < g_session->first_position ||
+      (position - g_session->first_position) / rows >= g_session->slot_count ||
       position % rows != 0 ||
       position > g_session->kv.max_tokens ||
       rows > g_session->kv.max_tokens - position ||
@@ -1019,7 +1102,7 @@ extern "C" uint32_t tq_decoder_layer_htp_execute(
   auto& graph = *g_session->layers[layer];
   *reinterpret_cast<int32_t*>(g_session->control.data) = static_cast<int32_t>(position);
   *reinterpret_cast<int32_t*>(g_session->control.data + 64) = static_cast<int32_t>(sequence_length);
-  auto& outputs = graph.slot_outputs[position / rows];
+  auto& outputs = graph.slot_outputs[(position - g_session->first_position) / rows];
   try {
     ExecuteProfile profile;
     profile.create();

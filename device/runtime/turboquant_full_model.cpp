@@ -47,6 +47,8 @@
 #include "System/QnnSystemInterface.h"
 #include "../tq_decoder_resident_api.h"
 #include "../tq_decoder_layer_api.h"
+#include "../tq_graph_residency.h"
+#include "../tq_mem_registration.h"
 #include "../tq_kv_append_slots_api.h"
 #include "../tq_encode_append_attention_slots.h"
 #include "../turboquant_custom_op_api.h"
@@ -104,6 +106,7 @@ constexpr size_t kChunkPplSteps = 8;
 constexpr size_t kLinearsPerLayer = 7;
 constexpr size_t kLayersPerContext = 4;
 constexpr size_t kPageBytes = 4096;
+// Nonzero enables QNN graph switching; this is NOT a 512 MiB resident cache.
 constexpr uint64_t kContextMemoryLimitMb = 512;
 
 constexpr size_t expected_context_count(size_t layers) {
@@ -2912,6 +2915,8 @@ struct LoadedContext {
   Qnn_ContextHandle_t handle = nullptr;
   std::vector<GraphMetadata> graphs;
   std::unordered_map<std::string, size_t> graph_by_name;
+  std::vector<std::string> retention_names;
+  std::vector<const char*> retention_order;
 };
 
 class AlignedU16 {
@@ -3024,6 +3029,7 @@ class QnnRuntime {
 
   void load_contexts(std::vector<ResidentContext>&& residents) {
     contexts_.reserve(residents.size());
+    uint32_t eligible_context = 0;
     for (size_t index = 0; index < residents.size(); ++index) {
       LoadedContext context;
       try {
@@ -3035,8 +3041,21 @@ class QnnRuntime {
         QnnContext_Config_t persistent_binary = QNN_CONTEXT_CONFIG_INIT;
         persistent_binary.option = QNN_CONTEXT_CONFIG_PERSISTENT_BINARY;
         persistent_binary.isPersistentBinary = 1;
+        auto& retention_names = context.retention_names;
+        bool decode = false;
+        for (const auto& graph : context.graphs) {
+          retention_names.push_back(graph.name);
+          decode = decode || graph.name.find("tq_decode_") == 0;
+        }
+        const bool eligible = !tqresidency::policy.decode_only || decode;
+        context.retention_order = tqresidency::select(retention_names, decode, eligible_context);
+        const auto& retained = context.retention_order;
+        if (eligible) ++eligible_context;
+        QnnContext_Config_t retention = QNN_CONTEXT_CONFIG_INIT;
+        retention.option = QNN_CONTEXT_CONFIG_GRAPH_RETENTION_ORDER;
+        retention.graphRetentionOrder = retained.data();
         const QnnContext_Config_t* context_configs[] = {
-            &memory_limit, &persistent_binary, nullptr};
+            &memory_limit, &persistent_binary, retained.size() > 1 ? &retention : nullptr, nullptr};
         const Qnn_ErrorHandle_t create_error =
             qnn_->QNN_INTERFACE_VER_NAME.contextCreateFromBinary(
                 backend_, device_, context_configs, context.resident.data(),
@@ -3045,6 +3064,8 @@ class QnnRuntime {
           fail("contextCreateFromBinary failed for shard " + std::to_string(index) + ": " +
                qnn_error(create_error));
         }
+        std::cout << "GRAPH_RETENTION owner=linear shard=" << index << " decode=" << decode
+                  << " requested_graphs=" << retained.size() - 1 << " pid=" << getpid() << '\n';
         for (GraphMetadata& graph : context.graphs) {
           const Qnn_ErrorHandle_t retrieve_error =
               qnn_->QNN_INTERFACE_VER_NAME.graphRetrieve(context.handle, graph.name.c_str(),
@@ -3721,6 +3742,12 @@ struct ResidentLinearBindingGuard {
 };
 
 struct RunnerOptions {
+  bool decode_benchmark = false;
+  bool benchmark_logits = false;
+  bool benchmark_ignore_eos = false;
+  size_t warmup_runs = 1;
+  size_t warmup_generated_tokens = 3;
+  size_t measurement_runs = 1;
   std::string kv_mode = "tq4-lm-wht";
   std::string token_mode = "teacher";
   bool decode_steps_overridden = false;
@@ -3822,6 +3849,52 @@ std::string format_u32_csv(const std::vector<uint32_t>& values) {
 
 RunnerOptions read_runner_options(const CliArgs& args) {
   RunnerOptions result;
+  tqmem::batched = false;
+  if (args.count("mem-registration")) {
+    const auto& mode = args.at("mem-registration");
+    if (mode != "individual" && mode != "batched") fail("--mem-registration must be individual or batched");
+    tqmem::batched = mode == "batched";
+  }
+  tqresidency::policy = {};
+  if (args.count("graph-residency")) {
+    const auto& value = args.at("graph-residency");
+    if (value != "switching" && value != "retained")
+      fail("--graph-residency must be switching or retained");
+    tqresidency::policy.enabled = value == "retained";
+  }
+  for (const char* key : {"graph-retain-count", "graph-retain-contexts", "graph-retain-phase"})
+    if (args.count(key) && !tqresidency::policy.enabled)
+      fail(std::string("--") + key + " requires --graph-residency retained");
+  auto bounded_retention = [&](const char* key, uint32_t* target) {
+    if (!args.count(key)) return;
+    const size_t value = parse_size_option(args.at(key), key);
+    if (value == 0 || value > 256) fail(std::string("--") + key + " must be 1..256");
+    *target = static_cast<uint32_t>(value);
+  };
+  bounded_retention("graph-retain-count", &tqresidency::policy.graphs_per_context);
+  bounded_retention("graph-retain-contexts", &tqresidency::policy.context_limit);
+  if (args.count("graph-retain-phase")) {
+    const auto& value = args.at("graph-retain-phase");
+    if (value != "decode" && value != "all") fail("--graph-retain-phase must be decode or all");
+    tqresidency::policy.decode_only = value == "decode";
+  }
+  auto boolean = [&](const char* name, bool* target) {
+    if (args.count(name) == 0) return;
+    if (args.at(name) != "0" && args.at(name) != "1")
+      fail(std::string("--") + name + " must be 0 or 1");
+    *target = args.at(name) == "1";
+  };
+  boolean("decode-benchmark", &result.decode_benchmark);
+  boolean("benchmark-logits", &result.benchmark_logits);
+  boolean("benchmark-ignore-eos", &result.benchmark_ignore_eos);
+  if (args.count("warmup-runs")) result.warmup_runs = parse_size_option(args.at("warmup-runs"), "warmup-runs");
+  if (args.count("warmup-generated-tokens")) result.warmup_generated_tokens = parse_size_option(args.at("warmup-generated-tokens"), "warmup-generated-tokens");
+  if (args.count("measurement-runs")) result.measurement_runs = parse_size_option(args.at("measurement-runs"), "measurement-runs");
+  if (result.warmup_runs > 10 || result.measurement_runs == 0 || result.measurement_runs > 10)
+    fail("benchmark repetition count out of bounds");
+  if (!result.decode_benchmark && (args.count("warmup-runs") || args.count("warmup-generated-tokens") ||
+      args.count("measurement-runs") || args.count("benchmark-logits") || args.count("benchmark-ignore-eos")))
+    fail("autoregressive options require --decode-benchmark 1");
   if (args.count("kv-mode") != 0) result.kv_mode = args.at("kv-mode");
   if (args.count("token-mode") != 0) result.token_mode = args.at("token-mode");
   if (args.count("decode-steps") != 0) {
@@ -4041,6 +4114,11 @@ struct ModelConfig {
   std::string activation_transport_abi;
 };
 
+size_t model_context_count(const ModelConfig& config) {
+  return expected_context_count(config.layers) *
+      (config.execution_profile == "autoregressive_decode" ? 2 : 1);
+}
+
 ModelConfig read_model_config(const Plan& plan) {
   if (plan.get("schema") != "1") fail("full_model.plan schema must be 1");
   if (plan.get("kv_attention.abi") != kExpectedKvAttentionAbi) {
@@ -4117,7 +4195,12 @@ ModelConfig read_model_config(const Plan& plan) {
                                          "chunk-PPL input schedule") &&
       result.target_tokens + 1 == result.input_tokens &&
       result.max_cache_tokens >= result.input_tokens;
-  if (!common_contract || (!phase2_schedule && !chunk_ppl_schedule)) {
+  const bool autoregressive_schedule = result.execution_profile == "autoregressive_decode" &&
+      result.activation_transport_abi == kExpectedFp16ActivationTransportAbi &&
+      result.prefill_tokens > 1 && result.prefill_tokens <= 128 && result.decode_steps > 0 &&
+      result.prefill_tokens < result.max_cache_tokens &&
+      result.decode_steps <= result.max_cache_tokens - result.prefill_tokens;
+  if (!common_contract || (!phase2_schedule && !chunk_ppl_schedule && !autoregressive_schedule)) {
     fail("full_model.plan does not describe a supported Qwen3 execution schedule");
   }
   parse_abi_id(result.cache_abi_id);
@@ -4174,7 +4257,7 @@ LayerGraphSpecs read_layer_graphs(const Plan& plan, const std::string& phase,
     const GraphSpec& graph = *item.first;
     if (graph.input_rows != rows || graph.input_features != item.second.first ||
         graph.output_features != item.second.second ||
-        graph.context >= expected_context_count(config.layers)) {
+        graph.context >= model_context_count(config)) {
       fail(graph.prefix + " has a model-inconsistent shape/context");
     }
   }
@@ -4245,7 +4328,7 @@ class FullModelRunner {
         fail("chunk_ppl_128 bounded diagnostic accepts only --chunk-limit 1");
       }
     } else {
-      if (decoder_layer_mode())
+      if (decoder_layer_mode() && config_.execution_profile != "autoregressive_decode")
         fail("decoder-layer currently requires chunk_ppl_128");
       if (options_.chunk_size_overridden) {
         fail("--chunk-size requires a chunk_ppl_128 plan");
@@ -4260,6 +4343,14 @@ class FullModelRunner {
         fail("--performance 1 requires at least one decode step");
       }
     }
+    if (options_.decode_benchmark && (config_.execution_profile != "autoregressive_decode" ||
+        options_.decoder_backend != "htp" || options_.attention_backend != "htp" ||
+        options_.kv_append_backend != "htp" || options_.token_mode != "greedy" ||
+        options_.performance || options_.dump_intermediates || decode_steps_ == 0 ||
+        !options_.attention_shadow_sequences.empty()))
+      fail("decode benchmark requires the autoregressive greedy all-HTP profile without shadow/dumps/performance mode");
+    if (config_.execution_profile == "autoregressive_decode" && !options_.decode_benchmark)
+      fail("autoregressive_decode requires --decode-benchmark 1");
     for (const uint32_t sequence : options_.attention_shadow_sequences) {
       bool scheduled = false;
       if (chunk_ppl_mode()) {
@@ -4375,7 +4466,7 @@ class FullModelRunner {
     const PerformanceTimePoint inventory_started = PerformanceClock::now();
     const std::vector<const GraphSpec*> graph_specs = all_graph_specs();
     runtime.validate_graph_inventory(graph_specs);
-    if (runtime.context_count() != (decoder_layer_mode() ? 1 : expected_context_count(config_.layers)) ||
+    if (runtime.context_count() != (decoder_layer_mode() ? (chunk_ppl_mode() ? 1u : 2u) : model_context_count(config_)) ||
         runtime.graph_count() != graph_specs.size()) {
       fail("resident QNN context/graph count mismatch");
     }
@@ -4638,9 +4729,12 @@ class FullModelRunner {
       }
       if (layer_append && !fused_ea_attention) {
         std::array<char, 512> slot_error{};
-        if (tq_kv_append_htp_prepare_layer_slots(
+        const uint64_t slot_budget = options_.decode_benchmark
+            ? static_cast<uint64_t>(slot_rows.size()) * config_.layers * (options_.kv_mode == "fp16" ? 16 : 32)
+            : UINT64_C(65536);
+        if (tq_kv_append_htp_prepare_layer_slots_budgeted(
                 &prepare_buffer, slot_rows.data(), slot_positions.data(),
-                static_cast<uint32_t>(slot_rows.size()), slot_error.data(),
+                static_cast<uint32_t>(slot_rows.size()), slot_budget, slot_error.data(),
                 slot_error.size()) != TQ_STATUS_OK)
           fail("HTP layer append output-slot preparation failed: " + std::string(slot_error.data()));
       }
@@ -4912,9 +5006,15 @@ class FullModelRunner {
         if (decoder_layer_mode()) {
           const TqKvBufferDescriptor kv = cache->buffer_descriptor();
           const std::string context_dir = options_.decoder_adapter_dir + "/decoder_layer";
-          if (tq_decoder_layer_htp_prepare(
+          const uint32_t first_position = rows == 1 && !chunk_ppl_mode()
+              ? static_cast<uint32_t>(config_.prefill_tokens) : 0;
+          const uint32_t slots = chunk_ppl_mode()
+              ? static_cast<uint32_t>(cache->capacity() / rows)
+              : rows == 1 ? static_cast<uint32_t>(decode_steps_) : 1;
+          if (tq_decoder_layer_htp_prepare_positions(
                   context_dir.c_str(), static_cast<uint32_t>(config_.layers), rows,
-                  &workspace, &kv, workspace_error.data(), workspace_error.size()) != TQ_STATUS_OK) {
+                  first_position, slots, &workspace, &kv,
+                  workspace_error.data(), workspace_error.size()) != TQ_STATUS_OK) {
             fail("decoder-layer preparation failed: " + std::string(workspace_error.data()));
           }
         }
@@ -4987,6 +5087,14 @@ class FullModelRunner {
       benchmark_metrics->phase("inference");
     }
     uint64_t decode_total_ns = 0;
+    if (options_.decode_benchmark) {
+#ifdef TQ_WITH_HTP_DECODER
+      run_decode_benchmark(&runtime, cache.get());
+      return;
+#else
+      fail("decode benchmark requires the HTP decoder build");
+#endif
+    }
     size_t final_tokens = 0;
     size_t expected_executes = 0;
     bool require_prior_reads = false;
@@ -5687,7 +5795,181 @@ class FullModelRunner {
     std::vector<float> logits;
     int32_t argmax = 0;
     uint64_t duration_ns = 0;
+    PerformanceTimePoint token_ready{};
+    uint64_t graph_ns = 0, graph_calls = 0;
+    std::array<uint64_t, 7> component_ns{};
   };
+
+#ifdef TQ_WITH_HTP_DECODER
+  void run_decode_benchmark(QnnRuntime* runtime, KvCacheStore* cache) {
+    if (cache->backing() != KvBacking::kRpcmem) fail("decode benchmark requires rpcmem");
+    const size_t requested = decode_steps_ + 1;
+    const size_t warm_tokens = options_.warmup_generated_tokens == 0 ? requested
+        : std::min(requested, options_.warmup_generated_tokens);
+    if (options_.warmup_runs && warm_tokens < 2) fail("warmup must exercise prefill and decode");
+    struct Record {
+      size_t position = 0, rows = 0;
+      int32_t input = -1, token = -1;
+      uint64_t ready_ns = 0, graph_ns = 0, graph_calls = 0;
+      tqbench::Cpu cpu{};
+      tqbench::Io io{};
+      std::array<uint64_t, 7> component_ns{};
+      std::vector<float> logits;
+    };
+    std::cout << "AR_CONFIG prefill_tokens=" << config_.prefill_tokens
+              << " generated_tokens=" << requested << " warmup_runs=" << options_.warmup_runs
+              << " warmup_generated_tokens=" << warm_tokens
+              << " measurement_runs=" << options_.measurement_runs
+              << " ignore_eos=" << options_.benchmark_ignore_eos
+              << " diagnostic_logits=" << options_.benchmark_logits
+              << " plan=" << options_.decoder_execution_plan << " layers=" << config_.layers
+              << " hidden_size=" << config_.hidden_size << " vocab_size=" << config_.vocab_size
+              << " capacity=" << cache->capacity() << " eos_ids=151643,151645"
+              << " setup_ns=" << elapsed_ns(main_started_, PerformanceClock::now(), "AR setup")
+              << " clock=steady_clock scope=token_ids_ready_to_token_selection pid=" << getpid() << '\n';
+    const std::vector<int32_t> prompt(input_ids_.begin(),
+        input_ids_.begin() + static_cast<std::ptrdiff_t>(config_.prefill_tokens));
+    uint64_t steps = 0;
+    for (size_t iteration = 0; iteration < options_.warmup_runs + options_.measurement_runs; ++iteration) {
+      const bool warm = iteration < options_.warmup_runs;
+      const size_t count = warm ? warm_tokens : requested;
+      auto buffer = cache->buffer_descriptor();
+      validate_tq_kv_buffer_descriptor(buffer);
+      std::memset(static_cast<uint8_t*>(buffer.allocation_base) + kCacheHeaderBytes,
+                  0, cache->bytes() - kCacheHeaderBytes);
+      tq_kv_header(buffer)->generation = 0;
+      std::vector<Record> records;
+      records.reserve(count);
+      if (benchmark_metrics) benchmark_metrics->phase(warm ? "ar_warmup_prefill" : "ar_prefill");
+      // Flush BEFORE suppressing ostream: detailed QNN diagnostics use stderr.
+      std::cout.flush();
+      const auto saved = std::cout.rdstate();
+      std::cout.setstate(std::ios::failbit);
+      const auto cpu_start = tqbench::cpu();
+      const auto io_start = tqbench::io();
+      const auto start = PerformanceClock::now();
+      try {
+        StepResult previous = run_step(runtime, cache, "prefill", prompt, 0, prefill_graphs_, prefill_lm_);
+        for (size_t index = 0;; ++index) {
+          Record record;
+          record.position = index == 0 ? 0 : config_.prefill_tokens + index - 1;
+          record.rows = index == 0 ? config_.prefill_tokens : 1;
+          record.input = index == 0 ? -1 : records.back().token;
+          record.token = previous.argmax;
+          record.ready_ns = elapsed_ns(start, previous.token_ready, "AR token ready");
+          record.graph_ns = previous.graph_ns; record.graph_calls = previous.graph_calls;
+          record.component_ns = previous.component_ns;
+          record.cpu = tqbench::cpu(); record.io = tqbench::io();
+          if (options_.benchmark_logits && !warm)
+            record.logits.assign(previous.logits.end() - static_cast<std::ptrdiff_t>(config_.vocab_size), previous.logits.end());
+          records.push_back(std::move(record));
+          if (index + 1 == count || (!options_.benchmark_ignore_eos &&
+              (previous.argmax == 151643 || previous.argmax == 151645))) break;
+          if (index == 0 && benchmark_metrics) benchmark_metrics->phase(warm ? "ar_warmup_decode" : "ar_decode");
+          previous = run_step(runtime, cache, "decode_" + three_digits(index), {previous.argmax},
+              config_.prefill_tokens + index, decode_graphs_, decode_lm_);
+        }
+      } catch (...) { std::cout.clear(saved); throw; }
+      std::cout.clear(saved);
+      if (benchmark_metrics) benchmark_metrics->phase("ar_postrun");
+      const size_t committed = config_.prefill_tokens + records.size() - 1;
+      for (size_t layer = 0; layer < config_.layers; ++layer)
+        if (cache->sequence(layer) != committed) fail("AR KV sequence mismatch");
+      if (tq_kv_header(buffer)->generation != records.size() * config_.layers)
+        fail("AR KV commit count mismatch");
+      std::vector<int32_t> tokens;
+      uint64_t last_ready = 0;
+      auto cpu_before = cpu_start;
+      auto io_before = io_start;
+      const std::array<const char*, 7> names = {"projection", "mlp", "lm_head", "glue", "append", "attention", "integrated"};
+      for (size_t i = 0; i < records.size(); ++i) {
+        const auto& r = records[i];
+        const uint64_t calls = decoder_layer_mode() ? config_.layers + 2 : config_.layers * 17 + 2;
+        if (r.graph_calls != calls || r.graph_ns > r.ready_ns - last_ready)
+          fail("AR graph schedule/timing mismatch");
+        std::cout << "AR_TOKEN iteration=" << iteration << " warmup=" << warm << " index=" << i
+                  << " rows=" << r.rows << " position=" << r.position << " sequence_length=" << r.position + r.rows
+                  << " input=" << r.input << " token=" << r.token << " ready_ns=" << r.ready_ns
+                  << " interval_ns=" << r.ready_ns - last_ready << " graph_ns=" << r.graph_ns
+                  << " graph_calls=" << r.graph_calls << " cpu_user_ns=" << r.cpu.user_ns - cpu_before.user_ns
+                  << " cpu_system_ns=" << r.cpu.system_ns - cpu_before.system_ns
+                  << " storage_read_bytes=" << r.io.read_bytes - io_before.read_bytes
+                  << " minor_faults=" << r.io.minor_faults - io_before.minor_faults
+                  << " major_faults=" << r.io.major_faults - io_before.major_faults
+                  << " hidden_copy_bytes=" << r.rows * config_.hidden_size * sizeof(float)
+                  << " logits_conversion_bytes=" << r.rows * config_.vocab_size * sizeof(float);
+        for (size_t j = 0; j < names.size(); ++j) std::cout << ' ' << names[j] << "_ns=" << r.component_ns[j];
+        std::cout << " pid=" << getpid() << '\n';
+        last_ready = r.ready_ns; cpu_before = r.cpu; io_before = r.io; tokens.push_back(r.token);
+        if (!r.logits.empty()) write_f32(output_dir_path_ + "/ar_" + three_digits(iteration) +
+            "_token_" + three_digits(i) + "_logits.f32", r.logits);
+      }
+      write_i32(output_dir_path_ + "/ar_" + three_digits(iteration) + "_tokens.i32", tokens);
+      if (!warm) cache->snapshot_to(output_dir_path_ + "/ar_" + three_digits(iteration) + "_kv.bin");
+      std::cout << "AR_RUN iteration=" << iteration << " warmup=" << warm << " generated_tokens=" << records.size()
+                << " decode_calls=" << records.size() - 1 << " ttft_ns=" << records.front().ready_ns
+                << " decode_ns=" << records.back().ready_ns - records.front().ready_ns
+                << " committed_tokens=" << committed << " generation=" << tq_kv_header(buffer)->generation
+                << " context_reprepare=0 kv_reset=1 pid=" << getpid() << '\n';
+      steps += records.size();
+    }
+    TqDecoderResidentCounters counters{};
+    tq_decoder_resident_htp_counters(&counters);
+    if (counters.sessions_created != 1 || counters.workspaces_created != 2 ||
+        counters.graph_executes != steps * (decoder_layer_mode() ? 1 : 8 * config_.layers + 1) ||
+        runtime->resident_execute_count() != steps * (decoder_layer_mode() ? 1 : 7 * config_.layers + 1) ||
+        counters.host_hidden_loads != steps || counters.host_intermediate_copies ||
+        counters.cpu_elementwise_fallbacks || counters.invocation_mem_registrations || counters.rejected_calls ||
+        kv_append_stats_.htp_append_calls != steps * config_.layers ||
+        kv_append_stats_.htp_attention_calls != steps * config_.layers ||
+        kv_append_stats_.cpu_append_calls || kv_append_stats_.cpu_attention_calls)
+      fail("AR backend counters mismatch");
+    TqDecoderLayerCounters integrated{};
+    tq_decoder_layer_htp_counters(&integrated);
+    const uint64_t expected_integrated = decoder_layer_mode() ? steps * config_.layers : 0;
+    if (integrated.graph_executes != expected_integrated || integrated.invocation_mem_registrations ||
+        integrated.host_intermediate_copies || integrated.rejected_calls)
+      fail("AR integrated adapter counters mismatch");
+    uint64_t append_calls=0, append_executes=0, append_copies=0, append_bytes=0;
+    uint64_t append_staging=0, append_persistent=0, append_transient=0, append_rejected=0;
+    tq_kv_append_htp_counters(&append_calls, &append_executes, &append_copies, &append_bytes,
+        &append_staging, &append_persistent, &append_transient, &append_rejected);
+    uint64_t attention_calls=0, attention_executes=0, attention_copies=0, attention_bytes=0;
+    uint64_t output_copies=0, output_bytes=0, attention_staging=0, attention_persistent=0;
+    uint64_t attention_transient=0, attention_rejected=0;
+    tq_decode_attention_htp_counters(&attention_calls, &attention_executes, &attention_copies,
+        &attention_bytes, &output_copies, &output_bytes, &attention_staging,
+        &attention_persistent, &attention_transient, &attention_rejected);
+    const uint64_t standalone = decoder_layer_mode() ? 0 : steps * config_.layers;
+    if (append_calls != standalone || append_executes != standalone || attention_calls != standalone ||
+        attention_executes != standalone || append_staging || attention_staging ||
+        append_transient || attention_transient || append_rejected || attention_rejected ||
+        (decoder_layer_mode() && (append_copies || attention_copies || output_copies ||
+                                 append_bytes || attention_bytes || output_bytes)))
+      fail("AR standalone adapter counters mismatch");
+    std::cout << "AR_RESOURCES scope=all_runs_including_warmup"
+              << " integrated_executes=" << integrated.graph_executes
+              << " integrated_registrations=" << integrated.persistent_mem_registrations
+              << " integrated_registration_ns=" << integrated.mem_registration_ns
+              << " append_executes=" << append_executes << " attention_executes=" << attention_executes
+              << " glue_executes=" << counters.graph_executes
+              << " linear_executes=" << runtime->resident_execute_count()
+              << " hidden_copy_bytes=" << counters.host_hidden_load_bytes
+              << " append_input_copy_bytes=" << append_bytes
+              << " attention_input_copy_bytes=" << attention_bytes
+              << " attention_output_copy_bytes=" << output_bytes
+              << " invocation_registrations=0 intermediate_copies=0 staging_copies=0"
+              << " pid=" << getpid() << '\n';
+    std::cout << "AR_OK steps=" << steps << " htp_append_calls=" << kv_append_stats_.htp_append_calls
+              << " htp_attention_calls=" << kv_append_stats_.htp_attention_calls
+              << " cpu_append_calls=0 cpu_attention_calls=0 host_fallback=0 persistent_contexts=1"
+              << " timing_file_writes=0 timing_logits_hashes=0 pid=" << getpid() << '\n';
+    std::cout << "MEM_REGISTRATION mode=" << (tqmem::batched ? "batched" : "individual")
+              << " batch_calls=" << tqmem::batch_calls << " batch_handles=" << tqmem::batch_handles
+              << " scope=prepare_current_output_slots pid=" << getpid() << '\n';
+    std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
+  }
+#endif
 
   size_t benchmark_replays_ = 0;
   bool sustained_active_ = false;
@@ -5824,13 +6106,13 @@ class FullModelRunner {
       decode_lm_ = read_graph_spec(plan_, "graph.decode.lm_head");
     }
     const bool prefill_lm_valid =
-        prefill_lm_.context < expected_context_count(config_.layers) &&
+        prefill_lm_.context < model_context_count(config_) &&
         prefill_lm_.input_rows == config_.prefill_tokens &&
         prefill_lm_.input_features == config_.hidden_size &&
         prefill_lm_.output_features == config_.vocab_size;
     const bool decode_lm_valid =
         chunk_ppl_mode() ||
-        (decode_lm_.context < expected_context_count(config_.layers) &&
+        (decode_lm_.context < model_context_count(config_) &&
          decode_lm_.input_rows == 1 &&
          decode_lm_.input_features == config_.hidden_size &&
          decode_lm_.output_features == config_.vocab_size);
@@ -5838,21 +6120,29 @@ class FullModelRunner {
       fail("LM-head graph shape/context is inconsistent with the model");
     }
     const size_t context_count = plan_.size_value("context.count");
-    const size_t expected_contexts = expected_context_count(config_.layers);
+    const size_t expected_contexts = model_context_count(config_);
     if (context_count != expected_contexts) {
       fail("context.count must be " + std::to_string(expected_contexts));
     }
     resident_contexts_.reserve(context_count);
     for (size_t index = 0; index < context_count; ++index) {
-      if (decoder_layer_mode() && index != prefill_lm_.context) continue;
+      if (decoder_layer_mode() && index != prefill_lm_.context &&
+          (chunk_ppl_mode() || index != decode_lm_.context)) continue;
       const std::string key = "context." + std::to_string(index) + ".path";
       resident_contexts_.emplace_back(plan_.file(key));
     }
-    if (decoder_layer_mode()) prefill_lm_.context = 0;
+    if (decoder_layer_mode()) {
+      if (!chunk_ppl_mode() && prefill_lm_.context >= decode_lm_.context)
+        fail("autoregressive LM contexts must be distinct and ordered prefill then decode");
+      prefill_lm_.context = 0;
+      if (!chunk_ppl_mode()) decode_lm_.context = 1;
+    }
   }
 
   std::vector<const GraphSpec*> all_graph_specs() const {
-    if (decoder_layer_mode()) return {&prefill_lm_};
+    if (decoder_layer_mode()) return chunk_ppl_mode()
+        ? std::vector<const GraphSpec*>{&prefill_lm_}
+        : std::vector<const GraphSpec*>{&prefill_lm_, &decode_lm_};
     std::vector<const GraphSpec*> result;
     const size_t phases = chunk_ppl_mode() ? 1 : 2;
     result.reserve(config_.layers * kLinearsPerLayer * phases + phases);
@@ -6304,6 +6594,7 @@ class FullModelRunner {
     const PerformanceTimePoint recover_started = PerformanceClock::now();
     std::vector<float> logits = runtime->recover_resident_fp16(workspace.logits);
     const int32_t argmax = last_row_argmax(logits, rows);
+    const PerformanceTimePoint token_ready = PerformanceClock::now();
     const uint64_t logits_recover_ns = elapsed_ns(
         recover_started, PerformanceClock::now(), "resident logits recovery and argmax");
     const uint64_t expected_resident =
@@ -6388,8 +6679,8 @@ class FullModelRunner {
       fail("resident host timers overlap QNN execute time");
     const std::string relative = output_dir_relative_ + "/" + step +
                                  "_logits.f32";
-    if (!sustained_active_) write_f32(plan_.root() + "/" + relative, logits);
-    if (benchmark_metrics) {
+    if (!sustained_active_ && !options_.decode_benchmark) write_f32(plan_.root() + "/" + relative, logits);
+    if (benchmark_metrics && !options_.decode_benchmark) {
       uint64_t digest = UINT64_C(14695981039346656037);
       const auto* data = reinterpret_cast<const uint8_t*>(logits.data());
       for (size_t i = 0; i < logits.size() * sizeof(float); ++i) {
@@ -6451,7 +6742,8 @@ class FullModelRunner {
                 << " execute_ns=" << after.graph_execute_ns - layer_before.graph_execute_ns
                 << " scope=full_decoder_layer pid=" << getpid() << '\n';
     }
-    return StepResult{std::move(logits), argmax, duration_ns};
+    return StepResult{std::move(logits), argmax, duration_ns, token_ready,
+                      total_execute_ns, total_execute_calls, execute_times};
   }
 #endif  // TQ_WITH_HTP_DECODER
 
@@ -7300,6 +7592,10 @@ int main(int argc, char** argv) {
                                    ? args.at("system")
                                    : root + "/libQnnSystem.so";
     const std::unordered_set<std::string> allowed = {
+        "decode-benchmark", "benchmark-logits", "benchmark-ignore-eos", "warmup-runs",
+        "warmup-generated-tokens", "measurement-runs",
+        "graph-residency", "graph-retain-count", "graph-retain-contexts", "graph-retain-phase",
+        "mem-registration",
         "plan",          "backend",      "system",       "kv-mode",
         "token-mode",    "decode-steps", "chunk-size",   "chunk-limit",
         "input-ids",     "output-dir",

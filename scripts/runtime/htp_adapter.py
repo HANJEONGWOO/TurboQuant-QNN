@@ -300,6 +300,9 @@ def decoder_attention_memory(args: argparse.Namespace) -> str:
 
 def build_package(args: argparse.Namespace, output: Path) -> None:
     memory = decoder_attention_memory(args)
+    prefill = getattr(args, "prefill_kernel_mode", "scalar")
+    if prefill not in ("scalar", "reuse"):
+        raise ValueError("prefill kernel mode must be scalar or reuse")
     qnn = Path(args.sdk_root)
     hexagon = Path(args.hexagon_root)
     build = output / "oppkg_build"
@@ -324,7 +327,9 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
         + STATE_EA_ATTENTION_OP.read_text()
     )
     shutil.copy2(TQ4_RAW_KERNEL_HEADER, build / TQ4_RAW_KERNEL_HEADER.name)
-    shutil.copy2(DECODER_OP, build / DECODER_OP.name)
+    (build / DECODER_OP.name).write_text(
+        f"#define TQ_PREFILL_REUSE {int(prefill == 'reuse')}\n" + DECODER_OP.read_text()
+    )
     attention_text = ATTENTION_OP.read_text()
     if args.profile:
         attention_text = "#define TQ_ATTN_PROFILE 1\n" + attention_text
@@ -389,7 +394,9 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
         "schema_version": 1,
         "profile_instrumented": bool(args.profile),
         "decoder_attention_memory": memory,
+        "prefill_kernel_mode": prefill,
         "compile_definitions": {
+            "TQ_PREFILL_REUSE": int(prefill == "reuse"),
             "TQ_EA_DDR_ONLY": int(memory == "ddr"),
             "TQ_USE_TENSOR_PROPERTIES": 1,
         },
@@ -2469,6 +2476,8 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--hexagon-tools-version", default="19.0.07")
     build.add_argument("--ndk-root", default=os.environ.get("ANDROID_NDK_ROOT", "/home/hjw/android-ndk-r26c"))
     build.add_argument("--profile", action="store_true")
+    build.add_argument("--prefill-kernel-mode", choices=("scalar", "reuse"), default="scalar",
+                       help="exact FP16 SiLU memoization and per-row RoPE reuse; M=1 unchanged")
     build.add_argument("--build-x86", action="store_true",
                        help="also build the host op package for offline decoder-layer contexts")
     build.add_argument(

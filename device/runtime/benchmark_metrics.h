@@ -21,6 +21,23 @@ namespace tqbench {
 struct Cpu {
   uint64_t user_ns = 0, system_ns = 0;
 };
+struct Io {
+  uint64_t read_bytes = 0, minor_faults = 0, major_faults = 0;
+};
+inline Io io() {
+  rusage usage{};
+  if (getrusage(RUSAGE_SELF, &usage) != 0) throw std::runtime_error("benchmark rusage unavailable");
+  Io result;
+  result.minor_faults = static_cast<uint64_t>(usage.ru_minflt);
+  result.major_faults = static_cast<uint64_t>(usage.ru_majflt);
+  std::ifstream input("/proc/self/io");
+  std::string name;
+  uint64_t value;
+  while (input >> name >> value) {
+    if (name == "read_bytes:") { result.read_bytes = value; return result; }
+  }
+  throw std::runtime_error("benchmark storage IO counter unavailable");
+}
 inline Cpu cpu() {
   rusage value{};
   if (getrusage(RUSAGE_SELF, &value) != 0)

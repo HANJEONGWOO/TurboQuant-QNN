@@ -212,6 +212,8 @@ def test_full_model_native_source_identity_binds_cpp_and_public_header(tmp_path:
     expected_files = (
         "device/runtime/turboquant_full_model.cpp",
         "device/runtime/benchmark_metrics.h",
+        "device/tq_graph_residency.h",
+        "device/tq_mem_registration.h",
         "device/tq_kv_append_htp.cpp",
         "device/tq_kv_append_slots_api.h",
         "device/tq_decode_attention_htp.cpp",

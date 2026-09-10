@@ -25,6 +25,12 @@ uint32_t tq_kv_append_htp_prepare_layer_slots(
     const uint32_t* positions, uint32_t schedule_count,
     char* error_message, uint64_t error_message_bytes);
 
+// Explicit larger schedule budget (up to 262144); legacy API retains 65536.
+uint32_t tq_kv_append_htp_prepare_layer_slots_budgeted(
+    const TqKvBufferDescriptor* buffer, const uint32_t* row_shapes,
+    const uint32_t* positions, uint32_t schedule_count, uint64_t handle_budget,
+    char* error_message, uint64_t error_message_bytes);
+
 #ifdef __cplusplus
 }
 #endif
