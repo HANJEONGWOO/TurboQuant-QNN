@@ -4,6 +4,7 @@
 // This remains correct if QNN materializes separate input/output buffers: no
 // source-destructive alias, full-cache copy, or dense cache is required here.
 #include "tq_tq4_raw_kernels.h"
+#include "tq_kernel_diagnostic.h"
 
 #include <cstdint>
 #include <limits>
@@ -59,6 +60,9 @@ bool scalar(const QHPI_Tensor* tensor, int32_t* value) {
 extern "C" uint32_t tqEncodeAppendAttentionTq4ChunkImpl(
     QHPI_RuntimeHandle* runtime, uint32_t num_outputs, QHPI_Tensor** outputs,
     uint32_t num_inputs, const QHPI_Tensor* const* inputs) {
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+  const auto diagnostic_entry = tq_kernel_diagnostic_clock();
+#endif
   // Inputs: Q/K/V, four read-only past planes, six transforms, position,
   // sequence length, selector. Outputs: K heads0..7, V heads0..7, K norms
   // heads0..7, V norms heads0..7, attention context.
@@ -135,15 +139,36 @@ extern "C" uint32_t tqEncodeAppendAttentionTq4ChunkImpl(
   const TqTq4RawGeometry geometry = {
       rows, query_heads, kKvHeads, head_dim, capacity,
       static_cast<uint32_t>(position), selector};
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+  TqKernelDiagnostic diagnostic;
+  diagnostic.start = diagnostic_entry;
+  diagnostic.timer_reads = 1;
+  diagnostic.encode_start = tq_kernel_diagnostic_tick(&diagnostic);
+#endif
   const uint32_t status = tqKvEncodeAppendAllHeadTq4Raw(
       runtime, &geometry, transforms, key, value, nullptr, nullptr, nullptr,
       nullptr, &current);
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+  diagnostic.encode_end = tq_kernel_diagnostic_tick(&diagnostic);
+  diagnostic.attention_start = tq_kernel_diagnostic_tick(&diagnostic);
+  const uint32_t attention_status = status == QHPI_Success
+      ? tqDecodeAttentionTq4RawDiagnostic(runtime, &geometry, transforms, query,
+          packed_key, packed_value, key_norm, value_norm, context, nullptr, 0,
+          &current, &diagnostic)
+      : status;
+  diagnostic.end = tq_kernel_diagnostic_tick(&diagnostic);
+  tq_kernel_diagnostic_emit(diagnostic, geometry, packed_key,
+                            qhpi_slice_number(runtime), qhpi_num_slices(runtime),
+                            attention_status);
+  return attention_status;
+#else
   if (status != QHPI_Success) return status;
   // Both helpers partition by KV head; each slice consumes its own newly
   // encoded outputs and the read-only previous chunk. No barrier is needed.
   return tqDecodeAttentionTq4Raw(
       runtime, &geometry, transforms, query, packed_key, packed_value, key_norm,
       value_norm, context, nullptr, 0, &current);
+#endif
 }
 
 // Split graph counterpart: the 32 current slots are explicit read-only

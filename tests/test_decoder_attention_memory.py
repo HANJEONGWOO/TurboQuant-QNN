@@ -53,7 +53,8 @@ def test_package_hashes_actual_injected_memory_source(
     builder.build_package(args, output)
     receipt = json.loads((output / "op_package_build_receipt.json").read_text())
     source = output / "oppkg_build" / builder.STATE_EA_ATTENTION_OP.name
-    define = f"#define TQ_EA_DDR_ONLY {int(memory == 'ddr')}\n"
+    define = (f"#define TQ_EA_DDR_ONLY {int(memory == 'ddr')}\n"
+              "#define TQ_KERNEL_DIAGNOSTIC 0\n")
     assert source.read_text() == define + builder.STATE_EA_ATTENTION_OP.read_text()
     assert receipt["source_sha256"][source.name] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert receipt["decoder_attention_memory"] == memory

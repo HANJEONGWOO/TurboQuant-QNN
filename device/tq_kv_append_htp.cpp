@@ -79,7 +79,9 @@
 #include <dlfcn.h>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -141,6 +143,38 @@ void tSetMem(Qnn_Tensor_t& t, Qnn_MemHandle_t h) {
   }
 }
 void qnnLogCb(const char*, QnnLog_Level_t, uint64_t, va_list) {}
+
+bool kernel_diagnostic_logging_requested(bool* requested, std::string* why) {
+  *requested = false;
+  const char* enabled = std::getenv("TQ_KERNEL_DIAGNOSTIC_LOG");
+  if (enabled == nullptr || std::strcmp(enabled, "0") == 0) return true;
+  if (std::strcmp(enabled, "1") != 0) {
+    *why = "TQ_KERNEL_DIAGNOSTIC_LOG must be 0, 1, or unset";
+    return false;
+  }
+  const char* profile = std::getenv("TQ_DECODER_LAYER_PROFILE");
+  if (profile == nullptr || std::strcmp(profile, "detailed") != 0) {
+    *why = "TQ_KERNEL_DIAGNOSTIC_LOG=1 requires TQ_DECODER_LAYER_PROFILE=detailed";
+    return false;
+  }
+  *requested = true;
+  return true;
+}
+
+// The integrated decoder borrows this adapter's backend. Capture its diagnostic
+// messages here, not on the independent projection runtime's backend. Serialize
+// complete messages without fixed-size truncation or C++ callback exceptions.
+void kernel_diagnostic_log_callback(const char* format, QnnLog_Level_t,
+                                    uint64_t, va_list arguments) noexcept {
+  flockfile(stderr);
+  if (format == nullptr) {
+    std::fputs("TQ_KERNEL_DIAG_CAPTURE_ERROR reason=null_format", stderr);
+  } else if (std::vfprintf(stderr, format, arguments) < 0) {
+    std::fputs("\nTQ_KERNEL_DIAG_CAPTURE_ERROR reason=write_failed", stderr);
+  }
+  std::fputc('\n', stderr);
+  funlockfile(stderr);
+}
 
 // ---- deployment configuration ----------------------------------------------
 struct Config {
@@ -473,7 +507,13 @@ struct Session {
   bool owns_backend = true;
 
   bool init(std::string* why) {
+    bool diagnostic_logging = false;
+    if (!kernel_diagnostic_logging_requested(&diagnostic_logging, why)) return false;
     if (g_cfg.shared_provider != nullptr) {
+      if (diagnostic_logging) {
+        *why = "kernel diagnostic logging requires an adapter-owned QNN backend";
+        return false;
+      }
       // Attach to the host's backend/device.  Nothing backend-level is owned:
       // teardown must only free the context/graphs/memhandles created here.
       owns_backend = false;
@@ -522,7 +562,21 @@ struct Session {
         q.backendRegisterOpPackage == nullptr) {
       *why = "QNN interface is missing required entry points"; return false;
     }
-    if (q.logCreate != nullptr) q.logCreate(qnnLogCb, QNN_LOG_LEVEL_ERROR, &log);
+    if (diagnostic_logging) {
+      if (q.logCreate == nullptr || q.logFree == nullptr) {
+        *why = "QNN kernel diagnostic logging APIs are unavailable";
+        return false;
+      }
+      const Qnn_ErrorHandle_t log_error = q.logCreate(
+          kernel_diagnostic_log_callback, QNN_LOG_LEVEL_ERROR, &log);
+      if (log_error != QNN_SUCCESS || log == nullptr) {
+        *why = "QNN kernel diagnostic logCreate failed rc=" +
+               std::to_string(static_cast<unsigned long long>(log_error));
+        return false;
+      }
+    } else if (q.logCreate != nullptr) {
+      q.logCreate(qnnLogCb, QNN_LOG_LEVEL_ERROR, &log);
+    }
     if (q.backendCreate(log, nullptr, &backend) != QNN_SUCCESS) {
       *why = "QnnBackend_create failed"; return false;
     }

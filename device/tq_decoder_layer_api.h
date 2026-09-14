@@ -18,6 +18,15 @@ typedef struct TqDecoderLayerCounters {
   uint64_t invocation_mem_registrations;
   uint64_t host_intermediate_copies;
   uint64_t rejected_calls;
+  // Rolling M=1 current-output slots only. Live/peak are gauges; all other
+  // values are cumulative. Prepare-time first slots are included, and execute-
+  // time registrations additionally increment invocation_mem_registrations.
+  uint64_t slot_live_handles;
+  uint64_t slot_peak_handles;
+  uint64_t slot_registrations;
+  uint64_t slot_deregistrations;
+  uint64_t slot_registration_ns;
+  uint64_t slot_deregistration_ns;
 } TqDecoderLayerCounters;
 
 // Borrow the append-owned runtime. The caller must shut this adapter down
@@ -34,6 +43,8 @@ uint32_t tq_decoder_layer_htp_set_split(uint32_t split);
 
 // Bind four complete per-layer past KV planes, and preregister every fixed-row
 // current output slot directly in the original CURRENT_PACKED allocation.
+// Opt-in rolling registration retains only one M=1 current slot per layer;
+// prefill row shapes retain eager registration. No graph/layout ABI changes.
 // Each head output is fully written; no graph in-place alias is required.
 // FP32 hidden ping-pong regions are registered once. Context files are
 // decoder_layers_sNNN_rR.SM8850.bin, with four consecutive layer graphs
@@ -60,7 +71,9 @@ uint32_t tq_decoder_layer_htp_prepare_positions(
 // equal sequence_metadata[layer].committed_tokens; an already committed slot
 // is never overwritten. Exactly one execute is submitted on a valid call.
 // Position must be aligned to the prepared row count. Every output memhandle
-// is selected from prepare-time registrations; execute never registers memory.
+// is selected from prepare-time registrations by default. In opt-in rolling
+// M=1 mode, changing position releases the previous slot and registers the new
+// slot before graphExecute. Registration failure cannot execute or commit.
 // The caller owns logical KV commit, and must not commit or
 // consume outputs after failure. Uncommitted KV slots may be partially written.
 uint32_t tq_decoder_layer_htp_execute(

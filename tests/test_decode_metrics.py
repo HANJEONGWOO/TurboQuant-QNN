@@ -35,6 +35,22 @@ def test_decode_protocol_requires_actual_m1_feedback(plan):
     assert parsed["timing_eligible"] and parsed["ppl"] is None
     assert parsed["runs"][1]["tpot_mean_ns"] == 1000
 
+
+def test_profiled_same_workload_is_not_latency_baseline():
+    log = evidence(warmups=1)
+    ordinary = parse_decode_metrics(log)
+    profiled = parse_decode_metrics(log, profiling=True)
+    assert ordinary["timing_eligible"] is True
+    assert profiled["timing_eligible"] is False
+    assert ordinary["runs"] == profiled["runs"]
+    assert ordinary["config"] == profiled["config"]
+
+
+@pytest.mark.parametrize("invalid", [None, "false", 1])
+def test_profile_context_must_be_explicit_boolean(invalid):
+    with pytest.raises(ValueError, match="boolean"):
+        parse_decode_metrics(evidence(), profiling=invalid)
+
 @pytest.mark.parametrize("before,after", [
     ("rows=1 ", "rows=128 "), ("input=10 ", "input=77 "),
     ("position=128 ", "position=127 "), ("graph_calls=30", "graph_calls=29"),
@@ -81,6 +97,35 @@ def test_resource_scope_and_sampled_memory():
     result = parse_decode_metrics(resource_evidence())
     assert result["resources_including_warmup"]["integrated_executes"] == 84
     assert result["process_memory"]["ar_decode"]["sampled_peak_rss_kib"] == 100
+
+
+def rolling_resource_evidence():
+    return (resource_evidence()
+        .replace("AR_CONFIG ", "AR_CONFIG current_slot_registration=rolling kv_heads=8 ")
+        .replace("invocation_registrations=0", "invocation_registrations=896")
+        .replace("AR_RESOURCES ", "AR_RESOURCES slot_live_handles=896 slot_peak_handles=896 "
+                 "slot_registrations=1792 slot_deregistrations=896 slot_registration_ns=1 slot_deregistration_ns=2 "))
+
+
+def test_rolling_slot_counts_independently_derived():
+    parsed = parse_decode_metrics(rolling_resource_evidence())
+    assert parsed["resources_including_warmup"]["slot_registrations"] == 1792
+
+
+@pytest.mark.parametrize("before,after", [
+    ("slot_live_handles=896", "slot_live_handles=895"),
+    ("slot_peak_handles=896", "slot_peak_handles=1792"),
+    ("slot_registrations=1792", "slot_registrations=896"),
+    ("slot_deregistrations=896", "slot_deregistrations=0"),
+    ("invocation_registrations=896", "invocation_registrations=0"),
+    ("slot_registration_ns=1", "slot_registration_ns=2"),
+    ("integrated_registrations=2924", "integrated_registrations=0"),
+    ("current_slot_registration=rolling", "current_slot_registration=eager"),
+    ("kv_heads=8", "kv_heads=4"),
+])
+def test_rolling_registration_tampering_rejected(before, after):
+    with pytest.raises(ValueError):
+        parse_decode_metrics(rolling_resource_evidence().replace(before, after))
 
 
 @pytest.mark.parametrize("before,after", [("linear_executes=3","linear_executes=2"),

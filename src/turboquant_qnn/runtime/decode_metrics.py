@@ -25,7 +25,16 @@ def percentile(values: list[int], fraction: float) -> float | None:
     return values[lo] + (values[hi] - values[lo]) * (index - lo)
 
 
-def parse_decode_metrics(log: str) -> dict:
+def parse_decode_metrics(log: str, *, profiling: bool = False) -> dict:
+    """Parse native protocol; profiling comes from the hash-bound run settings.
+
+    QNN profiling is configured outside AR_CONFIG. Its event collection and
+    logging occur inside token intervals, so a profiled run is never eligible
+    for the ordinary latency table even when its generation schedule matches.
+    The collecting harness independently verifies complete profiling events.
+    """
+    if type(profiling) is not bool:
+        raise ValueError("profiling context must be boolean")
     configs, tokens, summaries, endings = [], [], [], []
     for line in log.splitlines():
         if "AR_" in line and not line.startswith("AR_"):
@@ -39,6 +48,9 @@ def parse_decode_metrics(log: str) -> dict:
     if len(configs) != 1 or len(endings) != 1 or "FULL_MODEL_OK " not in log:
         raise ValueError("incomplete autoregressive evidence")
     config, end = configs[0], endings[0]
+    slot_mode = config.get("current_slot_registration", "eager")
+    if slot_mode not in ("eager", "rolling"):
+        raise ValueError("invalid current slot registration policy")
     prompt, count, layers = (int(config[k]) for k in ("prefill_tokens", "generated_tokens", "layers"))
     warmups, measurements = int(config["warmup_runs"]), int(config["measurement_runs"])
     if not 1 < prompt <= 128 or count < 2 or measurements < 1 or warmups < 0:
@@ -46,6 +58,8 @@ def parse_decode_metrics(log: str) -> dict:
     allowed = ("layer-layer", "decoder-layer-separate-encode-attention", "decoder-layer-fused-encode-attention")
     if config["plan"] not in allowed or config["clock"] != "steady_clock":
         raise ValueError("unsupported AR plan/clock")
+    if slot_mode == "rolling" and (config["plan"] == "layer-layer" or int(config.get("kv_heads", 0)) <= 0):
+        raise ValueError("rolling slots require integrated decoder and KV geometry")
     expected_calls = layers * 17 + 2 if config["plan"] == "layer-layer" else layers + 2
     if len(summaries) != warmups + measurements:
         raise ValueError("missing AR repetitions")
@@ -99,7 +113,7 @@ def parse_decode_metrics(log: str) -> dict:
         raise ValueError("AR backend evidence mismatch")
     result = {"schema_version": 2, "config": config, "runs": runs, "ppl": None,
             "scope": "token_ids_ready_to_selected_token; setup and file output excluded",
-            "timing_eligible": warmups > 0 and config["diagnostic_logits"] == "0"}
+            "timing_eligible": warmups > 0 and config["diagnostic_logits"] == "0" and not profiling}
     resource_lines = [fields(line) for line in log.splitlines() if line.startswith("AR_RESOURCES ")]
     if resource_lines:
         if len(resource_lines) != 1:
@@ -109,16 +123,34 @@ def parse_decode_metrics(log: str) -> dict:
             raise ValueError("AR resource scope mismatch")
         resources = {k: int(v) for k,v in raw.items()}
         integrated = config["plan"] != "layer-layer"
+        slot_rebindings = 0
+        if slot_mode == "rolling":
+            last_position = prompt  # prepare registers the first M=1 slot
+            for run in runs:
+                for token in run["tokens"][1:]:
+                    if token["position"] != last_position:
+                        slot_rebindings += layers * int(config["kv_heads"]) * 4
+                    last_position = token["position"]
         expected = {"integrated_executes":consumed*layers if integrated else 0,
                     "append_executes":0 if integrated else consumed*layers,
                     "attention_executes":0 if integrated else consumed*layers,
                     "linear_executes":consumed*(1 if integrated else 7*layers+1),
                     "glue_executes":consumed*(1 if integrated else 8*layers+1),
-                    "invocation_registrations":0, "intermediate_copies":0, "staging_copies":0,
+                    "invocation_registrations":slot_rebindings, "intermediate_copies":0, "staging_copies":0,
                     "pid":int(config["pid"]),
                     "hidden_copy_bytes":sum(t["hidden_copy_bytes"] for r in runs for t in r["tokens"])}
         if integrated:
             expected.update({k:0 for k in ("append_input_copy_bytes", "attention_input_copy_bytes", "attention_output_copy_bytes")})
+        slot_counters = ("slot_live_handles", "slot_peak_handles", "slot_registrations", "slot_deregistrations")
+        if slot_mode == "rolling":
+            live = layers * int(config["kv_heads"]) * 4
+            expected.update(zip(slot_counters, (live, live, live + slot_rebindings, slot_rebindings)))
+            if resources["integrated_registrations"] < resources["slot_registrations"]:
+                raise ValueError("slot registrations exceed total integrated registrations")
+            if resources["slot_registration_ns"] > resources["integrated_registration_ns"]:
+                raise ValueError("slot registration time exceeds total registration time")
+        elif any(k in resources for k in slot_counters):
+            expected.update({k:0 for k in (*slot_counters, "slot_registration_ns", "slot_deregistration_ns")})
         if any(v < 0 for v in resources.values()) or any(resources[k] != v for k,v in expected.items()):
             raise ValueError("AR resource/copy schedule mismatch")
         for run in runs:
@@ -129,6 +161,8 @@ def parse_decode_metrics(log: str) -> dict:
                 for field in ("cpu_user_ns", "cpu_system_ns", "storage_read_bytes", "minor_faults", "major_faults"):
                     if token[field] < 0: raise ValueError("invalid AR OS counter")
         result["resources_including_warmup"] = resources
+    elif slot_mode == "rolling":
+        raise ValueError("rolling slots require complete registration accounting")
     # Older diagnostic receipts predate AR_RESOURCES; do not manufacture its
     # missing counters. Memory remains sampled process RSS, not total DSP RAM.
     memory = {}

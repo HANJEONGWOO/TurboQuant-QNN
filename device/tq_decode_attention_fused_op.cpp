@@ -24,8 +24,17 @@
 #ifndef TQ_ATTN_PROFILE
 #define TQ_ATTN_PROFILE 0
 #endif
+#include "tq_kernel_diagnostic.h"
 #ifndef TQ_ATTN_HVX_MATH
 #define TQ_ATTN_HVX_MATH 1
+#endif
+#ifndef TQ_ATTN_HVX_RECON
+#define TQ_ATTN_HVX_RECON 0
+#endif
+#if defined(__hexagon__) && TQ_ATTN_HVX_RECON
+#define TQ_ATTN_HVX_RECON_ACTIVE 1
+#else
+#define TQ_ATTN_HVX_RECON_ACTIVE 0
 #endif
 #if defined(__hexagon__) && TQ_ATTN_HVX_MATH
 #define TQ_ATTN_HVX_MATH_ACTIVE 1
@@ -39,18 +48,29 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 #define TQ_ATTN_MAX_DIM 256
 #define TQ_ATTN_TOKEN_TILE 16
+#ifndef TQ_ATTN_ROW_BLOCK
 #define TQ_ATTN_ROW_BLOCK 4
+#endif
+#if TQ_ATTN_ROW_BLOCK != 1 && TQ_ATTN_ROW_BLOCK != 4 && \
+    TQ_ATTN_ROW_BLOCK != 8 && TQ_ATTN_ROW_BLOCK != 16
+#error "TQ_ATTN_ROW_BLOCK must be 1, 4, 8 or 16"
+#endif
+// Bounded per-slice row/GQA state: five FP32 words per row/head, hence
+// 5/10/20 KiB for blocks 4/8/16 at the supported maximum 64 GQA group. Two
+// additional decoded vectors use 2 KiB. Start device validation at block 8;
+// block 16 is an experimental build, not an asserted stack-safe default.
 #define TQ_ATTN_MAX_GQA_GROUP 64
 #define TQ_ATTN_PROFILE_WORDS 9
 #define TQ_ATTN_HVX_FLOAT_LANES 32
 
 namespace {
 
-void tq_fwht(float* values, uint32_t dimension) {
+void tq_fwht_scalar(float* values, uint32_t dimension) {
   for (uint32_t half = 1; half < dimension; half *= 2) {
     for (uint32_t block = 0; block < dimension; block += 2 * half) {
       for (uint32_t offset = 0; offset < half; ++offset) {
@@ -64,6 +84,150 @@ void tq_fwht(float* values, uint32_t dimension) {
   const float scale = 1.0f / sqrtf(static_cast<float>(dimension));
   for (uint32_t channel = 0; channel < dimension; ++channel) {
     values[channel] *= scale;
+  }
+}
+
+#if TQ_ATTN_HVX_RECON_ACTIVE
+// Unlike the QK reduction, every butterfly has precisely the scalar operand
+// order. Convert back to IEEE FP32 at EVERY stage: keeping intermediate qfloat
+// values would silently change the reconstruction contract.
+void tq_fwht_hvx(float* values, uint32_t dimension) {
+  alignas(128) static const uint32_t lanes[32] = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+  const HVX_Vector lane_numbers = q6op_V_vldu_A(lanes);
+  const HVX_Vector zero = Q6_V_vzero();
+  for (uint32_t block = 0; block < dimension; block += 32) {
+    HVX_Vector original = q6op_V_vldu_A(values + block);
+    // The first five stages are independent across 32-channel blocks. Keep
+    // those butterflies in registers; later stages still run in stage order.
+    for (uint32_t half = 1; half < 32; half *= 2) {
+      const HVX_Vector bit = Q6_V_vsplat_R(static_cast<int32_t>(half));
+      const HVX_VectorPred lower = Q6_Q_vcmp_eq_VwVw(
+          Q6_V_vand_VV(lane_numbers, bit), zero);
+      const HVX_Vector route = Q6_V_vsplat_R(
+          static_cast<int32_t>(half * UINT32_C(0x04040404)));
+      const HVX_Vector partner = Q6_V_vrdelta_VV(original, route);
+      const HVX_Vector left = Q6_V_vmux_QVV(lower, original, partner);
+      const HVX_Vector right = Q6_V_vmux_QVV(lower, partner, original);
+      const HVX_Vector sum = Q6_Vsf_equals_Vqf32(
+          Q6_Vqf32_vadd_VsfVsf(left, right));
+      const HVX_Vector difference = Q6_Vsf_equals_Vqf32(
+          Q6_Vqf32_vsub_VsfVsf(left, right));
+      original = Q6_V_vmux_QVV(lower, sum, difference);
+    }
+    q6op_vstu_AV(values + block, original);
+  }
+  for (uint32_t half = 32; half < dimension; half *= 2) {
+    for (uint32_t block = 0; block < dimension; block += 2 * half) {
+      for (uint32_t offset = 0; offset < half; offset += 32) {
+        const HVX_Vector left = q6op_V_vldu_A(values + block + offset);
+        const HVX_Vector right = q6op_V_vldu_A(values + block + half + offset);
+        q6op_vstu_AV(values + block + offset, Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_VsfVsf(left, right)));
+        q6op_vstu_AV(values + block + half + offset, Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vsub_VsfVsf(left, right)));
+      }
+    }
+  }
+  const HVX_Vector scale = q6op_V_vsplat_float32(
+      1.0f / sqrtf(static_cast<float>(dimension)));
+  for (uint32_t channel = 0; channel < dimension; channel += 32) {
+    q6op_vstu_AV(values + channel, Q6_Vsf_equals_Vqf32(
+        Q6_Vqf32_vmpy_VsfVsf(q6op_V_vldu_A(values + channel), scale)));
+  }
+}
+#endif
+
+void tq_fwht(float* values, uint32_t dimension) {
+#if TQ_ATTN_HVX_RECON_ACTIVE
+  if (dimension >= 32 && dimension % 32 == 0) {
+    tq_fwht_hvx(values, dimension);
+    return;
+  }
+#endif
+  tq_fwht_scalar(values, dimension);
+}
+
+void tq_reconstruction_scale(float* values, const float* signs, float scale,
+                              uint32_t dimension) {
+#if TQ_ATTN_HVX_RECON_ACTIVE
+  if (dimension % 32 == 0) {
+    const HVX_Vector norm = q6op_V_vsplat_float32(scale);
+    for (uint32_t channel = 0; channel < dimension; channel += 32) {
+      // Retain values *= (sign * norm), including the inner rounding step.
+      const HVX_Vector signed_norm = Q6_Vsf_equals_Vqf32(
+          Q6_Vqf32_vmpy_VsfVsf(q6op_V_vldu_A(signs + channel), norm));
+      q6op_vstu_AV(values + channel, Q6_Vsf_equals_Vqf32(
+          Q6_Vqf32_vmpy_VsfVsf(q6op_V_vldu_A(values + channel), signed_norm)));
+    }
+    return;
+  }
+#endif
+  for (uint32_t channel = 0; channel < dimension; ++channel) {
+    values[channel] *= signs[channel] * scale;
+  }
+}
+
+struct TqReconstructionCodebook {
+  const float* scalar;
+#if TQ_ATTN_HVX_RECON_ACTIVE
+  HVX_Vector table;
+#endif
+};
+
+TqReconstructionCodebook tq_reconstruction_codebook(const float* codebook) {
+  TqReconstructionCodebook result;
+  result.scalar = codebook;
+#if TQ_ATTN_HVX_RECON_ACTIVE
+  // Codebook storage is exactly 16 FP32 entries: never issue a 128-byte load
+  // directly from that 64-byte application tensor. Prepare one padded table
+  // per invocation, shared by all token reconstructions on this HTP slice.
+  alignas(128) uint8_t bytes[128];
+  const uint8_t* source = reinterpret_cast<const uint8_t*>(codebook);
+  // vlut32's 64-entry two-bank table uses every other physical byte. Repeat
+  // each FP32 storage byte in both positions, rather than assuming a flat LUT.
+  for (uint32_t index = 0; index < 64; ++index) {
+    bytes[2 * index] = source[index];
+    bytes[2 * index + 1] = source[index];
+  }
+  result.table = q6op_V_vldu_A(bytes);
+#endif
+  return result;
+}
+
+void tq_unpack_signed(const uint8_t* packed,
+                       const TqReconstructionCodebook& codebook,
+                       const float* signs, uint32_t dimension, float* values) {
+#if TQ_ATTN_HVX_RECON_ACTIVE
+  if (dimension % 32 == 0) {
+    const HVX_Vector nibbles = Q6_V_vsplat_R(0x0f0f0f0f);
+    const HVX_Vector byte_offsets = Q6_V_vsplat_R(0x03020100);
+    alignas(128) uint8_t bytes[128] = {};
+    for (uint32_t channel = 0; channel < dimension; channel += 32) {
+      // A packed token may end exactly at its allocation boundary. This
+      // fixed 16-byte copy deliberately avoids reading the following token.
+      std::memcpy(bytes, packed + channel / 2, 16);
+      const HVX_Vector source = q6op_V_vldu_A(bytes);
+      const HVX_Vector low = Q6_V_vand_VV(source, nibbles);
+      const HVX_Vector high = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(source, 4), nibbles);
+      const HVX_Vector indices = Q6_V_lo_W(Q6_W_vshuff_VVR(high, low, -1));
+      const HVX_Vector twice = Q6_V_lo_W(Q6_W_vshuff_VVR(indices, indices, -1));
+      const HVX_Vector four = Q6_V_lo_W(Q6_W_vshuff_VVR(twice, twice, -2));
+      const HVX_Vector lookup = Q6_Vw_vadd_VwVw(
+          Q6_Vw_vasl_VwR(four, 2), byte_offsets);
+      HVX_Vector decoded = Q6_Vb_vlut32_VbVbI(lookup, codebook.table, 0);
+      decoded = Q6_Vb_vlut32or_VbVbVbI(decoded, lookup, codebook.table, 1);
+      q6op_vstu_AV(values + channel, Q6_Vsf_equals_Vqf32(
+          Q6_Vqf32_vmpy_VsfVsf(decoded, q6op_V_vldu_A(signs + channel))));
+    }
+    return;
+  }
+#endif
+  for (uint32_t channel = 0; channel < dimension; ++channel) {
+    const uint8_t byte = packed[channel / 2];
+    const uint8_t index = (channel & 1u) == 0 ? byte & 0x0f : byte >> 4;
+    values[channel] = codebook.scalar[index] * signs[channel];
   }
 }
 
@@ -568,13 +732,21 @@ uint32_t tqDecodeAttentionTq4Impl(
   );
 }
 
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+uint32_t tqDecodeAttentionTq4RawDiagnostic(
+#else
 uint32_t tqDecodeAttentionTq4Raw(
+#endif
     QHPI_RuntimeHandle* runtime, const TqTq4RawGeometry* geometry,
     const float* const* transforms, const float* query,
     const uint8_t* packed_k, const uint8_t* packed_v,
     const Float16* k_norm, const Float16* v_norm, float* context,
     float* profile, uint64_t total_started,
-    const TqTq4RawCurrent* current) {
+    const TqTq4RawCurrent* current
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+    , TqKernelDiagnostic* diagnostic
+#endif
+    ) {
   if (geometry == nullptr || transforms == nullptr || query == nullptr ||
       packed_k == nullptr || packed_v == nullptr || k_norm == nullptr ||
       v_norm == nullptr || context == nullptr) return 1;
@@ -635,6 +807,9 @@ uint32_t tqDecodeAttentionTq4Raw(
   const uint32_t slice = qhpi_slice_number(runtime);
   if (num_slices == 0 || slice >= num_slices) return 1;
 #endif
+
+  const TqReconstructionCodebook k_lookup = tq_reconstruction_codebook(k_codebook);
+  const TqReconstructionCodebook v_lookup = tq_reconstruction_codebook(v_codebook);
 
   // TQ4 reconstruction (especially the two FWHTs) is substantially more
   // expensive than QK/PV.  Process one KV head and a bounded row block at a
@@ -705,21 +880,23 @@ uint32_t tqDecodeAttentionTq4Raw(
 #if TQ_ATTN_PROFILE
           uint64_t stage_started = tq_ticks();
 #endif
-          for (uint32_t channel = 0; channel < head_dim; ++channel) {
-            const uint8_t k_byte = read_k[read_packed_offset + channel / 2];
-            const uint8_t k_index =
-                (channel & 1u) == 0 ? k_byte & 0x0f : k_byte >> 4;
-            key[channel] = k_codebook[k_index] * k_signs_out[channel];
-          }
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          uint64_t diagnostic_started = tq_kernel_diagnostic_tick(diagnostic);
+#endif
+          tq_unpack_signed(read_k + read_packed_offset, k_lookup,
+                           k_signs_out, head_dim, key);
           tq_fwht(key, head_dim);
           const float k_scale = static_cast<float>(read_kn[read_norm_offset]);
           if (!std::isfinite(k_scale)) return 2;
           // Reconstruction is not complete until the inverse input sign and
           // per-vector norm have been applied.  Keep both operations in the
           // packed-K load/decode bucket; QK below is only the dot product.
-          for (uint32_t channel = 0; channel < head_dim; ++channel) {
-            key[channel] *= k_signs_in[channel] * k_scale;
-          }
+          tq_reconstruction_scale(key, k_signs_in, k_scale, head_dim);
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          tq_kernel_diagnostic_add(diagnostic, TqKernelDiagnostic::kKey, diagnostic_started);
+          if (diagnostic != nullptr) ++diagnostic->token_visits;
+          diagnostic_started = tq_kernel_diagnostic_tick(diagnostic);
+#endif
 #if TQ_ATTN_PROFILE
           tq_add_ticks(&profile[2], stage_started);
           stage_started = tq_ticks();
@@ -740,6 +917,10 @@ uint32_t tqDecodeAttentionTq4Raw(
           tq_add_ticks(&profile[3], stage_started);
           stage_started = tq_ticks();
 #endif
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          tq_kernel_diagnostic_add(diagnostic, TqKernelDiagnostic::kQk, diagnostic_started);
+          diagnostic_started = tq_kernel_diagnostic_tick(diagnostic);
+#endif
           for (uint32_t block_row = 0; block_row < block_rows; ++block_row) {
             const uint32_t row = row_base + block_row;
             const uint32_t allowed = query_position + row + 1;
@@ -754,18 +935,20 @@ uint32_t tqDecodeAttentionTq4Raw(
           tq_add_ticks(&profile[4], stage_started);
           stage_started = tq_ticks();
 #endif
-          for (uint32_t channel = 0; channel < head_dim; ++channel) {
-            const uint8_t v_byte = read_v[read_packed_offset + channel / 2];
-            const uint8_t v_index =
-                (channel & 1u) == 0 ? v_byte & 0x0f : v_byte >> 4;
-            value[channel] = v_codebook[v_index] * v_signs_out[channel];
-          }
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          tq_kernel_diagnostic_add(diagnostic, TqKernelDiagnostic::kSoftmax, diagnostic_started);
+          diagnostic_started = tq_kernel_diagnostic_tick(diagnostic);
+#endif
+          tq_unpack_signed(read_v + read_packed_offset, v_lookup,
+                           v_signs_out, head_dim, value);
           tq_fwht(value, head_dim);
           const float v_scale = static_cast<float>(read_vn[read_norm_offset]);
           if (!std::isfinite(v_scale)) return 2;
-          for (uint32_t channel = 0; channel < head_dim; ++channel) {
-            value[channel] *= v_signs_in[channel] * v_scale;
-          }
+          tq_reconstruction_scale(value, v_signs_in, v_scale, head_dim);
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          tq_kernel_diagnostic_add(diagnostic, TqKernelDiagnostic::kValue, diagnostic_started);
+          diagnostic_started = tq_kernel_diagnostic_tick(diagnostic);
+#endif
 #if TQ_ATTN_PROFILE
           tq_add_ticks(&profile[5], stage_started);
           stage_started = tq_ticks();
@@ -785,6 +968,9 @@ uint32_t tqDecodeAttentionTq4Raw(
 #if TQ_ATTN_PROFILE
           tq_add_ticks(&profile[6], stage_started);
 #endif
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          tq_kernel_diagnostic_add(diagnostic, TqKernelDiagnostic::kPv, diagnostic_started);
+#endif
         }
       }
       for (uint32_t block_row = 0; block_row < block_rows; ++block_row) {
@@ -798,7 +984,15 @@ uint32_t tqDecodeAttentionTq4Raw(
 #if TQ_ATTN_PROFILE
           const uint64_t normalize_started = tq_ticks();
 #endif
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          const auto diagnostic_normalize_started = tq_kernel_diagnostic_tick(diagnostic);
+#endif
           if (!tq_normalize(out, head_dim, sum)) return 2;
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+          tq_kernel_diagnostic_add(diagnostic, TqKernelDiagnostic::kNormalize,
+                                    diagnostic_normalize_started);
+          if (diagnostic != nullptr) ++diagnostic->normalizations;
+#endif
 #if TQ_ATTN_PROFILE
           tq_add_ticks(&profile[7], normalize_started);
 #endif
@@ -811,6 +1005,19 @@ uint32_t tqDecodeAttentionTq4Raw(
 #endif
   return QHPI_Success;
 }
+
+#if TQ_KERNEL_DIAGNOSTIC_ACTIVE
+uint32_t tqDecodeAttentionTq4Raw(
+    QHPI_RuntimeHandle* runtime, const TqTq4RawGeometry* geometry,
+    const float* const* transforms, const float* query,
+    const uint8_t* packed_k, const uint8_t* packed_v,
+    const Float16* k_norm, const Float16* v_norm, float* context,
+    float* profile, uint64_t total_started,
+    const TqTq4RawCurrent* current) {
+  return tqDecodeAttentionTq4RawDiagnostic(runtime, geometry, transforms, query,
+      packed_k, packed_v, k_norm, v_norm, context, profile, total_started, current, nullptr);
+}
+#endif
 
 }  // extern "C"
 

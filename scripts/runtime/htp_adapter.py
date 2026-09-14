@@ -303,6 +303,18 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     prefill = getattr(args, "prefill_kernel_mode", "scalar")
     if prefill not in ("scalar", "reuse"):
         raise ValueError("prefill kernel mode must be scalar or reuse")
+    reconstruction = getattr(args, "attention_reconstruction_mode", "scalar")
+    if reconstruction not in ("scalar", "hvx"):
+        raise ValueError("attention reconstruction mode must be scalar or hvx")
+    row_block = getattr(args, "attention_row_block", 4)
+    if row_block not in (1, 4, 8, 16):
+        raise ValueError("attention row block must be 1, 4, 8 or 16")
+    prefill_fast = bool(getattr(args, "prefill_fast", False))
+    if prefill_fast and prefill != "reuse":
+        raise ValueError("--prefill-fast requires --prefill-kernel-mode reuse")
+    kernel_diagnostic = bool(getattr(args, "kernel_diagnostic", False))
+    if kernel_diagnostic and args.profile:
+        raise ValueError("kernel diagnostic preserves graph signatures; do not combine with legacy --profile")
     qnn = Path(args.sdk_root)
     hexagon = Path(args.hexagon_root)
     build = output / "oppkg_build"
@@ -324,13 +336,20 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     # transient compiler command. x86, ARM and V81 must share this signature.
     (build / STATE_EA_ATTENTION_OP.name).write_text(
         f"#define TQ_EA_DDR_ONLY {int(memory == 'ddr')}\n"
+        f"#define TQ_KERNEL_DIAGNOSTIC {int(kernel_diagnostic)}\n"
         + STATE_EA_ATTENTION_OP.read_text()
     )
     shutil.copy2(TQ4_RAW_KERNEL_HEADER, build / TQ4_RAW_KERNEL_HEADER.name)
+    diagnostic_header = ATTENTION_OP.parent / "tq_kernel_diagnostic.h"
+    shutil.copy2(diagnostic_header, build / diagnostic_header.name)
     (build / DECODER_OP.name).write_text(
-        f"#define TQ_PREFILL_REUSE {int(prefill == 'reuse')}\n" + DECODER_OP.read_text()
+        f"#define TQ_PREFILL_REUSE {int(prefill == 'reuse')}\n"
+        f"#define TQ_PREFILL_FAST {int(prefill_fast)}\n" + DECODER_OP.read_text()
     )
-    attention_text = ATTENTION_OP.read_text()
+    attention_text = (f"#define TQ_ATTN_HVX_RECON {int(reconstruction == 'hvx')}\n"
+                      f"#define TQ_ATTN_ROW_BLOCK {row_block}\n"
+                      f"#define TQ_KERNEL_DIAGNOSTIC {int(kernel_diagnostic)}\n"
+                      + ATTENTION_OP.read_text())
     if args.profile:
         attention_text = "#define TQ_ATTN_PROFILE 1\n" + attention_text
     (build / ATTENTION_OP.name).write_text(attention_text)
@@ -374,7 +393,7 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     # toolchain-level check that the compile-time fallback remains buildable.
     oracle_source = build / "tq_decode_attention_scalar_oracle.cpp"
     oracle_source.write_text(
-        "#define TQ_ATTN_HVX_MATH 0\n" + ATTENTION_OP.read_text()
+        "#define TQ_ATTN_HVX_MATH 0\n#define TQ_ATTN_HVX_RECON 0\n" + ATTENTION_OP.read_text()
     )
     oracle_object = "build/hexagon-v81/tq_decode_attention_scalar_oracle.o"
     run(["make", oracle_object, *overrides], cwd=build, env=env)
@@ -393,10 +412,19 @@ def build_package(args: argparse.Namespace, output: Path) -> None:
     package_receipt = {
         "schema_version": 1,
         "profile_instrumented": bool(args.profile),
+        "kernel_diagnostic": kernel_diagnostic,
+        "kernel_diagnostic_transport": "farf-v2" if kernel_diagnostic else "none",
         "decoder_attention_memory": memory,
         "prefill_kernel_mode": prefill,
+        "attention_reconstruction_mode": reconstruction,
+        "attention_row_block": row_block,
+        "prefill_fast": prefill_fast,
         "compile_definitions": {
             "TQ_PREFILL_REUSE": int(prefill == "reuse"),
+            "TQ_PREFILL_FAST": int(prefill_fast),
+            "TQ_ATTN_HVX_RECON": int(reconstruction == "hvx"),
+            "TQ_ATTN_ROW_BLOCK": row_block,
+            "TQ_KERNEL_DIAGNOSTIC": int(kernel_diagnostic),
             "TQ_EA_DDR_ONLY": int(memory == "ddr"),
             "TQ_USE_TENSOR_PROPERTIES": 1,
         },
@@ -654,6 +682,10 @@ def build_adapter(args: argparse.Namespace) -> None:
     output.mkdir(parents=True)
     plan = read_plan(plan_path)
     build_package(args, output)
+    if getattr(args, "package_only", False):
+        # Runtime kernel experiments reuse immutable model libraries/contexts.
+        # This directory is an overlay, not a complete stageable adapter.
+        return
     build_models(args, output, plan)
     all_artifacts = runtime_shared_libraries(output)
     head_append_names = {
@@ -2476,8 +2508,18 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--hexagon-tools-version", default="19.0.07")
     build.add_argument("--ndk-root", default=os.environ.get("ANDROID_NDK_ROOT", "/home/hjw/android-ndk-r26c"))
     build.add_argument("--profile", action="store_true")
+    build.add_argument("--kernel-diagnostic", action="store_true",
+                       help="diagnostic-only per-slice qtimer logging; preserves integrated graph signatures")
     build.add_argument("--prefill-kernel-mode", choices=("scalar", "reuse"), default="scalar",
                        help="exact FP16 SiLU memoization and per-row RoPE reuse; M=1 unchanged")
+    build.add_argument("--prefill-fast", action="store_true",
+                       help="opt-in exact prefill memo and residual-pass optimization; requires reuse")
+    build.add_argument("--attention-reconstruction-mode", choices=("scalar", "hvx"), default="scalar",
+                       help="opt-in strict-IEEE HVX TQ4 reconstruction; requires independent numeric validation")
+    build.add_argument("--attention-row-block", type=int, choices=(1, 4, 8, 16), default=4,
+                       help="bounded attention query-row reuse; M=1 order unchanged, numeric/stack validation required")
+    build.add_argument("--package-only", action="store_true",
+                       help="build only a runtime op-package overlay; do not rebuild model libraries or contexts")
     build.add_argument("--build-x86", action="store_true",
                        help="also build the host op package for offline decoder-layer contexts")
     build.add_argument(

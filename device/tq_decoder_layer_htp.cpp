@@ -365,6 +365,13 @@ struct Layer {
   std::vector<Qnn_Tensor_t> inputs;
   std::vector<Qnn_Tensor_t> outputs;
   std::vector<std::vector<Qnn_Tensor_t>> slot_outputs;
+  bool rolling_slots = false;
+  bool rolling_slot_valid = false;
+  uint32_t rolling_position = 0;
+  std::vector<Qnn_Tensor_t> rolling_outputs;
+  // Ephemeral current slots are never inserted into Shard::handles. Layers
+  // are destroyed before shards, so every handle dies before its context.
+  std::vector<Qnn_MemHandle_t> slot_handles;
   std::map<std::string, TqDecoderResidentTensor> views;
   bool output_valid = false;
   bool defer_registrations = false;
@@ -374,6 +381,43 @@ struct Layer {
   Layer() = default;
   Layer(const Layer&) = delete;
   Layer& operator=(const Layer&) = delete;
+  Qnn_ErrorHandle_t release_slot_handles() noexcept {
+    rolling_slot_valid = false;
+    if (tqmem::batched) {
+      // Transfer ownership before the API call without allocating. Compact
+      // partial-registration NULL entries in place: QNN receives valid handles
+      // only, and neither a reported error nor unwinding can double-free them.
+      std::vector<Qnn_MemHandle_t> released;
+      released.swap(slot_handles);
+      uint32_t count = 0;
+      for (const auto handle : released)
+        if (handle != nullptr) released[count++] = handle;
+      if (count == 0) return QNN_SUCCESS;
+      const auto start = Clock::now();
+      const auto status = g_config.qnn.memDeRegister(released.data(), count);
+      g_counters.slot_deregistration_ns += elapsed(start);
+      g_counters.slot_live_handles -= count;
+      g_counters.slot_deregistrations += count;
+      return status;
+    }
+    Qnn_ErrorHandle_t result = QNN_SUCCESS;
+    for (auto& handle : slot_handles) {
+      if (handle == nullptr) continue;
+      const auto released = handle;
+      handle = nullptr;
+      const auto start = Clock::now();
+      const auto status = g_config.qnn.memDeRegister(&released, 1);
+      g_counters.slot_deregistration_ns += elapsed(start);
+      // QnnMem_deRegister promises all valid handles are deregistered even
+      // on failure. Invalidate ownership before checking, never double-free.
+      --g_counters.slot_live_handles;
+      ++g_counters.slot_deregistrations;
+      if (status != QNN_SUCCESS) result = status;
+    }
+    slot_handles.clear();
+    return result;
+  }
+  ~Layer() { (void)release_slot_handles(); }
 };
 
 struct Session {
@@ -569,8 +613,11 @@ void bind_past_plane(Session* session, Layer* layer, uint32_t index,
                   plane + index * stride, stride);
 }
 
-void bind_current_slot(Session* session, Layer* layer, uint32_t index,
-                        uint32_t position, Qnn_Tensor_t* tensor, const KvSlot& slot) {
+struct SlotMemory { uint64_t offset; uint64_t bytes; };
+
+SlotMemory current_slot_memory(Session* session, uint32_t index,
+                               uint32_t position, Qnn_Tensor_t* tensor,
+                               const KvSlot& slot) {
   const auto& kv = session->kv;
   require(slot.head < kv.num_kv_heads && position <= kv.max_tokens &&
               session->rows <= kv.max_tokens - position,
@@ -584,12 +631,99 @@ void bind_current_slot(Session* session, Layer* layer, uint32_t index,
   tensor_check(*tensor, slot.norm ? QNN_DATATYPE_FLOAT_16 : QNN_DATATYPE_UFIXED_POINT_8,
                {1, 1, session->rows, slot.norm ? 1U : kv.head_dim / 2});
   if (!slot.norm) packed_identity_quantization(*tensor);
+  const uint64_t offset = plane + index * layer_stride + slot.head * head_stride +
+                          position * token_bytes;
+  const uint64_t bytes = session->rows * token_bytes;
+  require(kv.allocation_base != nullptr && inside(kv.allocation_bytes, offset, bytes),
+          "decoder-layer current slot exceeds its allocation");
+  return {offset, bytes};
+}
+
+void bind_current_slot(Session* session, Layer* layer, uint32_t index,
+                        uint32_t position, Qnn_Tensor_t* tensor, const KvSlot& slot) {
+  const auto memory = current_slot_memory(session, index, position, tensor, slot);
+  const auto& kv = session->kv;
   register_tensor(layer, tensor, kv.allocation_base, kv.allocation_bytes,
-                  plane + index * layer_stride + slot.head * head_stride + position * token_bytes,
-                  session->rows * token_bytes);
+                  memory.offset, memory.bytes);
+}
+
+void bind_rolling_slot(Session* session, Layer* layer, uint32_t index,
+                        uint32_t position, bool invocation) {
+  require(layer->rolling_slots && session->rows == 1,
+          "rolling slots require an M=1 decoder session");
+  if (layer->rolling_slot_valid && layer->rolling_position == position) return;
+  // Complete the prior synchronous invocation before reusing its handle budget.
+  // Any release/registration failure occurs before this invocation's graph.
+  check(layer->release_slot_handles(), "decoder-layer rolling memDeRegister");
+  layer->rolling_outputs = layer->outputs;
+  std::vector<QnnMemHtp_Descriptor_t> custom;
+  std::vector<Qnn_MemDescriptor_t> descriptors;
+  std::vector<Qnn_Tensor_t*> tensors;
+  const size_t count = static_cast<size_t>(session->kv.num_kv_heads) * 4;
+  custom.reserve(count); descriptors.reserve(count); tensors.reserve(count);
+  const int fd = g_config.rpc_fd(session->kv.allocation_base);
+  require(fd >= 0, "decoder-layer rolling slots require rpcmem KV storage");
+  for (auto& tensor : layer->rolling_outputs) {
+    KvSlot slot;
+    if (!current_slot_name(tensor_name(tensor), &slot)) continue;
+    const auto memory = current_slot_memory(session, index, position, &tensor, slot);
+    QnnMemHtp_Descriptor_t htp{};
+    htp.type = QNN_HTP_MEM_SHARED_BUFFER;
+    htp.size = session->kv.allocation_bytes;
+    htp.sharedBufferConfig = {fd, memory.offset};
+    custom.push_back(htp);
+    Qnn_MemDescriptor_t descriptor{};
+    descriptor.memShape.numDim = rank(tensor);
+    descriptor.memShape.dimSize = dimensions(tensor);
+    descriptor.dataType = dtype(tensor);
+    descriptor.memType = QNN_MEM_TYPE_CUSTOM;
+    descriptors.push_back(descriptor);
+    tensors.push_back(&tensor);
+  }
+  require(descriptors.size() == count && count > 0 && count <= 256,
+          "decoder-layer rolling slot output count mismatch");
+  for (size_t i = 0; i < count; ++i) descriptors[i].customInfo = &custom[i];
+  // Allocate ownership slots before QNN can return a live handle. A partial
+  // backend failure is cleaned even if it violates QNN's atomic-batch promise.
+  layer->slot_handles.assign(count, nullptr);
+  try {
+    for (size_t offset = 0; offset < count;) {
+      const uint32_t batch = tqmem::batched ? static_cast<uint32_t>(count) : 1U;
+      if (tqmem::batched) ++tqmem::batch_calls;
+      const auto start = Clock::now();
+      const auto status = g_config.qnn.memRegister(layer->context,
+          descriptors.data() + offset, batch, layer->slot_handles.data() + offset);
+      const auto duration = elapsed(start);
+      g_counters.mem_registration_ns += duration;
+      g_counters.slot_registration_ns += duration;
+      uint64_t adopted = 0;
+      for (size_t i = offset; i < offset + batch; ++i) {
+        if (layer->slot_handles[i] != nullptr) {
+          ++adopted;
+          bind_handle(tensors[i], layer->slot_handles[i]);
+        }
+      }
+      g_counters.slot_live_handles += adopted;
+      g_counters.slot_peak_handles = std::max(g_counters.slot_peak_handles,
+                                               g_counters.slot_live_handles);
+      g_counters.slot_registrations += adopted;
+      g_counters.persistent_mem_registrations += adopted;
+      if (invocation) g_counters.invocation_mem_registrations += adopted;
+      check(status, "decoder-layer rolling memRegister");
+      require(adopted == batch, "decoder-layer rolling memRegister returned null");
+      if (tqmem::batched) tqmem::batch_handles += adopted;
+      offset += batch;
+    }
+    layer->rolling_position = position;
+    layer->rolling_slot_valid = true;
+  } catch (...) {
+    (void)layer->release_slot_handles();
+    throw;
+  }
 }
 
 void bind_io(Session* session, Layer* layer, uint32_t index) {
+  layer->rolling_slots = session->rows == 1 && tqmem::slot_registration_rolling;
   const auto& w = session->workspace;
   const auto hidden_shape = std::vector<uint32_t>{1, 1, w.rows, w.hidden_size};
   const auto query_shape =
@@ -627,7 +761,8 @@ void bind_io(Session* session, Layer* layer, uint32_t index) {
     require(output_names.insert(name).second, "duplicate decoder-layer output");
     KvSlot slot;
     if (current_slot_name(name, &slot)) {
-      bind_current_slot(session, layer, index, session->first_position, &tensor, slot);
+      if (!layer->rolling_slots)
+        bind_current_slot(session, layer, index, session->first_position, &tensor, slot);
       continue;
     }
     const TqDecoderResidentTensor* view = nullptr;
@@ -689,6 +824,10 @@ void bind_io(Session* session, Layer* layer, uint32_t index) {
       require(output_names.count(name) == 1,
               std::string("decoder-layer graph lacks current output: ") + name);
     }
+  }
+  if (layer->rolling_slots) {
+    bind_rolling_slot(session, layer, index, session->first_position, false);
+    return;
   }
   const uint32_t slots = session->slot_count;
   layer->slot_outputs.reserve(slots);
@@ -1102,8 +1241,10 @@ extern "C" uint32_t tq_decoder_layer_htp_execute(
   auto& graph = *g_session->layers[layer];
   *reinterpret_cast<int32_t*>(g_session->control.data) = static_cast<int32_t>(position);
   *reinterpret_cast<int32_t*>(g_session->control.data + 64) = static_cast<int32_t>(sequence_length);
-  auto& outputs = graph.slot_outputs[(position - g_session->first_position) / rows];
   try {
+    if (graph.rolling_slots) bind_rolling_slot(g_session, &graph, layer, position, true);
+    auto& outputs = graph.rolling_slots ? graph.rolling_outputs
+        : graph.slot_outputs[(position - g_session->first_position) / rows];
     ExecuteProfile profile;
     profile.create();
     const auto start = Clock::now();
@@ -1166,6 +1307,9 @@ extern "C" void tq_decoder_layer_htp_counters(TqDecoderLayerCounters* counters) 
   if (counters != nullptr) *counters = g_counters;
 }
 extern "C" void tq_decoder_layer_htp_reset_counters(void) {
+  const auto live = g_counters.slot_live_handles;
   g_counters = TqDecoderLayerCounters{};
+  g_counters.slot_live_handles = live;
+  g_counters.slot_peak_handles = live;
 }
 extern "C" void tq_decoder_layer_htp_shutdown(void) { clear(); }

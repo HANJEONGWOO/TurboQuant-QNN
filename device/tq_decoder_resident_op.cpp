@@ -15,6 +15,9 @@
 #ifndef TQ_PREFILL_REUSE
 #define TQ_PREFILL_REUSE 0
 #endif
+#ifndef TQ_PREFILL_FAST
+#define TQ_PREFILL_FAST 0
+#endif
 
 namespace {
 
@@ -216,6 +219,40 @@ uint32_t tqDecoderResidualRmsNormImpl(QHPI_RuntimeHandle*, uint32_t,
       normalized == nullptr) {
     return 1;
   }
+  if (TQ_PREFILL_FAST && rows > 1) {
+    // Consume each freshly computed residual in the sum immediately.  This
+    // removes a complete DDR read of the residual tensor while preserving the
+    // exact channel-ascending scalar sum and the two output tensor values.
+    // Each row is independent; this does not require QHPI self-slicing, a new
+    // graph signature, persistent scratch, or a different rounding order.
+    if (weight == nullptr || dimension == 0 || !std::isfinite(epsilon) ||
+        epsilon <= 0.0f) {
+      return 1;
+    }
+    for (uint32_t channel = 0; channel < dimension; ++channel) {
+      if (!std::isfinite(weight[channel])) return 2;
+    }
+    for (uint32_t row = 0; row < rows; ++row) {
+      const size_t base = static_cast<size_t>(row) * dimension;
+      float sum = 0.0f;
+      for (uint32_t channel = 0; channel < dimension; ++channel) {
+        const float value = hidden[base + channel] +
+                            static_cast<float>(branch[base + channel]);
+        if (!std::isfinite(value)) return 2;
+        residual[base + channel] = value;
+        sum += value * value;
+      }
+      const float inverse =
+          1.0f / sqrtf(sum / static_cast<float>(dimension) + epsilon);
+      if (!std::isfinite(inverse)) return 2;
+      for (uint32_t channel = 0; channel < dimension; ++channel) {
+        const float value = residual[base + channel] * inverse * weight[channel];
+        if (!std::isfinite(value)) return 2;
+        normalized[base + channel] = Float16(value);
+      }
+    }
+    return QHPI_Success;
+  }
   for (uint64_t index = 0; index < count; ++index) {
     residual[index] = hidden[index] + static_cast<float>(branch[index]);
     if (!std::isfinite(residual[index])) return 2;
@@ -242,32 +279,57 @@ uint32_t tqDecoderSiluMultiplyImpl(QHPI_RuntimeHandle*, uint32_t,
   // approximate activation LUT. Private to this invocation (thread safe).
   // M=1 stays scalar; large prefill reuses repeated FP16 values. Bounded DSP
   // scratch: 256 KiB values + 8 KiB validity, independent of sequence length.
+  // FAST uses the impossible finite-result bits 0xffffffff as an empty entry,
+  // so a hit needs one load instead of a bitmap load plus a value load.  Bits
+  // are inspected with memcpy (no type-punning or floating NaN comparisons).
+  // Invalid inputs still fail closed before a memo entry can be reused.
   struct Memo {
     float* values = nullptr;
     uint8_t* valid = nullptr;
     ~Memo() { std::free(values); }
   } memo;
-  if (TQ_PREFILL_REUSE && count >= 65536) {
-    memo.values = static_cast<float*>(std::malloc(65536 * sizeof(float) + 8192));
+  if ((TQ_PREFILL_REUSE || TQ_PREFILL_FAST) && count >= 65536) {
+    const size_t values_bytes = 65536 * sizeof(float);
+    memo.values = static_cast<float*>(
+        std::malloc(values_bytes + (TQ_PREFILL_FAST ? 0 : 8192)));
     if (memo.values == nullptr) return 3;  // fail closed, no silent fallback
-    memo.valid = reinterpret_cast<uint8_t*>(memo.values + 65536);
-    std::memset(memo.valid, 0, 8192);
+    if (TQ_PREFILL_FAST) {
+      static_assert(sizeof(float) == sizeof(uint32_t), "FP32 storage required");
+      std::memset(memo.values, 0xff, values_bytes);
+    } else {
+      memo.valid = reinterpret_cast<uint8_t*>(memo.values + 65536);
+      std::memset(memo.valid, 0, 8192);
+    }
   }
   for (uint64_t index = 0; index < count; ++index) {
-    const float value = static_cast<float>(gate[index]);
     float silu;
     if (memo.values != nullptr) {
       static_assert(sizeof(Float16) == sizeof(uint16_t), "FP16 storage required");
       uint16_t bits;
       std::memcpy(&bits, gate + index, sizeof(bits));
-      const uint32_t byte = bits >> 3;
-      const uint8_t mask = static_cast<uint8_t>(1u << (bits & 7u));
-      if ((memo.valid[byte] & mask) == 0) {
-        memo.values[bits] = value / (1.0f + expf(-value));
-        memo.valid[byte] |= mask;
+      if (TQ_PREFILL_FAST) {
+        uint32_t cached_bits;
+        std::memcpy(&cached_bits, memo.values + bits, sizeof(cached_bits));
+        if (cached_bits == UINT32_MAX) {
+          const float value = static_cast<float>(gate[index]);
+          silu = value / (1.0f + expf(-value));
+          if (!std::isfinite(silu)) return 2;
+          memo.values[bits] = silu;
+        } else {
+          std::memcpy(&silu, &cached_bits, sizeof(silu));
+        }
+      } else {
+        const uint32_t byte = bits >> 3;
+        const uint8_t mask = static_cast<uint8_t>(1u << (bits & 7u));
+        if ((memo.valid[byte] & mask) == 0) {
+          const float value = static_cast<float>(gate[index]);
+          memo.values[bits] = value / (1.0f + expf(-value));
+          memo.valid[byte] |= mask;
+        }
+        silu = memo.values[bits];
       }
-      silu = memo.values[bits];
     } else {
+      const float value = static_cast<float>(gate[index]);
       silu = value / (1.0f + expf(-value));
     }
     const float product = silu * static_cast<float>(up[index]);

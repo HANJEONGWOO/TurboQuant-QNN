@@ -11,11 +11,15 @@ struct MockState {
   uint32_t register_calls = 0;
   uint32_t registered_handles = 0;
   uint32_t deregister_calls = 0;
+  uint32_t deregister_api_calls = 0;
   uint32_t context_frees = 0;
   uint32_t metadata_frees = 0;
   uint32_t fail_at_register = 0;
+  bool partial_register_failure = false;
+  uint32_t fail_at_deregister = 0;
   std::map<void*, int> fds;
   std::map<Qnn_MemHandle_t, Qnn_ContextHandle_t> active;
+  std::map<Qnn_MemHandle_t, uint64_t> offsets;
   std::set<Qnn_ContextHandle_t> freed_contexts;
   std::map<QnnSystemContext_Handle_t, Qnn_ContextHandle_t> metadata_contexts;
   std::string profile_failure;
@@ -70,10 +74,11 @@ Qnn_ErrorHandle_t profile_data_mock(QnnProfile_EventId_t id, QnnProfile_EventDat
 }
 
 Qnn_ErrorHandle_t graph_execute_mock(Qnn_GraphHandle_t graph, const Qnn_Tensor_t*, uint32_t,
-                                     Qnn_Tensor_t*, uint32_t, Qnn_ProfileHandle_t profile,
+                                     Qnn_Tensor_t* outputs, uint32_t count, Qnn_ProfileHandle_t profile,
                                      Qnn_SignalHandle_t) {
   assert(graph != nullptr);
   assert((g_config.profile_level == 0 && profile == nullptr) || mock.profiles.count(profile) == 1);
+  for (uint32_t i = 0; i < count; ++i) assert(mock.active.count(outputs[i].v1.memHandle) == 1);
   ++mock.graph_calls;
   return mock.profile_failure == "graph" ? QNN_COMMON_ERROR_GENERAL : QNN_SUCCESS;
 }
@@ -96,23 +101,37 @@ Qnn_ErrorHandle_t register_mock(Qnn_ContextHandle_t context,
   }
   ++mock.register_calls;
   if (mock.register_calls == mock.fail_at_register) {
+    if (mock.partial_register_failure) {
+      handle[0] = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t{1000} + ++mock.registered_handles);
+      assert(mock.active.emplace(handle[0], context).second);
+      const auto* htp = static_cast<const QnnMemHtp_Descriptor_t*>(descriptor[0].customInfo);
+      mock.offsets.emplace(handle[0], htp->sharedBufferConfig.offset);
+    }
     return QNN_COMMON_ERROR_GENERAL;
   }
   for (uint32_t i = 0; i < count; ++i) {
     handle[i] = reinterpret_cast<Qnn_MemHandle_t>(uintptr_t{1000} + ++mock.registered_handles);
     assert(mock.active.emplace(handle[i], context).second);
+    const auto* htp = static_cast<const QnnMemHtp_Descriptor_t*>(descriptor[i].customInfo);
+    mock.offsets.emplace(handle[i], htp->sharedBufferConfig.offset);
   }
   return QNN_SUCCESS;
 }
 
 Qnn_ErrorHandle_t deregister_mock(const Qnn_MemHandle_t* handles, uint32_t count) {
-  assert(count == 1);
-  const auto found = mock.active.find(handles[0]);
-  assert(found != mock.active.end());  // catches double-free and unknown handles
-  assert(mock.freed_contexts.count(found->second) == 0);
-  mock.active.erase(found);
-  ++mock.deregister_calls;
-  return QNN_SUCCESS;
+  assert(count > 0 && count <= 256);
+  ++mock.deregister_api_calls;
+  bool failure = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto found = mock.active.find(handles[i]);
+    assert(found != mock.active.end());  // catches double-free and unknown handles
+    assert(mock.freed_contexts.count(found->second) == 0);
+    mock.active.erase(found);
+    assert(mock.offsets.erase(handles[i]) == 1);
+    ++mock.deregister_calls;
+    failure = failure || mock.deregister_calls == mock.fail_at_deregister;
+  }
+  return failure ? QNN_COMMON_ERROR_GENERAL : QNN_SUCCESS;
 }
 
 Qnn_ErrorHandle_t context_free_mock(Qnn_ContextHandle_t context, Qnn_ProfileHandle_t) {
@@ -399,6 +418,221 @@ void row_shape_schedule() {
   g_session = nullptr;
   g_sessions.clear();
 }
+
+void rolling_slots_contract(const std::string& variant) {
+  assert(!tqmem::slot_registration_rolling);
+  tqmem::slot_registration_rolling = true;
+  tqmem::batched = variant == "batched" || variant == "partial_batch" ||
+                   variant == "batch_release_failure";
+  g_config.qnn.graphExecute = graph_execute_mock;
+  std::vector<uint8_t> allocation(8192, 0);
+  alignas(8) uint8_t controls[128]{};
+  uint8_t workspace[64]{};
+  uint32_t packed_dims[] = {1, 1, 1, 64};
+  uint32_t norm_dims[] = {1, 1, 1, 1};
+  uint32_t hidden_dims[] = {1, 1, 1, 16};
+  std::vector<std::string> names;
+  for (const char* prefix : {"current_packed_k_h", "current_packed_v_h",
+                              "current_norm_k_h", "current_norm_v_h"}) {
+    for (uint32_t head = 0; head < 8; ++head) {
+      char name[64]{};
+      std::snprintf(name, sizeof(name), "%s%03u", prefix, head);
+      names.emplace_back(name);
+    }
+  }
+  auto session = std::make_unique<Session>();
+  session->rows = 1; session->slot_count = 4;
+  session->control.data = controls; session->control.bytes = sizeof(controls);
+  auto& kv = session->kv;
+  kv.allocation_base = allocation.data(); kv.allocation_bytes = allocation.size();
+  kv.max_tokens = 4; kv.num_layers = 1; kv.num_kv_heads = 8; kv.head_dim = 128;
+  kv.packed_k_offset = 256; kv.packed_v_offset = 2304;
+  kv.k_metadata_offset = 4352; kv.v_metadata_offset = 4416;
+  kv.packed_layer_stride = 2048; kv.packed_head_stride = 256; kv.packed_token_bytes = 64;
+  kv.metadata_layer_stride = 64; kv.metadata_head_stride = 8; kv.metadata_token_bytes = 2;
+  kv.sequence_metadata = allocation.data() + 4480;
+  session->shards.push_back(make_shard(1));
+  auto graph = make_layer(session->shards[0].get());
+  graph->graph = reinterpret_cast<Qnn_GraphHandle_t>(uintptr_t{6000});
+  graph->rolling_slots = true;
+  auto stable = tensor(hidden_dims);
+  register_tensor(graph.get(), &stable, workspace, sizeof(workspace), 0, sizeof(workspace));
+  const auto stable_handle = stable.v1.memHandle;
+  for (size_t i = 0; i < names.size(); ++i) {
+    auto output = tensor(i < 16 ? packed_dims : norm_dims,
+                         i < 16 ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_FLOAT_16);
+    output.v1.name = names[i].c_str();
+    if (i < 16) {
+      output.v1.quantizeParams = {QNN_DEFINITION_DEFINED,
+          QNN_QUANTIZATION_ENCODING_SCALE_OFFSET,
+          {.scaleOffsetEncoding = {.scale = 1.0f, .offset = 0}}};
+    }
+    graph->outputs.push_back(output);
+  }
+  // The eager template is immutable; only its per-position clone gets handles.
+  bind_rolling_slot(session.get(), graph.get(), 0, 0, false);
+  assert(graph->slot_outputs.empty() && graph->rolling_outputs.size() == 32);
+  for (const auto& output : graph->outputs) assert(output.v1.memHandle == nullptr);
+  assert(g_counters.slot_registrations == 32 && g_counters.slot_live_handles == 32);
+  assert(g_counters.slot_peak_handles == 32 && mock.active.size() == 33);
+  assert(g_counters.invocation_mem_registrations == 0);
+  session->layers.push_back(std::move(graph));
+  g_session = session.get();
+  g_sessions.emplace(1, std::move(session));
+  auto check_offsets = [&](uint32_t position) {
+    const auto& outputs = g_session->layers[0]->rolling_outputs;
+    const uint64_t planes[] = {256, 2304, 4352, 4416};
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      const uint64_t head_stride = i < 16 ? 256 : 8;
+      const uint64_t token_bytes = i < 16 ? 64 : 2;
+      const uint64_t expected = planes[i / 8] + (i % 8) * head_stride + position * token_bytes;
+      assert(mock.offsets.at(outputs[i].v1.memHandle) == expected);
+    }
+  };
+  check_offsets(0);
+  char error[1024]{};
+  assert(tq_decoder_layer_htp_execute(1, 0, 0, 1, error, sizeof(error)) == TQ_STATUS_OK);
+  assert(mock.graph_calls == 1 && g_counters.invocation_mem_registrations == 0);
+  uint32_t committed = 1;
+  std::memcpy(g_session->kv.sequence_metadata, &committed, sizeof(committed));
+  const auto pristine = allocation;
+  const bool registration_failure = variant == "scalar_failure" || variant == "partial_batch";
+  const bool release_failure = variant == "release_failure" || variant == "batch_release_failure";
+  if (registration_failure) {
+    mock.fail_at_register = mock.register_calls + (tqmem::batched ? 1U : 8U);
+    mock.partial_register_failure = variant == "partial_batch";
+  }
+  if (release_failure) mock.fail_at_deregister = mock.deregister_calls + 8;
+  if (variant == "graph_failure") mock.profile_failure = "graph";
+  const auto release_api_before = mock.deregister_api_calls;
+  auto status = tq_decoder_layer_htp_execute(1, 0, 1, 2, error, sizeof(error));
+  if (!registration_failure)
+    assert(mock.deregister_api_calls - release_api_before == (tqmem::batched ? 1U : 32U));
+  else if (variant == "partial_batch")
+    assert(mock.deregister_api_calls - release_api_before == 2); // prior slot + partial batch cleanup
+  const bool expected_failure = registration_failure || release_failure || variant == "graph_failure";
+  assert((status == TQ_STATUS_OK) == !expected_failure);
+  assert(allocation == pristine); // No host payload copy or metadata commit.
+  assert(mock.active.count(stable_handle) == 1);
+  if (registration_failure || release_failure) {
+    assert(mock.graph_calls == 1 && g_counters.slot_live_handles == 0);
+    assert(mock.active.size() == 1 && !g_session->layers[0]->rolling_slot_valid);
+  }
+  if (expected_failure) {
+    assert(g_session->next_layer == 0 && !g_session->layers[0]->output_valid);
+    const auto registrations = g_counters.slot_registrations;
+    mock.fail_at_register = 0; mock.fail_at_deregister = 0; mock.profile_failure.clear();
+    assert(tq_decoder_layer_htp_execute(1, 0, 1, 2, error, sizeof(error)) == TQ_STATUS_OK);
+    if (variant == "graph_failure") assert(g_counters.slot_registrations == registrations);
+  }
+  assert(g_counters.slot_live_handles == 32 && g_counters.slot_peak_handles == 32);
+  check_offsets(1);
+  assert(g_counters.slot_registrations - g_counters.slot_deregistrations == 32);
+  assert(g_counters.persistent_mem_registrations == g_counters.slot_registrations + 1);
+  assert(g_counters.invocation_mem_registrations == g_counters.slot_registrations - 32);
+  const auto before_reset = mock.registered_handles;
+  // Warmup reset can move backwards; current outputs must bind the old offset
+  // anew, rather than using deregistered handles from an eager slot list.
+  committed = 0;
+  std::memcpy(g_session->kv.sequence_metadata, &committed, sizeof(committed));
+  assert(tq_decoder_layer_htp_execute(1, 0, 0, 1, error, sizeof(error)) == TQ_STATUS_OK);
+  assert(mock.registered_handles == before_reset + 32);
+  check_offsets(0);
+  const auto before_invalid = mock.register_calls;
+  assert(tq_decoder_layer_htp_execute(1, 0, 4, 5, error, sizeof(error)) != TQ_STATUS_OK);
+  assert(mock.register_calls == before_invalid);
+  tq_decoder_layer_htp_reset_counters();
+  assert(g_counters.slot_live_handles == 32 && g_counters.slot_peak_handles == 32);
+  assert(g_counters.slot_registrations == 0 && g_counters.slot_deregistrations == 0);
+  g_session = nullptr;
+  g_sessions.clear();
+  assert(g_counters.slot_live_handles == 0 && g_counters.slot_deregistrations == 32);
+  assert(mock.active.empty() && mock.registered_handles == mock.deregister_calls);
+}
+
+void rolling_binding_policy() {
+  uint32_t identity = 0;
+  for (const bool rolling : {false, true}) {
+    tqmem::slot_registration_rolling = rolling;
+    for (const uint32_t rows : {1U, 128U}) {
+      tq_decoder_layer_htp_reset_counters();
+      std::vector<uint8_t> allocation(270656, 0);
+      const uint64_t hidden_bytes = uint64_t{rows} * 16 * 4;
+      const uint64_t query_bytes = uint64_t{rows} * 128 * 4;
+      std::vector<uint8_t> workspace(static_cast<size_t>(2 * hidden_bytes + 2 * query_bytes), 0);
+      alignas(8) uint8_t controls[128]{};
+      uint32_t hidden_dims[] = {1, 1, rows, 16};
+      uint32_t query_dims[] = {1, rows, 1, 128};
+      uint32_t scalar_dims[] = {1, 1, 1, 1};
+      uint32_t past_packed_dims[] = {1, 8, 256, 64};
+      uint32_t past_norm_dims[] = {1, 8, 256, 1};
+      uint32_t packed_dims[] = {1, 1, rows, 64};
+      uint32_t norm_dims[] = {1, 1, rows, 1};
+      Session session;
+      session.rows = rows; session.slot_count = rows == 1 ? 3U : 2U;
+      session.control.data = controls; session.control.bytes = sizeof(controls);
+      auto& kv = session.kv;
+      kv.allocation_base = allocation.data(); kv.allocation_bytes = allocation.size();
+      kv.max_tokens = 256; kv.num_layers = 1; kv.num_kv_heads = 8; kv.head_dim = 128;
+      kv.packed_k_offset = 256; kv.packed_v_offset = 131328;
+      kv.k_metadata_offset = 262400; kv.v_metadata_offset = 266496;
+      kv.packed_layer_stride = 131072; kv.packed_head_stride = 16384; kv.packed_token_bytes = 64;
+      kv.metadata_layer_stride = 4096; kv.metadata_head_stride = 512; kv.metadata_token_bytes = 2;
+      kv.sequence_metadata = allocation.data() + 270592;
+      auto& w = session.workspace;
+      w.allocation_base = workspace.data(); w.allocation_bytes = workspace.size();
+      w.rows = rows; w.hidden_size = 16; w.query_heads = 1; w.kv_heads = 8; w.head_dim = 128;
+      auto view = [&](uint64_t offset, uint64_t bytes) {
+        TqDecoderResidentTensor result{};
+        result.data = workspace.data() + offset; result.offset = offset; result.bytes = bytes;
+        result.element_count = bytes / 4; result.data_type = TQ_DECODER_TENSOR_FLOAT32;
+        return result;
+      };
+      w.hidden_a = view(0, hidden_bytes); w.hidden_b = view(hidden_bytes, hidden_bytes);
+      w.query = view(2 * hidden_bytes, query_bytes);
+      w.attention_context = view(2 * hidden_bytes + query_bytes, query_bytes);
+      session.shards.push_back(make_shard(++identity));
+      auto layer = make_layer(session.shards[0].get());
+      std::vector<std::string> names; names.reserve(64);
+      auto named = [&](const std::string& name, uint32_t* dims, Qnn_DataType_t type) {
+        names.push_back(name);
+        auto value = tensor(dims, type); value.v1.name = names.back().c_str();
+        if (type == QNN_DATATYPE_UFIXED_POINT_8)
+          value.v1.quantizeParams = {QNN_DEFINITION_DEFINED, QNN_QUANTIZATION_ENCODING_SCALE_OFFSET,
+              {.scaleOffsetEncoding = {.scale = 1.0f, .offset = 0}}};
+        return value;
+      };
+      layer->inputs.push_back(named("hidden_in", hidden_dims, QNN_DATATYPE_FLOAT_32));
+      for (const auto* name : {"position", "sequence_length"})
+        layer->inputs.push_back(named(name, scalar_dims, QNN_DATATYPE_INT_32));
+      for (const auto* name : {"past_packed_k", "past_packed_v"})
+        layer->inputs.push_back(named(name, past_packed_dims, QNN_DATATYPE_UFIXED_POINT_8));
+      for (const auto* name : {"past_norm_k", "past_norm_v"})
+        layer->inputs.push_back(named(name, past_norm_dims, QNN_DATATYPE_FLOAT_16));
+      layer->outputs.push_back(named("hidden_out", hidden_dims, QNN_DATATYPE_FLOAT_32));
+      for (const auto* name : {"query", "attention_context"})
+        layer->outputs.push_back(named(name, query_dims, QNN_DATATYPE_FLOAT_32));
+      for (uint32_t plane = 0; plane < 4; ++plane) {
+        const char* prefixes[] = {"current_packed_k_h", "current_packed_v_h",
+                                   "current_norm_k_h", "current_norm_v_h"};
+        for (uint32_t head = 0; head < 8; ++head) {
+          char name[64]{}; std::snprintf(name, sizeof(name), "%s%03u", prefixes[plane], head);
+          layer->outputs.push_back(named(name, plane < 2 ? packed_dims : norm_dims,
+              plane < 2 ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_FLOAT_16));
+        }
+      }
+      bind_io(&session, layer.get(), 0);
+      const bool expected_rolling = rolling && rows == 1;
+      assert(layer->rolling_slots == expected_rolling);
+      assert(layer->slot_outputs.size() == (expected_rolling ? 0U : session.slot_count));
+      assert(layer->rolling_slot_valid == expected_rolling);
+      assert(g_counters.persistent_mem_registrations ==
+          10 + 32 * (expected_rolling ? 1U : session.slot_count));
+      assert(g_counters.slot_live_handles == (expected_rolling ? 32U : 0U));
+    }
+  }
+  assert(g_counters.slot_live_handles == 0 && mock.active.empty());
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -423,6 +657,8 @@ int main(int argc, char** argv) {
   else if (selected == "batch_failure") batch_contract(true);
   else if (selected == "retention") retention_contract();
   else if (selected == "row_shapes") row_shape_schedule();
+  else if (selected == "rolling_binding_policy") rolling_binding_policy();
+  else if (selected.rfind("rolling_", 0) == 0) rolling_slots_contract(selected.substr(8));
   else if (selected == "normal_teardown") shared_teardown(false);
   else if (selected == "partial_prepare_failure") shared_teardown(true);
   else if (selected == "profile_environment") profiling_environment();

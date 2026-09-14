@@ -235,7 +235,7 @@ def test_tq4_profile_k_decode_bucket_includes_sign_and_norm_reconstruction() -> 
     source = (ROOT / "device/tq_decode_attention_fused_op.cpp").read_text()
     tq4 = source[source.index("tqDecodeAttentionTq4Impl(") :]
     apply_sign_and_norm = tq4.index(
-        "key[channel] *= k_signs_in[channel] * k_scale;"
+        "tq_reconstruction_scale(key, k_signs_in, k_scale, head_dim);"
     )
     close_k_decode_bucket = tq4.index("tq_add_ticks(&profile[2], stage_started);")
     qk_dot = tq4.index("tq_dot(q, key, head_dim)")

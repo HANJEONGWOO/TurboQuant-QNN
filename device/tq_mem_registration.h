@@ -1,5 +1,5 @@
-// Runtime-only, setup-time registration ablation. Logical bindings/layout do
-// not change; batching reduces QNN API calls, not registered byte coverage.
+// Runtime-only registration ablations. Logical bindings/layout do not change;
+// batching reduces QNN API calls, while rolling bounds live slot handles.
 #ifndef TQ_MEM_REGISTRATION_H_
 #define TQ_MEM_REGISTRATION_H_
 #include "QnnInterface.h"
@@ -11,6 +11,9 @@
 
 namespace tqmem {
 inline bool batched = false;
+// Experimental integrated-decoder M=1 policy. Eager remains the default;
+// rolling bounds live current-slot handles, not cumulative registration work.
+inline bool slot_registration_rolling = false;
 inline uint64_t batch_calls = 0, batch_handles = 0;
 struct Item {
   int fd; uint64_t total, offset;

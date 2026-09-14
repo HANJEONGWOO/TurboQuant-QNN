@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.validation.decoder_layer_profile import main, parse_profile
+from scripts.validation.decoder_layer_profile import main, node_category, parse_profile
 
 
 def event(event_id: int, parent: int | None, depth: int, event_type: int,
@@ -186,3 +186,40 @@ def test_cli_cannot_overwrite_hardlinked_input(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         main(["--runner-log", str(log), "--output", str(output)])
     assert log.read_text() == execution()
+
+
+@pytest.mark.parametrize("name,category", [
+    ("q_proj:OpId_31 (cycles)", "projection"),
+    ("q_proj_4d:OpId_42 (cycles)", "conversions_layout_io"),
+    ("gate_proj:OpId_59 (cycles)", "mlp"),
+    ("silu_multiply:OpId_68 (cycles)", "mlp"),
+    ("encode_attention:OpId_48 (cycles)", "encode_append_attention"),
+    ("q_rope:OpId_45 (cycles)", "other_glue"),
+    ("Input OpId_2 (cycles)", "conversions_layout_io"),
+    ("unknown_q_proj:OpId_31 (cycles)", "unknown"),
+    (None, "unknown"),
+])
+def test_node_categories_match_composer_names_not_substrings(name, category) -> None:
+    assert node_category(name)[1] == category
+
+
+def test_node_work_categories_preserve_units_and_alternate_scopes() -> None:
+    result = parse_profile(execution([
+        event(1, None, 0, 3003, 3, 9000),
+        event(2, 1, 1, 404, 3, 3000, "inclusive"),
+        event(3, 2, 2, 404, 3, 1000, "q_proj:OpId_31 (cycles)"),
+        event(4, 1, 1, 404, 3, 2000, "unmapped"),
+        event(5, None, 0, 6001, 3, 5000),
+        event(6, 5, 1, 404, 3, 750, "q_proj:OpId_31 (cycles)"),
+        event(7, None, 0, 3004, 1, 100),
+        event(8, 7, 1, 404, 1, 20, "q_proj:OpId_31 (us)"),
+        event(9, None, 0, 4001, 1, 10),
+    ]))["invocations"][0]
+    groups = result["node_work_groups"]
+    assert [(g["scope_category"], g["unit"], g["leaf_node_work_sum"]) for g in groups] == [
+        ("accelerator_cycles", 3, 3000), ("critical_path_cycles", 3, 750),
+        ("accelerator_including_wait", 1, 20)]
+    assert groups[0]["work_by_category"]["projection"] == 1000
+    assert groups[0]["work_by_category"]["unknown"] == 2000
+    assert groups[0]["work_share_by_category"]["projection"] == pytest.approx(1 / 3)
+    assert result["event_ids_by_category"]["deinit_host_rpc"] == [9]

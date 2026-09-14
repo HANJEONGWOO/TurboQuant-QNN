@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "base_commit": "385ac31344a44800ec06702f74fc7bfe1b591f20",
+  "model_scope": "Qwen/Qwen3-1.7B only; FP16 linears, TQ4-LM-WHT KV, CURRENT_PACKED",
+  "device": "S26 Ultra SM-S948N / SM8850",
+  "sdk": "QAIRT 2.48.0.260626; Hexagon tools 19.0.07",
+  "work_root": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV",
+  "timing_report": "benchmarks/qwen3-1.7b-kernel-optimization-20260911.json",
+  "timing_report_sha256": "899447fdd20b791edaacdb6c5b2e84b75c665f74d7da16c34c344d5e63ef5cf2",
+  "unchanged_context_grouping": {
+    "decoder_graphs_per_context": 4,
+    "retained_decode_contexts": 7,
+    "context_file_count": 16,
+    "stage_receipt_sha256": "7f4fd3e4ed8b7548d9385ebde7f6b20229f1d4efd8ca810004235e3d2f64a653",
+    "context_binaries_rebuilt": false,
+    "stage_verified_before_and_after_each_run": true
+  },
+  "validation": [
+    {
+      "timing_directory": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/control-128",
+      "timing_metrics_sha256": "1dd6d6937f0df8aad78e0c2708b5e04d004968a87965fb029d92291995ea3214",
+      "diagnostic": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/control-final-diag",
+        "metrics_sha256": "d28f07ba1ee2eae4998df5afa32634d082ddc1e270b4276d1c23189fde934aa7"
+      },
+      "gate_revalidated_post_run": true,
+      "gate_binding_in_original_timing_settings": false,
+      "diagnostic_logits_tokens_full_kv": "BYTE_EXACT",
+      "diagnostic_output_count": 3,
+      "timed_output_count": 128,
+      "runner_sha256": "782a30d12a96abdcb6a32971f6cb3c95a4aeb53ddcbf13aaf6a607f1b026e6ed",
+      "package_receipt_path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/package-control/op_package_build_receipt.json",
+      "package_receipt_sha256": "7451230ae894be20d97e12e59377884ef3ac3ad5a7045e489585cc91c7863ac4",
+      "initial_integrated_registrations": 114996,
+      "cumulative_integrated_registrations": 114996,
+      "rolling_slot_peak_handles": 0,
+      "thermal_launch_c": {
+        "AP": 29.6,
+        "BAT": 28.5,
+        "SKIN": 30.3
+      },
+      "thermal_native_process_max_c": {
+        "AP": 44.0,
+        "BAT": 33.7,
+        "SKIN": 37.0
+      },
+      "all_sampled_native_thermal_status_zero": true
+    },
+    {
+      "timing_directory": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/hvx-128",
+      "timing_metrics_sha256": "1dc5e2d88e519dd750375f269d3748a1f01bca89df827ae9a28500b5fd75451f",
+      "diagnostic": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/hvx-final-diag",
+        "metrics_sha256": "c147e98748087672843c01355e03ff375aa6bc94df3dddef364a14c1371403e0"
+      },
+      "gate_revalidated_post_run": true,
+      "gate_binding_in_original_timing_settings": true,
+      "diagnostic_logits_tokens_full_kv": "BYTE_EXACT",
+      "diagnostic_output_count": 3,
+      "timed_output_count": 128,
+      "runner_sha256": "782a30d12a96abdcb6a32971f6cb3c95a4aeb53ddcbf13aaf6a607f1b026e6ed",
+      "package_receipt_path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/package-hvx/op_package_build_receipt.json",
+      "package_receipt_sha256": "1447c201c6aeef1cec1c02b0b8debcb41b0061d02d6829da0d0205f819272a1e",
+      "initial_integrated_registrations": 114996,
+      "cumulative_integrated_registrations": 114996,
+      "rolling_slot_peak_handles": 0,
+      "thermal_launch_c": {
+        "AP": 31.4,
+        "BAT": 29.8,
+        "SKIN": 31.6
+      },
+      "thermal_native_process_max_c": {
+        "AP": 43.8,
+        "BAT": 34.6,
+        "SKIN": 37.3
+      },
+      "all_sampled_native_thermal_status_zero": true
+    },
+    {
+      "timing_directory": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/prefill-r8-128",
+      "timing_metrics_sha256": "4480bd7e0c9499989b224c1c985cb2423a5c9a768e3b02f2325b08b1653ae73f",
+      "diagnostic": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/prefill-r8-final-diag",
+        "metrics_sha256": "6d43ecf25ab0e47a4f308d5691b6752428fa2fb6860f48b432898b02e86f4d32"
+      },
+      "gate_revalidated_post_run": true,
+      "gate_binding_in_original_timing_settings": true,
+      "diagnostic_logits_tokens_full_kv": "BYTE_EXACT",
+      "diagnostic_output_count": 3,
+      "timed_output_count": 128,
+      "runner_sha256": "782a30d12a96abdcb6a32971f6cb3c95a4aeb53ddcbf13aaf6a607f1b026e6ed",
+      "package_receipt_path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/package-hvx-prefill-r8/op_package_build_receipt.json",
+      "package_receipt_sha256": "bebfdf3aa88e42a8a7f9687aaa1ac314eaf3de52d62a06fe2ce0e722f01bc484",
+      "initial_integrated_registrations": 114996,
+      "cumulative_integrated_registrations": 114996,
+      "rolling_slot_peak_handles": 0,
+      "thermal_launch_c": {
+        "AP": 32.5,
+        "BAT": 30.8,
+        "SKIN": 32.5
+      },
+      "thermal_native_process_max_c": {
+        "AP": 43.3,
+        "BAT": 35.1,
+        "SKIN": 37.5
+      },
+      "all_sampled_native_thermal_status_zero": true
+    },
+    {
+      "timing_directory": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/rolling-r8-128",
+      "timing_metrics_sha256": "5aae3424549dac9d010caefbe6ca3d66fa01dad4ff88f9833fabcc968b9bbdaa",
+      "diagnostic": {
+        "path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/rolling-r8-final-diag",
+        "metrics_sha256": "5fdc54799aeb862a2d22d28b4942a44d80c26e6cf3ad3508a3a5784c1e4171b4"
+      },
+      "gate_revalidated_post_run": true,
+      "gate_binding_in_original_timing_settings": true,
+      "diagnostic_logits_tokens_full_kv": "BYTE_EXACT",
+      "diagnostic_output_count": 3,
+      "timed_output_count": 128,
+      "runner_sha256": "782a30d12a96abdcb6a32971f6cb3c95a4aeb53ddcbf13aaf6a607f1b026e6ed",
+      "package_receipt_path": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/package-hvx-prefill-r8/op_package_build_receipt.json",
+      "package_receipt_sha256": "bebfdf3aa88e42a8a7f9687aaa1ac314eaf3de52d62a06fe2ce0e722f01bc484",
+      "initial_integrated_registrations": 2100,
+      "cumulative_integrated_registrations": 116788,
+      "rolling_slot_peak_handles": 896,
+      "thermal_launch_c": {
+        "AP": 32.9,
+        "BAT": 31.2,
+        "SKIN": 32.8
+      },
+      "thermal_native_process_max_c": {
+        "AP": 36.0,
+        "BAT": 31.6,
+        "SKIN": 33.6
+      },
+      "all_sampled_native_thermal_status_zero": true
+    }
+  ],
+  "all_128_output_tokens_and_full_kv_match": true,
+  "timed_kv_bytes": 30279680,
+  "timed_kv_sha256": "335b4b9211ab7782ec1b01937fba1283909f42679de199f427f36cddf198ce36",
+  "measured_graph_calls_per_case": 3840,
+  "host_tests": {
+    "command": "PYTHONPATH=.:src venv/bin/python -m pytest -q",
+    "passed": 1022,
+    "skipped": 8,
+    "subtests_passed": 69
+  },
+  "simulator_correctness_only": {
+    "compared_fp32_bit_patterns": 390660,
+    "mismatches": 0,
+    "performance_evidence": false
+  },
+  "stack_usage": {
+    "scope": "V81 compiler static TQ4 raw-function frame, excluding caller/QHPI frames",
+    "bytes_by_row_block": {
+      "4": 8320,
+      "8": 13440,
+      "16": 23680
+    },
+    "report_sha256": {
+      "block16.su": "9e6e510d86bc2d4f96d760358c7698557a6977ef757e61f924f7142323ceaaf8",
+      "block4.su": "367a75bc42eef8bb6474d1ef5aa1abcb815357907283b8626380ecfd3d814016",
+      "block8.su": "dee41ec59712ffbebd3f359dd6597778d42e8684533197d7a7081c693a67a85c"
+    },
+    "block16_device_validated": false
+  },
+  "source_sha256": {
+    "device/runtime/turboquant_full_model.cpp": "6ada8dba240f0fc7c3f3cf5d20ce7b8357172cdc1cd7b82aaf75caf284e338e5",
+    "device/tq_decode_attention_fused_op.cpp": "1f1f0403054097a2708499d11cc9b0bc611275fb7faf200bd7cda86ba604543b",
+    "device/tq_decoder_resident_op.cpp": "03022b547662ed0952b278b01882b2fab8419eb29061f6bb60149dc2d2b57f94",
+    "device/tq_decoder_layer_htp.cpp": "a4e7aa010a60c3bb0dc97064aae62f7b6d6c0b4c3cea7e56b7ab447ea6e742c7",
+    "device/tq_decoder_layer_api.h": "d1834fc9e369583eef3e0ee6ab26ecbad2f15189b60798794685a18f13a37f49",
+    "device/tq_mem_registration.h": "3cf6e2c721eae13645482aea5e3a300a026fa7a5f0ce3e4a94a0d3c95ceee657",
+    "scripts/runtime/htp_adapter.py": "95b697ffb01d41762a918c3fb9b1602e98a10ab6a89c80538f49debda44d237a",
+    "scripts/validation/decode_benchmark.py": "59aaf6400b3627e2dfad0db3f4828bca676bcaac1a0fb18ee4a1a0e36c3be037",
+    "scripts/validation/decode_report.py": "a219545d9805e8df029bd7114bdd837590fa3cd45c916953897fcdeb0766d754",
+    "src/turboquant_qnn/runtime/decode_metrics.py": "4c8a145e8da6a9126e0e158821b0f77f3ce12976e71a2c9a9a1c21986596a2df"
+  },
+  "source_manifests_unchanged": {
+    ".phase2_full_model/qwen3-1.7b-all-w16a16-chunk128-v81/manifest.json": "32f22aa58a5a912e34e75d998e1883972bee8e712c0786eb7be1c8b7c6485a24",
+    ".phase2_full_model/qwen3-4b-all-fp16-chunk128-v81/manifest.json": "b14ac0bbe9c9f24553d5e83f8b399f48374609ab0643a9d16987cbd567329284"
+  },
+  "defaults_changed": false,
+  "new_ppl_measurement": null,
+  "four_b_measurement_performed": false,
+  "device_files_deleted_this_work": false,
+  "device_available_kib_after_runs": 192560,
+  "commit_or_tag_created": false,
+  "limits": [
+    "One measured run per case, original launch thresholds; temperatures and DVFS not identical.",
+    "Prefill FAST and row8 are a combined arm; the small extra improvement is not independently established.",
+    "Rolling lowers initial/live handles, not cumulative registrations; registration/release remains inside TPOT.",
+    "Setup plus measured generation excludes warmup, reset, output writes and cleanup; not cold-start wall time.",
+    "Three-output logits and 128-output token/KV parity do not constitute a new WikiText PPL result.",
+    "No new FP16-KV, 4B, energy or DRAM-traffic claim; RSS is process-sampled, not total HTP/device memory.",
+    "1.7B Separate cross-plan limitation and old 4B results unchanged.",
+    "Control timing predates parity-field persistence; the final diagnostic binding is explicitly revalidated here without changing original settings."
+  ]
+}

@@ -260,6 +260,10 @@ These are **explicit experimental settings**, not changed defaults:
 | `--graph-retain-phase` | `decode` | `all` also selects prefill graphs, increasing memory pressure. |
 | `--mem-registration` | `individual` | `batched` groups setup-time current-output registrations; it does not change their number, offsets or registered bytes. |
 | `htp_adapter --prefill-kernel-mode` | `scalar` | `reuse` reuses RoPE sin/cos across heads and memoizes exact FP16-input SiLU values within a prefill invocation. |
+| `htp_adapter --attention-reconstruction-mode` | `scalar` | `hvx` vectorizes TQ4 nibble/LUT, inverse WHT and sign/norm reconstruction, preserving butterfly order and intermediate FP32 rounding. Existing QK/PV HVX math is unchanged. |
+| `htp_adapter --attention-row-block` | `4` | Experimental `8` increases bounded K/V reuse across prefill query rows. Values 1/4/8/16 are buildable; each nondefault needs numeric and device resource validation. |
+| `htp_adapter --prefill-fast` | Off | Requires `--prefill-kernel-mode reuse`; uses an exact SiLU sentinel memo and combines prefill residual production with its ordered RMS sum. M=1 arithmetic is unchanged. |
+| `--current-slot-registration` | `eager` | `rolling` retains one current-output slot per layer for integrated M=1 only. Past planes/workspace stay registered and prefill remains eager. Registration and deregistration occur inside token intervals. |
 
 QNN may evict requested retained graphs under memory/VA pressure. Persistent
 binary mapping is retained in both modes. The legacy log's
@@ -299,6 +303,71 @@ source/define changes are rejected. Gate each math/package change using
 all selected logits and the complete KV snapshot must be byte-identical.
 Add `--profile` only for a separate diagnostic; it cannot enter the timing table.
 
+The subsequent kernel/rolling experiment is **1.7B-only** at the user's request;
+do not apply its performance or quality conclusions to 4B. Context grouping
+remains four decoder graphs per context, with seven decode contexts retained.
+No model/context regeneration, KV layout change, input mutation, full-cache
+reconstruction, host staging, or CPU fallback is introduced.
+
+Build an op-package overlay without rebuilding model libraries or contexts:
+
+```bash
+PYTHONPATH=.:src venv/bin/python -m scripts.runtime.htp_adapter build-adapter \
+  --plan /path/to/stage-fused/full_model.plan --output-dir /path/to/new-package \
+  --package-only --prefill-kernel-mode reuse --prefill-fast \
+  --attention-reconstruction-mode hvx --attention-row-block 8
+```
+
+Packages containing the new attention source, including its disabled scalar
+control, need explicit `decode_benchmark --runtime-kernel-scope packed-reconstruction`.
+First run a three-output `--diagnostic-logits --warmup-runs 0 --reference EXISTING_DIAGNOSTIC`.
+For timed runs, pass `--kernel-parity-result THAT_DIAGNOSTIC`; the gate verifies
+native logs, complete tokens/logits/KV hashes, the original numeric reference,
+stage/package/runner identities and matching effective runtime policies.
+It does not accept eager parity as evidence for rolling execution. Source or
+compile-definition changes outside these named kernel files remain rejected.
+The row-block option does not reconstruct the full KV cache. For 128 prefill
+rows and eight KV heads, block 4 performs 33,792 individual K/V vector
+reconstructions, while block 8 performs 17,408 (two vectors per token pair).
+This is an analytic reconstruction-count reduction, not a claimed
+48.5% latency gain; per-query QK/softmax/PV work remains. Each output observes
+the same causal token order. Worst-case scalar row state (64 GQA groups) rises
+from 5 KiB to 10 KiB per slice, plus decoded vectors and other stack data.
+The V81 compiler reports TQ4 raw-function stack frames of 8,320 / 13,440 /
+23,680 bytes for blocks 4 / 8 / 16, excluding caller/QHPI frames. Block 16
+is not device-validated; the bounded block-8 experiment does not establish
+that every supported shape or larger block is safe on the DSP worker stack.
+
+**Rolling registration reduces live handles, not total registration work.**
+For the 1.7B 128-output schedule, eager prepares 114,996 integrated handles;
+rolling prepares 2,100, including 896 rolling current-slot handles. With a
+three-output warmup followed by 128 measured outputs, slot changes and the
+warmup reset result in 116,788 cumulative registrations, 114,688 of them during
+invocations. A peak/live count is not a cumulative count. Batched mode groups
+both registration and release of the 32 per-layer current-slot handles.
+Registration/release failures occur before the next graph execution, and
+same-position retry plus backward position resets preserve the logical commit
+contract. Eager keeps its original zero-invocation-registration guarantee.
+
+The SDK binds shared-buffer offsets at registration, not per graph execution;
+Qnn_TensorV2_t has no mutable memhandle offset. `APP_READWRITE` context tensors
+do not establish legal partial-output/in-place state semantics within this
+graph. Rolling therefore deliberately preserves the existing current-slot
+outputs instead of assuming unsupported whole-plane input/output aliasing.
+
+The [1.7B kernel/registration measurement](../benchmarks/qwen3-1.7b-kernel-optimization-20260911.md)
+keeps all context binaries and the four-graph grouping unchanged. Under the
+same original thermal launch thresholds, the scalar reconstruction control
+measures TTFT 22.514 s / TPOT 1.145 s, HVX alone 17.751 / 0.745 s, and
+HVX + prefill FAST + row8 with eager registration 17.349 / 0.730 s. The small
+extra prefill difference is not statistically established by one observation.
+Using that same FAST + row8 package with `--current-slot-registration rolling`
+cuts setup from 67.458 to 4.405 s, but increases TPOT to 0.821 s (TTFT 15.506 s).
+Choose eager for sustained generation, or rolling when the reduced initial
+setup matters more; this experiment does not justify claiming both are faster
+in every latency metric. All four three-output logits/KV gates and 128-output
+token/final-KV comparisons pass byte-exact. No new PPL or 4B result is implied.
+
 The measured workload is 128 prompt tokens, then 128 selected outputs: the
 first output comes from prefill and the remaining 127 require actual greedy
 M=1 feedback. EOS is deliberately ignored to keep work equal. Warmup executes
@@ -321,6 +390,85 @@ its own quality regression. No energy claim follows from these counters.
 data, checks identical workloads, launch thresholds, generated tokens and full
 KV hashes, and renders setup/TTFT/TPOT/memory/CPU/IO tables. Compare observations
 as single measurements, not statistically established rankings.
+
+### Decoder bottleneck diagnostics
+
+Keep ordinary speed runs separate from profiling. `decode_benchmark --profile`
+now accepts the normal warmed 128-output workload without dumping logits. It
+requires `--reference` to a matching **unprofiled** result and a hash-bound
+`--kernel-parity-result` from the separate three-output logits/KV gate. The
+profiled result is always `timing_eligible=false`; all generated tokens and the
+entire final KV must match the reference. The harness joins every QNN graph
+invocation, including warmup, to the native token/layer schedule and verifies
+that per-token integrated graph timers sum exactly.
+
+Use `scripts.validation.decoder_bottleneck_report` with `--baseline DIR`,
+`--profile DIR`, and fresh `--output-json` / `--output-markdown` paths. Optional
+`--diagnostic-baseline DIR --diagnostic-profile DIR` binds the full-logits gate.
+The analyzer reparses hash-verified raw files instead of trusting an edited
+summary. It separates projection, MLP (including SiLU/multiply), fused
+encode/attention, other norm/RoPE/residual work, conversion/layout/I/O, and
+unclassified nodes. Per-node cycles are **work shares, not latency shares**.
+QNN RPC/accelerator/resource events can overlap and are reported separately;
+unreported dispatch, copy, DRAM or eviction costs are not assigned a zero or
+estimated by subtracting host and DSP timers. LM head and final norm retain
+their existing host timers; detailed QNN coverage is the 28 decoder graphs.
+
+For finer fused-kernel attribution, build a **separate package** using
+`scripts.runtime.htp_adapter build-adapter --package-only --kernel-diagnostic`,
+keeping the measured baseline's `--prefill-kernel-mode`,
+`--attention-reconstruction-mode`, `--attention-row-block` and FAST option.
+Deploy it only with `decode_benchmark --profile --runtime-kernel-scope
+kernel-diagnostic`; pass the same immutable stage and original base-package
+receipt. This default-off side channel preserves tensor signatures, QHPI
+threading, arithmetic, context binaries, and CURRENT_PACKED ownership. Do not
+use the older package builder's `--profile`: that mode changes the output ABI.
+The current internal-stage parser is deliberately limited to Qwen3-1.7B,
+QH16/KVH8/D128, prefill128 + M=1, and row block4. It does not silently accept
+other geometry or reconstruct missing counters. The harness enables
+`TQ_KERNEL_DIAGNOSTIC_LOG=1` only for this package and requires complete timer
+records before accepting the result. Integrated decoder graphs borrow the
+append adapter's shared backend, whose normal ERROR-level callback discards
+messages. This opt-in selects a non-truncating stderr callback on that actual
+backend. Enabling a logger only on the separate linear runtime is insufficient.
+Normal runs retain the existing no-op callback, and the diagnostic callback
+requires `TQ_DECODER_LAYER_PROFILE=detailed`.
+
+Diagnostic `TQ_KERNEL_DIAG` records use the SDK's global 19.2 MHz qtimer and
+contain per-slice encode, K reconstruction, QK, softmax, V reconstruction, PV,
+and normalization counters. Their FastRPC/FARF transport is independent of
+QNN's log callback. The harness places an empty `turboquant_full_model.farf`
+only in the fresh overlay root, and collects marker-filtered Android logcat
+into a separate `kernel.log`; `profile.log` remains the original QNN stderr.
+It does not clear logcat or store unrelated application logs. Format v2 uses
+six short fragments per slice to accommodate relay buffer limits. Missing,
+duplicate, malformed or truncated fragments are rejected, not interpolated.
+Capture starts from a queried device timestamp (not the host clock), and its
+bounded shutdown, record count and raw-file hash are bound in
+`kernel_log_collection.json`. Only this diagnostic mode uses the SDK's
+semicolon-separated `ADSP_LIBRARY_PATH`, with unchanged directory order, to
+enable FARF discovery. The environment deviation is explicit in settings;
+ordinary runs keep their existing environment.
+Asynchronous record delivery is not execution order. The parser reconstructs
+complete records, validates slice groups and the AR/QNN schedule;
+the operation span is `max(end) - min(start)`, not summed slice durations.
+Stage sums describe aggregate slice elapsed work and must not be added to
+host graph time or interpreted as disjoint whole-operation latency. Empty
+timer-pair calibration is reported, never automatically subtracted. Both
+logging and timer reads can perturb execution: this package is diagnostic
+only and must pass its own numerical gate before a full profile run.
+
+Hardware status (2026-09-11): the warmed QNN-detailed 128-output profile and
+ordinary control completed with matching tokens/KV, and their separate
+three-output logits gate passed. The finer kernel side channel is still
+**experimental and hardware-blocked**: rawlog attempts produced no records;
+the FARF-v2 pilot also produced no records and stopped on context-from-binary
+error 5005, with preceding weight-buffer mapping/allocation errors 8003/1002.
+Neither missing records nor successful partial node execution is a passed
+internal-timing gate. The resource failure and missing transport have not been
+shown to share a root cause. No full 128-output kernel-timer run was accepted.
+See the [measured report](../benchmarks/qwen3-1.7b-decoder-bottleneck-20260911.md)
+for the completed QNN attribution and explicitly unresolved fields.
 
 For the separate 4B quality gate, `scripts/validation/runtime_quality_regression.py`
 reuses the immutable chunk128 Fused stage through a new isolated root. It verifies

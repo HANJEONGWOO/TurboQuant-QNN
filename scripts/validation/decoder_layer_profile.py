@@ -26,6 +26,7 @@ EVENT_TYPES = {
     3006: "yield_release", 3007: "yield_wait", 3008: "yield_restore",
     3009: "yield_count", 3010: "vtcm_acquire", 3011: "resource_power_up",
     3012: "accelerator_excluding_wait", 5001: "node_wait",
+    4001: "deinit_host_rpc", 4002: "deinit_htp_rpc", 4003: "deinit_accelerator",
     5002: "node_overlap", 5003: "node_wait_overlap", 5004: "node_resource_mask",
     5005: "critical_background_op", 5006: "wait_background_op",
     6001: "critical_path_cycles", 8001: "hvx_threads",
@@ -34,6 +35,66 @@ EXECUTE_FIELDS = {"layer", "position", "rows", "sequence_length", "level", "grap
 SUMMARY_FIELDS = {"layer", "position", "rows", "events", "collection_ns", "complete"}
 EVENT_FIELDS = {"layer", "position", "rows", "id", "parent", "depth", "type", "unit", "value", "identifier"}
 MAX_EVENTS = 16384
+WORK_CATEGORIES = ("projection", "mlp", "encode_append_attention", "other_glue",
+                   "conversions_layout_io", "unknown")
+NODE_CATEGORY = {
+    **dict.fromkeys(("q_proj", "k_proj", "v_proj", "o_proj"), "projection"),
+    **dict.fromkeys(("gate_proj", "up_proj", "down_proj", "silu_multiply"), "mlp"),
+    "encode_attention": "encode_append_attention",
+    **dict.fromkeys(("attention_norm_node", "q_rope", "k_rope", "residual_norm",
+                    "output_residual"), "other_glue"),
+    **dict.fromkeys(("v_cast", "context_cast", "attention_norm_2d", "q_proj_4d", "k_proj_4d",
+                    "v_proj_4d", "context_2d", "o_proj_4d", "mlp_norm_2d", "gate_proj_4d",
+                    "up_proj_4d", "gated_2d", "down_proj_4d"), "conversions_layout_io"),
+}
+
+
+def node_category(identifier: str | None) -> tuple[str | None, str]:
+    """Match graph-composer names, not broad substrings in backend-generated ops."""
+    if identifier is None:
+        return None, "unknown"
+    name = re.sub(r"(?::OpId_[0-9]+)? \((?:cycles|us|microseconds)\)$", "", identifier)
+    if re.fullmatch(r"(?:Input|Output) OpId_[0-9]+", name):
+        return name, "conversions_layout_io"
+    return name, NODE_CATEGORY.get(name, "unknown")
+
+
+def node_work_groups(events: list[dict]) -> list[dict]:
+    """Independent tree/unit groups; sums describe node work, never wall latency."""
+    by_id = {event["id"]: event for event in events}
+    nonleaf = set()
+    for event in events:
+        if event["type"] == 404:
+            parent = event["parent"]
+            while parent is not None:
+                nonleaf.add(parent)
+                parent = by_id[parent]["parent"]
+    groups = {}
+    for event in events:
+        if event["type"] != 404 or event["id"] in nonleaf or event["unit"] not in (1, 3):
+            continue
+        ancestor, scope = event, event
+        while ancestor["parent"] is not None:
+            ancestor = by_id[ancestor["parent"]]
+            scope = ancestor
+            if scope["type"] in (3003, 3004, 3012, 6001):
+                break
+        group = groups.setdefault((scope["id"], event["unit"]), {
+            "scope_event_id": scope["id"], "scope_category": scope["category"],
+            "scope_identifier": scope["identifier"],
+            "unit": event["unit"], "unit_name": event["unit_name"], "nodes": [],
+            "work_by_category": dict.fromkeys(WORK_CATEGORIES, 0)})
+        name, category = node_category(event["identifier"])
+        group["nodes"].append({"event_id": event["id"], "identifier": event["identifier"],
+                               "composer_node": name, "category": category, "value": event["value"]})
+        group["work_by_category"][category] += event["value"]
+    for group in groups.values():
+        total = sum(group["work_by_category"].values())
+        group["leaf_node_work_sum"] = total
+        group["work_share_by_category"] = {
+            key: value / total if total else None for key, value in group["work_by_category"].items()}
+        group["share_scope"] = "same-tree same-unit leaf-node work; not wall-time contribution"
+    return list(groups.values())
 
 
 def _uint(value: object, label: str, maximum: int = 2**64 - 1) -> int:
@@ -143,6 +204,7 @@ def _finish(invocation: dict, summary: dict) -> dict:
         "per_op_events_present": any(event["type"] == 404 for event in events),
         "per_op_cycle_leaves_present": bool(cycle_groups),
         "node_cycle_groups": cycle_groups,
+        "node_work_groups": node_work_groups(events),
     }
 
 

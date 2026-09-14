@@ -3850,6 +3850,13 @@ std::string format_u32_csv(const std::vector<uint32_t>& values) {
 RunnerOptions read_runner_options(const CliArgs& args) {
   RunnerOptions result;
   tqmem::batched = false;
+  tqmem::slot_registration_rolling = false;
+  if (args.count("current-slot-registration")) {
+    const auto& mode = args.at("current-slot-registration");
+    if (mode != "eager" && mode != "rolling")
+      fail("--current-slot-registration must be eager or rolling");
+    tqmem::slot_registration_rolling = mode == "rolling";
+  }
   if (args.count("mem-registration")) {
     const auto& mode = args.at("mem-registration");
     if (mode != "individual" && mode != "batched") fail("--mem-registration must be individual or batched");
@@ -4053,6 +4060,11 @@ RunnerOptions read_runner_options(const CliArgs& args) {
     fail("--decoder-backend htp requires HTP append, HTP attention and "
          "--kv-store rpcmem");
   }
+  if (tqmem::slot_registration_rolling &&
+      (!result.decode_benchmark || result.decoder_backend != "htp" ||
+       (result.decoder_execution_plan != "decoder-layer-separate-encode-attention" &&
+        result.decoder_execution_plan != "decoder-layer-fused-encode-attention")))
+    fail("rolling current-slot registration requires integrated HTP M=1 decode benchmark");
   if (result.attention_backend != "htp" &&
       !result.attention_shadow_sequences.empty()) {
     fail("--attention-shadow-sequences requires --attention-backend htp");
@@ -5824,12 +5836,16 @@ class FullModelRunner {
               << " diagnostic_logits=" << options_.benchmark_logits
               << " plan=" << options_.decoder_execution_plan << " layers=" << config_.layers
               << " hidden_size=" << config_.hidden_size << " vocab_size=" << config_.vocab_size
+              << " kv_heads=" << config_.kv_heads
+              << " current_slot_registration=" << (tqmem::slot_registration_rolling ? "rolling" : "eager")
               << " capacity=" << cache->capacity() << " eos_ids=151643,151645"
               << " setup_ns=" << elapsed_ns(main_started_, PerformanceClock::now(), "AR setup")
               << " clock=steady_clock scope=token_ids_ready_to_token_selection pid=" << getpid() << '\n';
     const std::vector<int32_t> prompt(input_ids_.begin(),
         input_ids_.begin() + static_cast<std::ptrdiff_t>(config_.prefill_tokens));
     uint64_t steps = 0;
+    uint64_t expected_slot_rebindings = 0;
+    size_t last_registered_position = config_.prefill_tokens;
     for (size_t iteration = 0; iteration < options_.warmup_runs + options_.measurement_runs; ++iteration) {
       const bool warm = iteration < options_.warmup_runs;
       const size_t count = warm ? warm_tokens : requested;
@@ -5912,6 +5928,13 @@ class FullModelRunner {
                 << " committed_tokens=" << committed << " generation=" << tq_kv_header(buffer)->generation
                 << " context_reprepare=0 kv_reset=1 pid=" << getpid() << '\n';
       steps += records.size();
+      if (tqmem::slot_registration_rolling) {
+        for (size_t token = 1; token < records.size(); ++token) {
+          if (records[token].position != last_registered_position)
+            expected_slot_rebindings += config_.layers * config_.kv_heads * 4;
+          last_registered_position = records[token].position;
+        }
+      }
     }
     TqDecoderResidentCounters counters{};
     tq_decoder_resident_htp_counters(&counters);
@@ -5927,9 +5950,17 @@ class FullModelRunner {
     TqDecoderLayerCounters integrated{};
     tq_decoder_layer_htp_counters(&integrated);
     const uint64_t expected_integrated = decoder_layer_mode() ? steps * config_.layers : 0;
-    if (integrated.graph_executes != expected_integrated || integrated.invocation_mem_registrations ||
+    if (integrated.graph_executes != expected_integrated ||
+        integrated.invocation_mem_registrations != expected_slot_rebindings ||
         integrated.host_intermediate_copies || integrated.rejected_calls)
       fail("AR integrated adapter counters mismatch");
+    if (tqmem::slot_registration_rolling) {
+      const uint64_t live = config_.layers * config_.kv_heads * 4;
+      if (integrated.slot_live_handles != live || integrated.slot_peak_handles != live ||
+          integrated.slot_registrations != live + expected_slot_rebindings ||
+          integrated.slot_deregistrations != expected_slot_rebindings)
+        fail("AR rolling slot registration counters mismatch");
+    }
     uint64_t append_calls=0, append_executes=0, append_copies=0, append_bytes=0;
     uint64_t append_staging=0, append_persistent=0, append_transient=0, append_rejected=0;
     tq_kv_append_htp_counters(&append_calls, &append_executes, &append_copies, &append_bytes,
@@ -5958,7 +5989,14 @@ class FullModelRunner {
               << " append_input_copy_bytes=" << append_bytes
               << " attention_input_copy_bytes=" << attention_bytes
               << " attention_output_copy_bytes=" << output_bytes
-              << " invocation_registrations=0 intermediate_copies=0 staging_copies=0"
+              << " invocation_registrations=" << integrated.invocation_mem_registrations
+              << " slot_live_handles=" << integrated.slot_live_handles
+              << " slot_peak_handles=" << integrated.slot_peak_handles
+              << " slot_registrations=" << integrated.slot_registrations
+              << " slot_deregistrations=" << integrated.slot_deregistrations
+              << " slot_registration_ns=" << integrated.slot_registration_ns
+              << " slot_deregistration_ns=" << integrated.slot_deregistration_ns
+              << " intermediate_copies=0 staging_copies=0"
               << " pid=" << getpid() << '\n';
     std::cout << "AR_OK steps=" << steps << " htp_append_calls=" << kv_append_stats_.htp_append_calls
               << " htp_attention_calls=" << kv_append_stats_.htp_attention_calls
@@ -5966,7 +6004,8 @@ class FullModelRunner {
               << " timing_file_writes=0 timing_logits_hashes=0 pid=" << getpid() << '\n';
     std::cout << "MEM_REGISTRATION mode=" << (tqmem::batched ? "batched" : "individual")
               << " batch_calls=" << tqmem::batch_calls << " batch_handles=" << tqmem::batch_handles
-              << " scope=prepare_current_output_slots pid=" << getpid() << '\n';
+              << " scope=" << (tqmem::slot_registration_rolling ? "prepare_and_rolling_current_output_slots" : "prepare_current_output_slots")
+              << " pid=" << getpid() << '\n';
     std::cout << "FULL_MODEL_OK pid=" << getpid() << '\n';
   }
 #endif
@@ -7596,6 +7635,7 @@ int main(int argc, char** argv) {
         "warmup-generated-tokens", "measurement-runs",
         "graph-residency", "graph-retain-count", "graph-retain-contexts", "graph-retain-phase",
         "mem-registration",
+        "current-slot-registration",
         "plan",          "backend",      "system",       "kv-mode",
         "token-mode",    "decode-steps", "chunk-size",   "chunk-limit",
         "input-ids",     "output-dir",

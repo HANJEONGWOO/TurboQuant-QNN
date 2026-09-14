@@ -1,0 +1,1500 @@
+{
+  "schema_version": 1,
+  "report_id": "qwen3-1.7b-decoder-bottleneck-20260911",
+  "date": "2026-09-11",
+  "status": "QNN_DIAGNOSTIC_COMPLETE_INTERNAL_HARDWARE_DIAGNOSTIC_BLOCKED",
+  "scope": "One unprofiled reference and one QNN-detailed diagnostic, not an optimization performance comparison",
+  "model": {
+    "head_dim": 128,
+    "hidden_size": 2048,
+    "id": "Qwen/Qwen3-1.7B",
+    "intermediate_size": 6144,
+    "num_attention_heads": 16,
+    "num_hidden_layers": 28,
+    "num_key_value_heads": 8,
+    "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 1000000.0,
+    "source_dtype": "BFLOAT16",
+    "tie_word_embeddings": true,
+    "vocab_size": 151936
+  },
+  "device": {
+    "product_model": "SM-S948N",
+    "soc_model": "SM8850"
+  },
+  "sdk_version": "2.48.0.260626",
+  "workload": {
+    "generated_tokens": 128,
+    "warmup_runs": 1,
+    "warmup_generated_tokens": 3,
+    "measurement_runs": 1,
+    "diagnostic_logits": false,
+    "profile": false,
+    "max_ap": 35.0,
+    "max_battery": 32.5,
+    "max_skin": 34.0,
+    "runner_args": [
+      "--graph-residency",
+      "retained",
+      "--graph-retain-count",
+      "4",
+      "--graph-retain-contexts",
+      "7",
+      "--graph-retain-phase",
+      "decode",
+      "--mem-registration",
+      "batched",
+      "--current-slot-registration",
+      "eager"
+    ]
+  },
+  "execution_plan": "decoder-layer-fused-encode-attention",
+  "numeric_format": "fp16",
+  "kv_policy": "tq4-lm-wht",
+  "contract": "current_packed",
+  "capacity": 1024,
+  "serialized_context_binary_count": 16,
+  "graph_schedule": {
+    "per_output": 30,
+    "integrated_per_output": 28,
+    "lm_head_per_output": 1,
+    "final_norm_per_output": 1,
+    "measured_prefill_outputs": 1,
+    "measured_decode_outputs": 127,
+    "measured_graph_calls": 3840,
+    "measured_integrated_calls": 3584,
+    "warmup_graph_calls": 90
+  },
+  "provenance": {
+    "external_full_report": {
+      "path": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/report-qnn.json",
+      "sha256": "ed92068c6d0557027bef457bff64b38adb4af8b780af89ca3f58c0dd969f1a7f",
+      "bytes": 149226105,
+      "stored_in_repository": false
+    },
+    "cases": {
+      "baseline": {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/unprofiled-128",
+        "metrics_sha256": "ffcfcef57b39b31e9e4470ceed0f269ed294e411518144a2b16edab0ff2654e1",
+        "raw_evidence_sha256": {
+          "ar_000_tokens.i32": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+          "ar_001_kv.bin": "335b4b9211ab7782ec1b01937fba1283909f42679de199f427f36cddf198ce36",
+          "ar_001_tokens.i32": "537a9713f847f451e8af6c83985f727992e9f7c07c94e0db1dfc67ccbde4bfc6",
+          "native.log": "1eae6babde54789cc3fd1ce6ea83e20974056cc6f9da69e523aa4c257a0d2c08",
+          "profile.log": "cd9c03676af8a8d00e245f389a73a2c8ef060d92bfe929783bf538146270e4cb",
+          "session.jsonl": "3c89174c38be540c8403f827e8422fb291b80fac4125ac2de233b22de319dcc6",
+          "settings.json": "3ef28f956f8a2620852403c4675d8886f57d63495cb02c96ca80e224e79d6575",
+          "thermal.jsonl": "06ab4dc721ea4759caebbb47a13ce9bef531f00f2c5cc4bd297b3dd504cc2cdb"
+        }
+      },
+      "qnn_profile": {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/qnn-128",
+        "metrics_sha256": "bd16574e9e179a3be9ac4cb9107d8e84db6edb258162a4ff41e9a9518b75051e",
+        "raw_evidence_sha256": {
+          "ar_000_tokens.i32": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+          "ar_001_kv.bin": "335b4b9211ab7782ec1b01937fba1283909f42679de199f427f36cddf198ce36",
+          "ar_001_tokens.i32": "537a9713f847f451e8af6c83985f727992e9f7c07c94e0db1dfc67ccbde4bfc6",
+          "native.log": "29a7c601e47bb25b188e276cfd7010f72ce874e8883b4db1cce8673df4fd42b9",
+          "profile.json": "a0ae0b19835c1e4895909900df0438d623522b787cd637a41fd132ce947464e8",
+          "profile.log": "101268d485dd3255b928b9938d6b1c23e63ffb4d532a74265f763072061b7d33",
+          "session.jsonl": "e1a28bac6f90d3ed4712e272c498149896006437878f407948f4ffa39cdfdecd",
+          "settings.json": "80a74b16deb0fbb1e233a76fb25c3fba8f10a1d201dd4755c509ff552604c436",
+          "thermal.jsonl": "04d9613b14929481c4008b64f6ed9845132cc08980fcd68b970e5ed397d87ad2"
+        }
+      },
+      "logits_baseline": {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/kernel-optimization-20260911.2qnQzV/hvx-final-diag",
+        "metrics_sha256": "c147e98748087672843c01355e03ff375aa6bc94df3dddef364a14c1371403e0",
+        "raw_evidence_sha256": {
+          "ar_000_kv.bin": "91a2f7fa9bde07040b91a5f84c818d527247536ab59432f01d505cdd1ca8c9b9",
+          "ar_000_tokens.i32": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+          "ar_000_token_000_logits.f32": "8bad0505e7742cb2cc65bb99d9da6ee7662f4d044ee22da743e6cb5583c22286",
+          "ar_000_token_001_logits.f32": "36a29e790bec1ba4a8d7ad03fa6fc5488f2d3072c56eb1c1613da9aaf6a2b243",
+          "ar_000_token_002_logits.f32": "ceaf9183d1a7cae906cc7d0795019aff617a3e98a2f99f0864956481b68d1e2f",
+          "native.log": "7b1f7cba0e600927b6201ec3742009a6c8a99dd4729671231717789e37f466bd",
+          "profile.log": "b2b6776465c121a64c056ad8485d72589e533d25a98c48507de4911dd3dbdca7",
+          "session.jsonl": "ffb7945afb4e467f8196d075ce2dc7db7a9da0e50a50022ea025e3109de6cb87",
+          "settings.json": "dbb15fa003cf267c4fa749797b988cee4c2cbf2e4442d89a69946d62d60f6c16",
+          "thermal.jsonl": "191651124931355829664f505cf780d4aaaa7e148ae81b5930f8d472750f2fba"
+        }
+      },
+      "logits_profile": {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/qnn-diag-v2",
+        "metrics_sha256": "2055e501e3c0b385c03d8e38b5c3e0b8dc5a3b2cd084a46855bf44b5cd057cec",
+        "raw_evidence_sha256": {
+          "ar_000_kv.bin": "91a2f7fa9bde07040b91a5f84c818d527247536ab59432f01d505cdd1ca8c9b9",
+          "ar_000_tokens.i32": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+          "ar_000_token_000_logits.f32": "8bad0505e7742cb2cc65bb99d9da6ee7662f4d044ee22da743e6cb5583c22286",
+          "ar_000_token_001_logits.f32": "36a29e790bec1ba4a8d7ad03fa6fc5488f2d3072c56eb1c1613da9aaf6a2b243",
+          "ar_000_token_002_logits.f32": "ceaf9183d1a7cae906cc7d0795019aff617a3e98a2f99f0864956481b68d1e2f",
+          "native.log": "1f7c85ee875c6dc4adf00df28d45941647f89df2c9cb97e07d1e14c8bfcf3e97",
+          "profile.json": "bdd645045bf273883301ad913a446d482703c9e82143194e8dc20699d332e999",
+          "profile.log": "dbbf72dfa311fd0b7307db3f0a72909a9df0f2e42d454c1df2a8f0ff39f62545",
+          "session.jsonl": "b12ab32c9940703ca6eb3aa59d631cc3011e8724ccc6a1b7a050c3fd36012287",
+          "settings.json": "d5584809243f2d24a9715cb9b6ed010857a21520d90f319a8005d935151f8b4d",
+          "thermal.jsonl": "2fbd5e24876b55c9bf975498821f92ab185a1f8a9a8e6a213daf40554d0b3e64"
+        }
+      }
+    },
+    "native_runner_sha256": "782a30d12a96abdcb6a32971f6cb3c95a4aeb53ddcbf13aaf6a607f1b026e6ed",
+    "native_sources_sha256": {
+      "device/runtime/turboquant_full_model.cpp": "6ada8dba240f0fc7c3f3cf5d20ce7b8357172cdc1cd7b82aaf75caf284e338e5",
+      "device/runtime/benchmark_metrics.h": "1e4e1db3e7643525245238c77d374fa761a16af59cd0bf1ee98ec0aeb8cb0de9",
+      "device/tq_graph_residency.h": "4540679ab748b338863b465966a1125680a5fa671061355a9f32b30c91e26ed8",
+      "device/tq_mem_registration.h": "3cf6e2c721eae13645482aea5e3a300a026fa7a5f0ce3e4a94a0d3c95ceee657",
+      "device/tq_kv_append_htp.cpp": "1b9f39c68edcc82ca4da33ff22ef55a2e61c1d5916da02bd4d17522a440e9e51",
+      "device/tq_kv_append_slots_api.h": "3c08a27e78b481b4989f357629237f926ab6ea80ecf73cfb7ad42cdcaa6ba723",
+      "device/tq_decode_attention_htp.cpp": "2c70a0bc5cc81cecf5b5d3c895070c38dfcfcfff59330d2a6de3eed1ea9c01b8",
+      "device/tq_encode_append_attention_slots.h": "e99ccc39fd7d0d5fee6bd874a4c7d75acdcdeb9e5a72049dd45d3e87a2b552ea",
+      "device/tq_decoder_resident_htp.cpp": "3b7f09ff6c446fa24e51d7b0a17b2bd5793989b89e831c65dd69b1399b00a451",
+      "device/tq_decoder_resident_api.h": "de794ed2c043909d743f0f2c58f706310b221d20c51e86ee0a77a07fd461c5ba",
+      "device/tq_decoder_layer_htp.cpp": "a4e7aa010a60c3bb0dc97064aae62f7b6d6c0b4c3cea7e56b7ab447ea6e742c7",
+      "device/tq_decoder_layer_api.h": "d1834fc9e369583eef3e0ee6ab26ecbad2f15189b60798794685a18f13a37f49",
+      "device/turboquant_custom_op_api.h": "c3e4300a5fbad5b87f973554da99fe29f8c658063dc2080d3b1c4c3c707ed1c1"
+    },
+    "package_receipt_sha256": "1447c201c6aeef1cec1c02b0b8debcb41b0061d02d6829da0d0205f819272a1e",
+    "package_receipt": {
+      "artifact_sha256": {
+        "libOpPkgExample_arm.so": "cde5bd499272d9fe82c75fb7c6bc5bb961e13bc9c2ec18dac402329bebd22f3b",
+        "libOpPkgExample_v81skel.so": "fec19f41f721b02f715785bcdc90d8fc64b928023029ee1b6b5e39b63db313f8"
+      },
+      "attention_reconstruction_mode": "hvx",
+      "compile_definitions": {
+        "TQ_ATTN_HVX_RECON": 1,
+        "TQ_EA_DDR_ONLY": 1,
+        "TQ_PREFILL_FAST": 0,
+        "TQ_PREFILL_REUSE": 1,
+        "TQ_USE_TENSOR_PROPERTIES": 1
+      },
+      "decoder_attention_memory": "ddr",
+      "prefill_fast": false,
+      "prefill_kernel_mode": "reuse",
+      "profile_instrumented": false,
+      "schema_version": 1,
+      "source_sha256": {
+        "ExampleOpPackageInterface.cpp": "9ab2cfebd81cb3af02a623baa97e9a304f56345a4d77b4171d854b7e94d39b0a",
+        "ExampleOpPackageMaxPool.cpp": "cb1d2e8e8234cbf63b95bab68a5550f1f91cb78b84f6eb40cdb9686f216ffeb6",
+        "ExampleOpPackageRelu.cpp": "946445c707aacecb985d271cfba32ba044ac3edd0856596f55d65275e98ef6a2",
+        "ExampleOpPackageReluFp16.cpp": "68670ef091273964520bc55fe8750d0205f598d4bf7c7dfeab5e22b51231552a",
+        "ExampleOpPackageSoftmax.cpp": "ce3b6dfcc970855b7a079319005590a623258eec3b84df5a3d5283ecbfa34e19",
+        "qhpi_example_utils.h": "202213e32215ec114d4337a6846b83c3730ce0bab9ee920b8dbc8fbcfe3aeeb3",
+        "tq_decode_attention_fused_op.cpp": "4a11544cfeca41b22bb2c3999bc6bff1f4fe7aa6963d4e1e971a68ebadbeecad",
+        "tq_decoder_resident_op.cpp": "d4d0a249ea707887fe7a4b28a52eb3aefd60e08091fac8076308e2042913c1ae",
+        "tq_encode_append_attention_fused_op.cpp": "c4b2d7c9c6cec74000ada4dca68208366ec15e5279e1b5dbc6d362d6b40bbaea",
+        "tq_encode_append_attention_state_op.cpp": "d084bef2c1519aca4e4c20502a28d795f4c9bf34ea421a4c94a3dfec891faa1d",
+        "tq_kv_append_fp16_op.cpp": "a1a29c6334fb7d2c1a7e6c66bd486c759cad7edbfbba2744290e3858ffb155bf",
+        "tq_kv_append_tq4_op.cpp": "b674bf3b5ce0a1289bac833f247be042281e13db80044c77f4e55df58a49ff76",
+        "tq_kv_encode_append_allhead_op.cpp": "e3b69b67039b9bbe10ee7eb45e146e57cf00b6c7b91acb5a715f8f0597596ea5",
+        "tq_tq4_raw_kernels.h": "94b288087f48b84b3316a041e6c2b7cfaa7e40f638c0a33d7c3addbd619feee7"
+      }
+    },
+    "stage_receipt_sha256": "7f4fd3e4ed8b7548d9385ebde7f6b20229f1d4efd8ca810004235e3d2f64a653",
+    "source_manifest_sha256": "32f22aa58a5a912e34e75d998e1883972bee8e712c0786eb7be1c8b7c6485a24",
+    "context_binary_inventory": {
+      "decode_contexts/decode_07.SM8850.bin": {
+        "sha256": "945961ca84cf3f08c597f38a5d6e2c6904c261825433133040a89fb75ab30840",
+        "bytes": 623317616
+      },
+      "kv_attention/decoder_layer/decoder_layers_s000_r1.SM8850.bin": {
+        "sha256": "cc4976120e23ace75d56fcf6873ecd1638052772953f91339198e8fc0c564e0d",
+        "bytes": 403408896
+      },
+      "kv_attention/decoder_layer/decoder_layers_s000_r128.SM8850.bin": {
+        "sha256": "378e0431612847a6b73560d3306dda1f14e05a4dedebf53f932d6699298c310a",
+        "bytes": 403425280
+      },
+      "kv_attention/decoder_layer/decoder_layers_s001_r1.SM8850.bin": {
+        "sha256": "e8ef0e6e901721c1f1dbe5f6bd5520cdd2bc7946b9a310440d438f2abc41b7d8",
+        "bytes": 403408896
+      },
+      "kv_attention/decoder_layer/decoder_layers_s001_r128.SM8850.bin": {
+        "sha256": "1d00161030c0f179d4c8a72b5c89d0ffa24811fca1dc13772d95b026beea0f7c",
+        "bytes": 403425280
+      },
+      "kv_attention/decoder_layer/decoder_layers_s002_r1.SM8850.bin": {
+        "sha256": "8a4b60d9ba0a39bf78fec2bebfba34be8ac42fae1f17c4fa20f3711416ba4b41",
+        "bytes": 403408896
+      },
+      "kv_attention/decoder_layer/decoder_layers_s002_r128.SM8850.bin": {
+        "sha256": "ea4c3f87c220186d63649c4968f406c87badbb94e587c385505bcfa00d7e7905",
+        "bytes": 403425280
+      },
+      "kv_attention/decoder_layer/decoder_layers_s003_r1.SM8850.bin": {
+        "sha256": "59edde6fec9b806ff4dc652f4080d5999d0f3e2a2941624e174aa8cf90a03c21",
+        "bytes": 403408896
+      },
+      "kv_attention/decoder_layer/decoder_layers_s003_r128.SM8850.bin": {
+        "sha256": "f0914fda876733045b5bb187750e08b67e8c35859913602f0c2192efab2b3d65",
+        "bytes": 403425280
+      },
+      "kv_attention/decoder_layer/decoder_layers_s004_r1.SM8850.bin": {
+        "sha256": "e7b533def6ad656b6fe11ccc44be1c015332799edf989723510df07bf1c83e5a",
+        "bytes": 403408896
+      },
+      "kv_attention/decoder_layer/decoder_layers_s004_r128.SM8850.bin": {
+        "sha256": "f5a172dd1a0cc5a1ec19b69acecb6768d3000033cc38d9994e2367acd1990b1f",
+        "bytes": 403425280
+      },
+      "kv_attention/decoder_layer/decoder_layers_s005_r1.SM8850.bin": {
+        "sha256": "bb4eade678b35da215a217bd774aad239ccd2d9ea101842b3661ea7908256d71",
+        "bytes": 403408896
+      },
+      "kv_attention/decoder_layer/decoder_layers_s005_r128.SM8850.bin": {
+        "sha256": "0b9ca2001313605c15e7cf95f4302f782b1ffef3c38fc1450436f7a9bf0aff07",
+        "bytes": 403425280
+      },
+      "kv_attention/decoder_layer/decoder_layers_s006_r1.SM8850.bin": {
+        "sha256": "fe00dea926c3e4ab00d2ef8cca6e830f7ffe0926cba1041f273f0ea12ae570a5",
+        "bytes": 403408896
+      },
+      "kv_attention/decoder_layer/decoder_layers_s006_r128.SM8850.bin": {
+        "sha256": "c6789164739d817822ef5f4a5efcb1665a03fe3b078ff4fecb71872b997a3f46",
+        "bytes": 403425280
+      },
+      "prefill_contexts/prefill_07.SM8850.bin": {
+        "sha256": "f52a2e6ab6476be3f319fae7f779e46058ae686ba97f0b1d588695a9a1690e4d",
+        "bytes": 623846000
+      }
+    },
+    "prompt_inventory": {
+      "input_ids.i32": {
+        "sha256": "b1af16fd91c27adfca1c06649fb460219caee55b9475195ff91e318cfb06e778",
+        "bytes": 4096
+      }
+    },
+    "analyzer_sha256": "af2d903ff1bc1a1515096c8c4ff03e7b87c5e8071223d7ab21659613a3190f4a",
+    "profile_parser_sha256": "c9cbb3d7c68fc56a37bcbdb50f356f6e82c1d83a585316e553500d222fbb0ac4",
+    "sdk_semantics": {
+      "documentation": {
+        "path": "/home/hjw/qairt/2.48.0.260626/docs/QAIRT-Docs/QNN/general/htp/htp_backend.html",
+        "sha256": "d333b8b2521f2b8c174a5010fe9d58233a8cc34b3c6ecb41eacd148fe1964add",
+        "detailed_cycles_section_lines": [
+          2818,
+          2830
+        ],
+        "retention_section_lines": [
+          4805,
+          4930
+        ]
+      },
+      "profile_header": {
+        "path": "/home/hjw/qairt/2.48.0.260626/include/QNN/HTP/QnnHtpProfile.h",
+        "sha256": "f0da1af97e7b67c6e685d03843541517639a4c8413907daa76c2c8146a5452e3"
+      }
+    }
+  },
+  "numerical_gates": {
+    "same_model_prompt_contexts_native_package": true,
+    "generated_128_tokens_and_full_kv": "ALL_GENERATED_TOKENS_AND_FULL_KV_BYTE_EXACT",
+    "three_output_all_logits_tokens_full_kv": "ALL_LOGITS_TOKENS_AND_FULL_KV_BYTE_EXACT",
+    "measured_tokens_sha256": "537a9713f847f451e8af6c83985f727992e9f7c07c94e0db1dfc67ccbde4bfc6",
+    "measured_full_kv_sha256": "335b4b9211ab7782ec1b01937fba1283909f42679de199f427f36cddf198ce36",
+    "full_kv_bytes": 30279680,
+    "diagnostic_logits_sha256": [
+      "8bad0505e7742cb2cc65bb99d9da6ee7662f4d044ee22da743e6cb5583c22286",
+      "36a29e790bec1ba4a8d7ad03fa6fc5488f2d3072c56eb1c1613da9aaf6a2b243",
+      "ceaf9183d1a7cae906cc7d0795019aff617a3e98a2f99f0864956481b68d1e2f"
+    ],
+    "wikitext_ppl": "NOT_RUN_IN_THIS_PROFILING_TASK"
+  },
+  "unprofiled_baseline": {
+    "setup_ns": 65768048048,
+    "runs": [
+      {
+        "iteration": 0,
+        "warmup": 1,
+        "generated_tokens": 3,
+        "decode_calls": 2,
+        "ttft_ns": 5009322863,
+        "decode_ns": 1235920885,
+        "committed_tokens": 130,
+        "generation": 84,
+        "context_reprepare": 0,
+        "kv_reset": 1,
+        "tpot_mean_ns": 617960442.5,
+        "tpot_p50_ns": 617960442.5,
+        "tpot_p95_ns": 668713997.15,
+        "decode_tokens_per_s": 1.618226558247699
+      },
+      {
+        "iteration": 1,
+        "warmup": 0,
+        "generated_tokens": 128,
+        "decode_calls": 127,
+        "ttft_ns": 17796429264,
+        "decode_ns": 94490484443,
+        "committed_tokens": 255,
+        "generation": 3584,
+        "context_reprepare": 0,
+        "kv_reset": 1,
+        "tpot_mean_ns": 744019562.5433071,
+        "tpot_p50_ns": 751883229.0,
+        "tpot_p95_ns": 793184140.7,
+        "decode_tokens_per_s": 1.3440506813848636
+      }
+    ],
+    "measured_phases": {
+      "prefill": {
+        "output_count": 1,
+        "interval_ns": 17796429264,
+        "graph_ns": 17729748223,
+        "integrated_ns": 17616100410,
+        "lm_head_ns": 84729115,
+        "glue_ns": 28918698,
+        "graph_calls": 30,
+        "cpu_user_ns": 540268000,
+        "cpu_system_ns": 1211465000,
+        "storage_read_bytes": 1755492352,
+        "minor_faults": 92567,
+        "major_faults": 7877,
+        "hidden_copy_bytes": 1048576,
+        "logits_conversion_bytes": 77791232
+      },
+      "decode": {
+        "output_count": 127,
+        "interval_ns": 94490484443,
+        "graph_ns": 93885084687,
+        "integrated_ns": 83541642192,
+        "lm_head_ns": 9666111818,
+        "glue_ns": 677330677,
+        "graph_calls": 3810,
+        "cpu_user_ns": 2013407000,
+        "cpu_system_ns": 2043124000,
+        "storage_read_bytes": 72753152,
+        "minor_faults": 18925,
+        "major_faults": 17757,
+        "hidden_copy_bytes": 1040384,
+        "logits_conversion_bytes": 77183488
+      }
+    },
+    "decode_host_budget": {
+      "integrated_decoder_graphs": {
+        "total_ns": 83541642192,
+        "mean_ms_per_decode_output": 657.8082062362205,
+        "fraction_of_unprofiled_decode_interval": 0.884127567812347
+      },
+      "lm_head_graph": {
+        "total_ns": 9666111818,
+        "mean_ms_per_decode_output": 76.11111667716536,
+        "fraction_of_unprofiled_decode_interval": 0.10229719823090695
+      },
+      "final_norm_graph": {
+        "total_ns": 677330677,
+        "mean_ms_per_decode_output": 5.333312417322835,
+        "fraction_of_unprofiled_decode_interval": 0.00716824218854111
+      },
+      "outside_all_graph_execute": {
+        "total_ns": 605399756,
+        "mean_ms_per_decode_output": 4.766927212598425,
+        "fraction_of_unprofiled_decode_interval": 0.006406991768204961
+      }
+    },
+    "resources_including_warmup": {
+      "integrated_executes": 3668,
+      "integrated_registrations": 114996,
+      "integrated_registration_ns": 61036062681,
+      "append_executes": 0,
+      "attention_executes": 0,
+      "glue_executes": 131,
+      "linear_executes": 131,
+      "hidden_copy_bytes": 3153920,
+      "append_input_copy_bytes": 0,
+      "attention_input_copy_bytes": 0,
+      "attention_output_copy_bytes": 0,
+      "invocation_registrations": 0,
+      "slot_live_handles": 0,
+      "slot_peak_handles": 0,
+      "slot_registrations": 0,
+      "slot_deregistrations": 0,
+      "slot_registration_ns": 0,
+      "slot_deregistration_ns": 0,
+      "intermediate_copies": 0,
+      "staging_copies": 0
+    },
+    "process_memory": {
+      "ar_decode": {
+        "sampled_peak_rss_kib": 2215076,
+        "lifetime_hwm_kib": 2273592,
+        "samples": 97,
+        "interval_ms": 1000,
+        "pid": 17692
+      },
+      "ar_postrun": {
+        "sampled_peak_rss_kib": 2118980,
+        "lifetime_hwm_kib": 2273592,
+        "samples": 7,
+        "interval_ms": 1000,
+        "pid": 17692
+      },
+      "ar_prefill": {
+        "sampled_peak_rss_kib": 2253572,
+        "lifetime_hwm_kib": 2273592,
+        "samples": 20,
+        "interval_ms": 1000,
+        "pid": 17692
+      },
+      "ar_warmup_decode": {
+        "sampled_peak_rss_kib": 2194592,
+        "lifetime_hwm_kib": 2195360,
+        "samples": 3,
+        "interval_ms": 1000,
+        "pid": 17692
+      },
+      "ar_warmup_prefill": {
+        "sampled_peak_rss_kib": 2193312,
+        "lifetime_hwm_kib": 2194328,
+        "samples": 7,
+        "interval_ms": 1000,
+        "pid": 17692
+      },
+      "cleanup": {
+        "sampled_peak_rss_kib": 40188,
+        "lifetime_hwm_kib": 2273592,
+        "samples": 1,
+        "interval_ms": 1000,
+        "pid": 17692
+      },
+      "inference": {
+        "sampled_peak_rss_kib": 81656,
+        "lifetime_hwm_kib": 1231388,
+        "samples": 2,
+        "interval_ms": 1000,
+        "pid": 17692
+      },
+      "prepare": {
+        "sampled_peak_rss_kib": 1209112,
+        "lifetime_hwm_kib": 1231388,
+        "samples": 67,
+        "interval_ms": 1000,
+        "pid": 17692
+      }
+    },
+    "memory_scope": "CPU process /proc measurements, not total system plus DSP memory"
+  },
+  "qnn_profile": {
+    "runs": [
+      {
+        "iteration": 0,
+        "warmup": 1,
+        "generated_tokens": 3,
+        "decode_calls": 2,
+        "ttft_ns": 4874782655,
+        "decode_ns": 2108921509,
+        "committed_tokens": 130,
+        "generation": 84,
+        "context_reprepare": 0,
+        "kv_reset": 1,
+        "tpot_mean_ns": 1054460754.5,
+        "tpot_p50_ns": 1054460754.5,
+        "tpot_p95_ns": 1152167543.15,
+        "decode_tokens_per_s": 0.9483520327640605
+      },
+      {
+        "iteration": 1,
+        "warmup": 0,
+        "generated_tokens": 128,
+        "decode_calls": 127,
+        "ttft_ns": 19011191972,
+        "decode_ns": 132475009689,
+        "committed_tokens": 255,
+        "generation": 3584,
+        "context_reprepare": 0,
+        "kv_reset": 1,
+        "tpot_mean_ns": 1043110312.511811,
+        "tpot_p50_ns": 1048917760.0,
+        "tpot_p95_ns": 1097894171.4,
+        "decode_tokens_per_s": 0.9586713773272921
+      }
+    ],
+    "measured_phases": {
+      "prefill": {
+        "output_count": 1,
+        "decoder_graph_calls": 28,
+        "all_graph_calls": 30,
+        "token_intervals_ns": 19011191972,
+        "qnn_host_wall_ns": 18899613953,
+        "integrated_host_wall_ns": 18788937026,
+        "lm_head_host_wall_ns": 82074375,
+        "final_norm_host_wall_ns": 28602552,
+        "profile_collection_ns": 9542549,
+        "os_counters": {
+          "cpu_user_ns": 508312000,
+          "cpu_system_ns": 1265969000,
+          "storage_read_bytes": 1764294656,
+          "minor_faults": 94942,
+          "major_faults": 8457
+        },
+        "node_work_groups": [
+          {
+            "scope_category": "accelerator_cycles",
+            "unit": 3,
+            "tree_ordinal_within_invocation": 0,
+            "unit_name": "cycles",
+            "invocation_groups": 28,
+            "leaf_node_count": 812,
+            "work_by_category": {
+              "projection": 22132196,
+              "mlp": 1744607200,
+              "encode_append_attention": 4180394407,
+              "other_glue": 2025599818,
+              "conversions_layout_io": 323008175,
+              "unknown": 0
+            },
+            "leaf_node_work_sum": 8295741796,
+            "work_share_by_category": {
+              "projection": 0.0026678983681328646,
+              "mlp": 0.2103015309422005,
+              "encode_append_attention": 0.5039205064236307,
+              "other_glue": 0.24417344076170425,
+              "conversions_layout_io": 0.03893662350433164,
+              "unknown": 0.0
+            }
+          }
+        ],
+        "sdk_event_observations": [
+          {
+            "category": "hvx_threads",
+            "unit_name": "count",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 224
+          },
+          {
+            "category": "deinit_host_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 572914
+          },
+          {
+            "category": "deinit_htp_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 482805
+          },
+          {
+            "category": "deinit_accelerator",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 479607
+          },
+          {
+            "category": "context_host_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 386688
+          },
+          {
+            "category": "context_htp_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 324771
+          },
+          {
+            "category": "context_accelerator",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 286054
+          },
+          {
+            "category": "host_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 13609888
+          },
+          {
+            "category": "htp_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 13496399
+          },
+          {
+            "category": "yield_count",
+            "unit_name": "count",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 0
+          },
+          {
+            "category": "vtcm_acquire",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 78068
+          },
+          {
+            "category": "resource_power_up",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 370957
+          },
+          {
+            "category": "accelerator_cycles",
+            "unit_name": "cycles",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 8295741796
+          },
+          {
+            "category": "accelerator_including_wait",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 12722590
+          },
+          {
+            "category": "accelerator_excluding_wait",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 12692230
+          },
+          {
+            "category": "execute",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 28,
+            "observed_value_sum": 18787120
+          }
+        ],
+        "not_reported_sdk_categories": [
+          "queue_wait",
+          "preprocess",
+          "device",
+          "postprocess",
+          "accelerator_misc",
+          "yield_release",
+          "yield_wait",
+          "yield_restore",
+          "node_wait",
+          "node_overlap",
+          "node_wait_overlap",
+          "node_resource_mask",
+          "critical_background_op",
+          "wait_background_op",
+          "critical_path_cycles"
+        ],
+        "load_binary_event_invocations": 28,
+        "reload_observation_scope": "reported QNN events only; absence does not prove no eviction or context cost",
+        "sdk_observation_scope": "separate units/depth; values may overlap and must not be summed across categories"
+      },
+      "decode": {
+        "output_count": 127,
+        "decoder_graph_calls": 3556,
+        "all_graph_calls": 3810,
+        "token_intervals_ns": 132475009689,
+        "qnn_host_wall_ns": 128863282631,
+        "integrated_host_wall_ns": 118561464927,
+        "lm_head_host_wall_ns": 9639914788,
+        "final_norm_host_wall_ns": 661902916,
+        "profile_collection_ns": 2371230193,
+        "os_counters": {
+          "cpu_user_ns": 4196287000,
+          "cpu_system_ns": 3348602000,
+          "storage_read_bytes": 71303168,
+          "minor_faults": 18925,
+          "major_faults": 17403
+        },
+        "node_work_groups": [
+          {
+            "scope_category": "accelerator_cycles",
+            "unit": 3,
+            "tree_ordinal_within_invocation": 0,
+            "unit_name": "cycles",
+            "invocation_groups": 3556,
+            "leaf_node_count": 103124,
+            "work_by_category": {
+              "projection": 3685952088,
+              "mlp": 16210218193,
+              "encode_append_attention": 21580911178,
+              "other_glue": 3444371220,
+              "conversions_layout_io": 1100000519,
+              "unknown": 0
+            },
+            "leaf_node_work_sum": 46021453198,
+            "work_share_by_category": {
+              "projection": 0.0800920403825967,
+              "mlp": 0.35223177597756655,
+              "encode_append_attention": 0.4689315455805264,
+              "other_glue": 0.07484273052354821,
+              "conversions_layout_io": 0.023901907535762122,
+              "unknown": 0.0
+            }
+          }
+        ],
+        "sdk_event_observations": [
+          {
+            "category": "hvx_threads",
+            "unit_name": "count",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 28448
+          },
+          {
+            "category": "host_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 116459717
+          },
+          {
+            "category": "htp_rpc",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 101937168
+          },
+          {
+            "category": "yield_count",
+            "unit_name": "count",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 0
+          },
+          {
+            "category": "vtcm_acquire",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 10434836
+          },
+          {
+            "category": "resource_power_up",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 1815447
+          },
+          {
+            "category": "accelerator_cycles",
+            "unit_name": "cycles",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 46021453198
+          },
+          {
+            "category": "accelerator_including_wait",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 68415906
+          },
+          {
+            "category": "accelerator_excluding_wait",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 67096781
+          },
+          {
+            "category": "execute",
+            "unit_name": "microseconds",
+            "depth": 0,
+            "event_count": 3556,
+            "observed_value_sum": 118402431
+          }
+        ],
+        "not_reported_sdk_categories": [
+          "queue_wait",
+          "preprocess",
+          "device",
+          "postprocess",
+          "context_host_rpc",
+          "context_htp_rpc",
+          "context_accelerator",
+          "accelerator_misc",
+          "yield_release",
+          "yield_wait",
+          "yield_restore",
+          "deinit_host_rpc",
+          "deinit_htp_rpc",
+          "deinit_accelerator",
+          "node_wait",
+          "node_overlap",
+          "node_wait_overlap",
+          "node_resource_mask",
+          "critical_background_op",
+          "wait_background_op",
+          "critical_path_cycles"
+        ],
+        "load_binary_event_invocations": 0,
+        "reload_observation_scope": "reported QNN events only; absence does not prove no eviction or context cost",
+        "sdk_observation_scope": "separate units/depth; values may overlap and must not be summed across categories"
+      }
+    },
+    "per_node_cycle_work": {
+      "prefill": {
+        "scope": "type3003 leaf nodes only, cycle work not latency",
+        "nodes": {
+          "Input OpId_2 (cycles)": 5852047,
+          "attention_norm_node": 304323408,
+          "attention_norm_2d": 0,
+          "q_proj": 5117523,
+          "k_proj": 2004786,
+          "v_proj": 2206997,
+          "q_proj_4d": 2346006,
+          "k_proj_4d": 984732,
+          "v_proj_4d": 1189466,
+          "q_rope": 495225735,
+          "k_rope": 246544332,
+          "v_cast": 77002900,
+          "encode_attention": 4180394407,
+          "context_cast": 226802388,
+          "context_2d": 318036,
+          "o_proj": 12802890,
+          "o_proj_4d": 0,
+          "residual_norm": 655189803,
+          "mlp_norm_2d": 0,
+          "gate_proj": 42671221,
+          "up_proj": 43753280,
+          "gate_proj_4d": 0,
+          "up_proj_4d": 0,
+          "silu_multiply": 1619835178,
+          "gated_2d": 0,
+          "down_proj": 38347521,
+          "down_proj_4d": 0,
+          "output_residual": 324316540,
+          "Output OpId_3 (cycles)": 8512600
+        },
+        "total_cycles": 8295741796
+      },
+      "decode": {
+        "scope": "type3003 leaf nodes only, cycle work not latency",
+        "nodes": {
+          "Input OpId_2 (cycles)": 761529145,
+          "attention_norm_node": 759812184,
+          "attention_norm_2d": 0,
+          "q_proj": 1474454117,
+          "k_proj": 851823205,
+          "v_proj": 889687386,
+          "q_proj_4d": 4811312,
+          "k_proj_4d": 5766239,
+          "v_proj_4d": 7069225,
+          "q_rope": 1075498549,
+          "k_rope": 518544885,
+          "v_cast": 81410598,
+          "encode_attention": 21580911178,
+          "context_cast": 157313284,
+          "context_2d": 2680379,
+          "o_proj": 469987380,
+          "o_proj_4d": 0,
+          "residual_norm": 896545302,
+          "mlp_norm_2d": 0,
+          "gate_proj": 3844140746,
+          "up_proj": 4502509358,
+          "gate_proj_4d": 0,
+          "up_proj_4d": 0,
+          "silu_multiply": 4025513255,
+          "gated_2d": 0,
+          "down_proj": 3838054834,
+          "down_proj_4d": 0,
+          "output_residual": 193970300,
+          "Output OpId_3 (cycles)": 79420337
+        },
+        "total_cycles": 46021453198
+      }
+    },
+    "diagnostic_overhead_observations": [
+      {
+        "iteration": 1,
+        "baseline_ttft_ns": 17796429264,
+        "profiled_ttft_ns": 19011191972,
+        "baseline_tpot_mean_ns": 744019562.5433071,
+        "profiled_tpot_mean_ns": 1043110312.511811,
+        "ttft_observed_difference_ns": 1214762708,
+        "tpot_observed_difference_ns": 299090749.96850395,
+        "scope": "diagnostic overhead observation, not a performance ranking or causal profiler cost"
+      }
+    ],
+    "all_invocations_have_one_type3003_leaf_tree": true,
+    "unknown_node_work_cycles": 0
+  },
+  "next_investigation": [
+    {
+      "priority": 1,
+      "target": "Encode-and-Append + Attention",
+      "evidence": "Largest detailed leaf-node work category; internal encode/unpack/QK/softmax/PV timing not yet collected."
+    },
+    {
+      "priority": 2,
+      "target": "MLP projections and SiLU/Multiply",
+      "evidence": "Decode MLP 35.223% cycle work; prefill SiLU/Multiply alone 19.526% cycle work."
+    },
+    {
+      "priority": 3,
+      "target": "Power/clock/resource state and LM head",
+      "evidence": "Warmup versus measured TTFT diverges without increased leaf cycles; clock cause unproven. LM head host wall 76.111 ms/decode output is separately observed."
+    }
+  ],
+  "final_source_control_recheck": {
+    "status": "PASS_FINAL_SOURCE_NUMERICAL_AND_POLICY_RECHECK",
+    "scope": "Separate final-native unprofiled control; does not replace the older native paired QNN profiling data or establish speedup/regression",
+    "provenance": {
+      "control": {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/final-control-128",
+        "metrics_sha256": "5be9d08bc8ba9b87dc0cbd15ca180f509234b8068f512f29a365829c3560d757",
+        "raw_evidence_sha256": {
+          "ar_000_tokens.i32": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+          "ar_001_kv.bin": "335b4b9211ab7782ec1b01937fba1283909f42679de199f427f36cddf198ce36",
+          "ar_001_tokens.i32": "537a9713f847f451e8af6c83985f727992e9f7c07c94e0db1dfc67ccbde4bfc6",
+          "native.log": "29e138d4bc05aeaffef1a4538bef65a81926b5168948230f8eb1484c85c3eb38",
+          "profile.log": "5a2230c05e3713cebf6eb4884fb1b80842b8ecb3b6c23e21114475bd08d9c1f4",
+          "session.jsonl": "b7a3f6f83ac66de3a5d2d7d292bc537469e8cbf502a6c32484f9fa8ec09a2c2b",
+          "settings.json": "e2ff5270d2263ec4a3a873e2c08fdb58ce617cef74696e247f1320d293120fd7",
+          "thermal.jsonl": "8cd52202a5100077d0242dfb21988a541c4c8d292fd050affdde1d0ad33b0bce"
+        }
+      },
+      "logits_diagnostic": {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/final-control-diag",
+        "metrics_sha256": "082384a9eebc421df1506c527a811ebbafcde7116f35cf8abc5eb3caa5627c0d",
+        "raw_evidence_sha256": {
+          "ar_000_kv.bin": "91a2f7fa9bde07040b91a5f84c818d527247536ab59432f01d505cdd1ca8c9b9",
+          "ar_000_tokens.i32": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+          "ar_000_token_000_logits.f32": "8bad0505e7742cb2cc65bb99d9da6ee7662f4d044ee22da743e6cb5583c22286",
+          "ar_000_token_001_logits.f32": "36a29e790bec1ba4a8d7ad03fa6fc5488f2d3072c56eb1c1613da9aaf6a2b243",
+          "ar_000_token_002_logits.f32": "ceaf9183d1a7cae906cc7d0795019aff617a3e98a2f99f0864956481b68d1e2f",
+          "native.log": "5905f01a1de6438b2c1a0e3816a8684f21752ead2ae5b56c0c003e7d4e942b23",
+          "profile.log": "eee485dd87f9ecf01adb460e3831f893900ce46b83480d4bd1ef3096df795b09",
+          "session.jsonl": "d3c980fbb811dfd902e8166e0d5f4a984794e6f22b8efb17ebf8658a10ba2bf6",
+          "settings.json": "80e1c4f24bc792ce6904300fe9ebb041f437b60f055b9842c775c5bfa3ca2f5f",
+          "thermal.jsonl": "fb3c16bb8dc01483b31c5a056044a1bdad3a8e1a50d1693f8a00bdbab5840a96"
+        }
+      },
+      "runner_sha256": "a6b46bfc9c39070cb2c16b7065ff21799ecfca78d034e26accc2f6310d47f17b",
+      "native_sources_sha256": {
+        "device/runtime/turboquant_full_model.cpp": "6ada8dba240f0fc7c3f3cf5d20ce7b8357172cdc1cd7b82aaf75caf284e338e5",
+        "device/runtime/benchmark_metrics.h": "1e4e1db3e7643525245238c77d374fa761a16af59cd0bf1ee98ec0aeb8cb0de9",
+        "device/tq_graph_residency.h": "4540679ab748b338863b465966a1125680a5fa671061355a9f32b30c91e26ed8",
+        "device/tq_mem_registration.h": "3cf6e2c721eae13645482aea5e3a300a026fa7a5f0ce3e4a94a0d3c95ceee657",
+        "device/tq_kv_append_htp.cpp": "9dc8d1246662a0df7f32e7999f917813b8224214be215210de427908674ee634",
+        "device/tq_kv_append_slots_api.h": "3c08a27e78b481b4989f357629237f926ab6ea80ecf73cfb7ad42cdcaa6ba723",
+        "device/tq_decode_attention_htp.cpp": "2c70a0bc5cc81cecf5b5d3c895070c38dfcfcfff59330d2a6de3eed1ea9c01b8",
+        "device/tq_encode_append_attention_slots.h": "e99ccc39fd7d0d5fee6bd874a4c7d75acdcdeb9e5a72049dd45d3e87a2b552ea",
+        "device/tq_decoder_resident_htp.cpp": "3b7f09ff6c446fa24e51d7b0a17b2bd5793989b89e831c65dd69b1399b00a451",
+        "device/tq_decoder_resident_api.h": "de794ed2c043909d743f0f2c58f706310b221d20c51e86ee0a77a07fd461c5ba",
+        "device/tq_decoder_layer_htp.cpp": "a4e7aa010a60c3bb0dc97064aae62f7b6d6c0b4c3cea7e56b7ab447ea6e742c7",
+        "device/tq_decoder_layer_api.h": "d1834fc9e369583eef3e0ee6ab26ecbad2f15189b60798794685a18f13a37f49",
+        "device/turboquant_custom_op_api.h": "c3e4300a5fbad5b87f973554da99fe29f8c658063dc2080d3b1c4c3c707ed1c1"
+      },
+      "package_receipt_sha256": "1447c201c6aeef1cec1c02b0b8debcb41b0061d02d6829da0d0205f819272a1e",
+      "stage_receipt_sha256": "7f4fd3e4ed8b7548d9385ebde7f6b20229f1d4efd8ca810004235e3d2f64a653"
+    },
+    "comparison_with_original_unprofiled_control": {
+      "same_model_prompt_contexts": true,
+      "same_package": true,
+      "same_measurement_settings": true,
+      "same_native_binary": false,
+      "changed_native_source_sha256": {
+        "device/tq_kv_append_htp.cpp": {
+          "previous": "1b9f39c68edcc82ca4da33ff22ef55a2e61c1d5916da02bd4d17522a440e9e51",
+          "final": "9dc8d1246662a0df7f32e7999f917813b8224214be215210de427908674ee634"
+        }
+      },
+      "source_change": "Opt-in diagnostic logging on adapter-owned backend; control keeps logging option disabled. No math/layout/graph-policy change is claimed.",
+      "warmup_and_128_tokens_full_kv_byte_exact": true,
+      "three_output_all_logits_tokens_full_kv_byte_exact": true
+    },
+    "measurement_settings": {
+      "generated_tokens": 128,
+      "warmup_runs": 1,
+      "warmup_generated_tokens": 3,
+      "measurement_runs": 1,
+      "diagnostic_logits": false,
+      "profile": false,
+      "max_ap": 35,
+      "max_battery": 32.5,
+      "max_skin": 34,
+      "runner_args": [
+        "--graph-residency",
+        "retained",
+        "--graph-retain-count",
+        "4",
+        "--graph-retain-contexts",
+        "7",
+        "--graph-retain-phase",
+        "decode",
+        "--mem-registration",
+        "batched",
+        "--current-slot-registration",
+        "eager"
+      ]
+    },
+    "runs": [
+      {
+        "iteration": 0,
+        "warmup": 1,
+        "generated_tokens": 3,
+        "decode_calls": 2,
+        "ttft_ns": 4955967238,
+        "decode_ns": 1255025104,
+        "committed_tokens": 130,
+        "generation": 84,
+        "context_reprepare": 0,
+        "kv_reset": 1,
+        "tpot_mean_ns": 627512552,
+        "tpot_p50_ns": 627512552,
+        "tpot_p95_ns": 699341645.6,
+        "decode_tokens_per_s": 1.5935936210563642
+      },
+      {
+        "iteration": 1,
+        "warmup": 0,
+        "generated_tokens": 128,
+        "decode_calls": 127,
+        "ttft_ns": 17324156817,
+        "decode_ns": 95686907984,
+        "committed_tokens": 255,
+        "generation": 3584,
+        "context_reprepare": 0,
+        "kv_reset": 1,
+        "tpot_mean_ns": 753440220.3464566,
+        "tpot_p50_ns": 761585052,
+        "tpot_p95_ns": 802884874.6,
+        "decode_tokens_per_s": 1.3272453115658824
+      }
+    ],
+    "setup_ns": 65114502110,
+    "decode_host_budget": {
+      "integrated_decoder_graphs": {
+        "total_ns": 84617928891,
+        "mean_ms_per_decode_output": 666.2829046535434,
+        "fraction_of_unprofiled_decode_interval": 0.8843208613779132
+      },
+      "lm_head_graph": {
+        "total_ns": 9794130519,
+        "mean_ms_per_decode_output": 77.11913794488189,
+        "fraction_of_unprofiled_decode_interval": 0.10235601426934703
+      },
+      "final_norm_graph": {
+        "total_ns": 664075571,
+        "mean_ms_per_decode_output": 5.2289415039370075,
+        "fraction_of_unprofiled_decode_interval": 0.006940088095552648
+      },
+      "outside_all_graph_execute": {
+        "total_ns": 610773003,
+        "mean_ms_per_decode_output": 4.809236244094488,
+        "fraction_of_unprofiled_decode_interval": 0.006383036257187123
+      }
+    },
+    "resources_including_warmup": {
+      "integrated_executes": 3668,
+      "integrated_registrations": 114996,
+      "integrated_registration_ns": 60504572363,
+      "append_executes": 0,
+      "attention_executes": 0,
+      "glue_executes": 131,
+      "linear_executes": 131,
+      "hidden_copy_bytes": 3153920,
+      "append_input_copy_bytes": 0,
+      "attention_input_copy_bytes": 0,
+      "attention_output_copy_bytes": 0,
+      "invocation_registrations": 0,
+      "slot_live_handles": 0,
+      "slot_peak_handles": 0,
+      "slot_registrations": 0,
+      "slot_deregistrations": 0,
+      "slot_registration_ns": 0,
+      "slot_deregistration_ns": 0,
+      "intermediate_copies": 0,
+      "staging_copies": 0
+    },
+    "measured_decode_os_counters": {
+      "cpu_user_ns": 2047520000,
+      "cpu_system_ns": 2166617000,
+      "storage_read_bytes": 76750848,
+      "minor_faults": 18924,
+      "major_faults": 18734
+    },
+    "limits": [
+      "Single measured run, not statistical speedup/regression evidence.",
+      "Earlier detailed QNN profile and old baseline remain a native-identical pair; their work breakdown is not a measurement of this final runner.",
+      "Warmup TTFT 4.955967238 s versus measured 17.324156817 s remains unexplained.",
+      "Internal FARF stage profiling is hardware-diagnostic-blocked and is not represented by this unprofiled control."
+    ]
+  },
+  "internal_kernel_timing": {
+    "status": "HARDWARE_DIAGNOSTIC_BLOCKED",
+    "stage_attribution_complete": false,
+    "implementation_status": "DEFAULT_OFF_EXPERIMENTAL_TIMER_AND_STRICT_PARSER_IMPLEMENTED",
+    "kernel_stage_results_available": false,
+    "latest_failed_attempt": {
+      "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/farf-v2-diag",
+      "native_returncode": 1,
+      "raw_artifacts": {
+        "native.log": {
+          "sha256": "f9b124d9491483b6ee931e4076d28ed674d9c8d087c5b9968b79a48a79898efb",
+          "bytes": 5555
+        },
+        "profile.log": {
+          "sha256": "072663fd4223e8cee474621e1a8c326a676b7f21759d5c9421dca21a0588e161",
+          "bytes": 55046
+        },
+        "kernel.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        },
+        "kernel_log_collection.json": {
+          "sha256": "a0b535dcd3c8a9fc00586972290b0614f866f9229cf57b5ef46c8020fdf31ebf",
+          "bytes": 712
+        },
+        "settings.json": {
+          "sha256": "461042a2d21791ce476e852888fa1e4e8735502e2e16644246572ef3f82acce0",
+          "bytes": 3175679
+        },
+        "session.jsonl": {
+          "sha256": "95fe270b8ad2ae1b97babceef7a631868f4893b090b97692ab9febffd90ccbf1",
+          "bytes": 3843
+        },
+        "thermal.jsonl": {
+          "sha256": "119f90b7af183b7b4ca9483d5ee64987d74aa161d1d5527cd4c1e93d9a7c4f83",
+          "bytes": 11406
+        }
+      },
+      "native_runner_sha256": "a6b46bfc9c39070cb2c16b7065ff21799ecfca78d034e26accc2f6310d47f17b",
+      "native_sources_sha256": {
+        "device/runtime/turboquant_full_model.cpp": "6ada8dba240f0fc7c3f3cf5d20ce7b8357172cdc1cd7b82aaf75caf284e338e5",
+        "device/runtime/benchmark_metrics.h": "1e4e1db3e7643525245238c77d374fa761a16af59cd0bf1ee98ec0aeb8cb0de9",
+        "device/tq_graph_residency.h": "4540679ab748b338863b465966a1125680a5fa671061355a9f32b30c91e26ed8",
+        "device/tq_mem_registration.h": "3cf6e2c721eae13645482aea5e3a300a026fa7a5f0ce3e4a94a0d3c95ceee657",
+        "device/tq_kv_append_htp.cpp": "9dc8d1246662a0df7f32e7999f917813b8224214be215210de427908674ee634",
+        "device/tq_kv_append_slots_api.h": "3c08a27e78b481b4989f357629237f926ab6ea80ecf73cfb7ad42cdcaa6ba723",
+        "device/tq_decode_attention_htp.cpp": "2c70a0bc5cc81cecf5b5d3c895070c38dfcfcfff59330d2a6de3eed1ea9c01b8",
+        "device/tq_encode_append_attention_slots.h": "e99ccc39fd7d0d5fee6bd874a4c7d75acdcdeb9e5a72049dd45d3e87a2b552ea",
+        "device/tq_decoder_resident_htp.cpp": "3b7f09ff6c446fa24e51d7b0a17b2bd5793989b89e831c65dd69b1399b00a451",
+        "device/tq_decoder_resident_api.h": "de794ed2c043909d743f0f2c58f706310b221d20c51e86ee0a77a07fd461c5ba",
+        "device/tq_decoder_layer_htp.cpp": "a4e7aa010a60c3bb0dc97064aae62f7b6d6c0b4c3cea7e56b7ab447ea6e742c7",
+        "device/tq_decoder_layer_api.h": "d1834fc9e369583eef3e0ee6ab26ecbad2f15189b60798794685a18f13a37f49",
+        "device/turboquant_custom_op_api.h": "c3e4300a5fbad5b87f973554da99fe29f8c658063dc2080d3b1c4c3c707ed1c1"
+      },
+      "package_receipt_sha256": "3f23009e9f048174b056b1224432d5a7e1df2689b605151e5d9c8e2f26a6577f",
+      "package_receipt": {
+        "artifact_sha256": {
+          "libOpPkgExample_arm.so": "cde5bd499272d9fe82c75fb7c6bc5bb961e13bc9c2ec18dac402329bebd22f3b",
+          "libOpPkgExample_v81skel.so": "02c156446660fbb79cc5f8f42bfe73654f30f3fc185f4d602731eff17f0a2061"
+        },
+        "attention_reconstruction_mode": "hvx",
+        "attention_row_block": 4,
+        "compile_definitions": {
+          "TQ_ATTN_HVX_RECON": 1,
+          "TQ_ATTN_ROW_BLOCK": 4,
+          "TQ_EA_DDR_ONLY": 1,
+          "TQ_KERNEL_DIAGNOSTIC": 1,
+          "TQ_PREFILL_FAST": 0,
+          "TQ_PREFILL_REUSE": 1,
+          "TQ_USE_TENSOR_PROPERTIES": 1
+        },
+        "decoder_attention_memory": "ddr",
+        "kernel_diagnostic": true,
+        "kernel_diagnostic_transport": "farf-v2",
+        "prefill_fast": false,
+        "prefill_kernel_mode": "reuse",
+        "profile_instrumented": false,
+        "schema_version": 1,
+        "source_sha256": {
+          "ExampleOpPackageInterface.cpp": "9ab2cfebd81cb3af02a623baa97e9a304f56345a4d77b4171d854b7e94d39b0a",
+          "ExampleOpPackageMaxPool.cpp": "cb1d2e8e8234cbf63b95bab68a5550f1f91cb78b84f6eb40cdb9686f216ffeb6",
+          "ExampleOpPackageRelu.cpp": "946445c707aacecb985d271cfba32ba044ac3edd0856596f55d65275e98ef6a2",
+          "ExampleOpPackageReluFp16.cpp": "68670ef091273964520bc55fe8750d0205f598d4bf7c7dfeab5e22b51231552a",
+          "ExampleOpPackageSoftmax.cpp": "ce3b6dfcc970855b7a079319005590a623258eec3b84df5a3d5283ecbfa34e19",
+          "qhpi_example_utils.h": "202213e32215ec114d4337a6846b83c3730ce0bab9ee920b8dbc8fbcfe3aeeb3",
+          "tq_decode_attention_fused_op.cpp": "740287f2d5e31e07f294f8a11f0aac4e89672f686006f3654ae512a23759eb00",
+          "tq_decoder_resident_op.cpp": "d4d0a249ea707887fe7a4b28a52eb3aefd60e08091fac8076308e2042913c1ae",
+          "tq_encode_append_attention_fused_op.cpp": "c4b2d7c9c6cec74000ada4dca68208366ec15e5279e1b5dbc6d362d6b40bbaea",
+          "tq_encode_append_attention_state_op.cpp": "976be746987885684ad02452e35739e09cb535e1625ea10d9f38475a68e473d7",
+          "tq_kernel_diagnostic.h": "5425866bcc43f5fbd081f05d8e85bd65e9dfc5ee658626ca040eba6b0102fa6e",
+          "tq_kv_append_fp16_op.cpp": "a1a29c6334fb7d2c1a7e6c66bd486c759cad7edbfbba2744290e3858ffb155bf",
+          "tq_kv_append_tq4_op.cpp": "b674bf3b5ce0a1289bac833f247be042281e13db80044c77f4e55df58a49ff76",
+          "tq_kv_encode_append_allhead_op.cpp": "e3b69b67039b9bbe10ee7eb45e146e57cf00b6c7b91acb5a715f8f0597596ea5",
+          "tq_tq4_raw_kernels.h": "94b288087f48b84b3316a041e6c2b7cfaa7e40f638c0a33d7c3addbd619feee7"
+        }
+      },
+      "deployed_package_file_sha256": {
+        "kv_append/libOpPkgExample_arm.so": "cde5bd499272d9fe82c75fb7c6bc5bb961e13bc9c2ec18dac402329bebd22f3b",
+        "kv_append/libOpPkgExample_v81skel.so": "02c156446660fbb79cc5f8f42bfe73654f30f3fc185f4d602731eff17f0a2061",
+        "kv_attention/libOpPkgExample_arm.so": "cde5bd499272d9fe82c75fb7c6bc5bb961e13bc9c2ec18dac402329bebd22f3b",
+        "kv_attention/libOpPkgExample_v81skel.so": "02c156446660fbb79cc5f8f42bfe73654f30f3fc185f4d602731eff17f0a2061",
+        "libOpPkgExample_v81skel.so": "02c156446660fbb79cc5f8f42bfe73654f30f3fc185f4d602731eff17f0a2061",
+        "turboquant_full_model.farf": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stage_receipt_sha256": "7f4fd3e4ed8b7548d9385ebde7f6b20229f1d4efd8ca810004235e3d2f64a653",
+      "measurement_settings": {
+        "generated_tokens": 3,
+        "warmup_runs": 0,
+        "warmup_generated_tokens": 3,
+        "measurement_runs": 1,
+        "diagnostic_logits": true,
+        "profile": true,
+        "max_ap": 35,
+        "max_battery": 32.5,
+        "max_skin": 34,
+        "runner_args": [
+          "--graph-residency",
+          "retained",
+          "--graph-retain-count",
+          "4",
+          "--graph-retain-contexts",
+          "7",
+          "--graph-retain-phase",
+          "decode",
+          "--mem-registration",
+          "batched",
+          "--current-slot-registration",
+          "eager"
+        ]
+      },
+      "diagnostic_environment_deviation": {
+        "transport": "farf-v2",
+        "adsp_library_path_assignment": "ADSP_LIBRARY_PATH='/data/local/tmp/tq-ar-17b-fused-20260911/runtime_packages/3f23009e9f048174b056b1224432d5a7e1df2689b605151e5d9c8e2f26a6577f-a5a263e8/kv_attention;/data/local/tmp/tq-ar-17b-fused-20260911/runtime_packages/3f23009e9f048174b056b1224432d5a7e1df2689b605151e5d9c8e2f26a6577f-a5a263e8/kv_append;/data/local/tmp/tq-ar-17b-fused-20260911/runtime_packages/3f23009e9f048174b056b1224432d5a7e1df2689b605151e5d9c8e2f26a6577f-a5a263e8;/data/local/tmp/tq-ar-17b-fused-20260911;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp'",
+        "adsp_path_separator": ";",
+        "ordinary_path_separator": ":",
+        "same_search_directories_and_order": true,
+        "note": "diagnostic transport changes the ADSP path delimiter; not a latency-only intervention"
+      },
+      "collection_receipt": {
+        "schema_version": 1,
+        "transport": "adb-logcat-farf-v2",
+        "command": [
+          "/mnt/c/adb/adb.exe",
+          "logcat",
+          "-v",
+          "raw",
+          "-T",
+          "2026-05-31 11:10:17.372",
+          "-e",
+          "TQ_KERNEL_DIAG"
+        ],
+        "device_start_timestamp": "2026-05-31 11:10:17.372",
+        "started_unix_ns": 1789085768854999300,
+        "ended_unix_ns": 1789085777029631700,
+        "started_monotonic_ns": 115123268481927,
+        "ended_monotonic_ns": 115131443113306,
+        "drain_grace_seconds": 1,
+        "filtered_record_lines": 0,
+        "stderr_bytes": 0,
+        "errors": [
+          "collector captured no kernel records"
+        ],
+        "returncode": -15,
+        "success": false,
+        "kernel_log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "metrics_json_created": false,
+      "successful_integrated_layers": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "failed_execute": {
+        "layer": 5,
+        "position": 0,
+        "rows": 128,
+        "sequence_length": 128,
+        "level": 2,
+        "graph_ns": 723820156,
+        "status": 5005
+      },
+      "observed_qnn_error_codes": [
+        5005,
+        8003,
+        1002
+      ],
+      "persistent_weights_allocation_error_present": true,
+      "root_cause": "UNRESOLVED: resource errors are observed, but logging/relay configuration versus resource-state/instrumentation causes were not isolated",
+      "kernel_records": 0,
+      "full_logits_tokens_kv_gate": "NOT_REACHED"
+    },
+    "earlier_attempts": [
+      {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/kernel-diag",
+        "status": "NO_INTERNAL_KERNEL_RECORDS_NOT_A_COMPLETION",
+        "raw_artifacts": {
+          "native.log": {
+            "sha256": "41f9cdab87eecad1a9668fae450202673a663b2dac47b35ab6fd75bec7369a01",
+            "bytes": 8943
+          },
+          "profile.log": {
+            "sha256": "a1c81da7ce4a13f745d46beaf4ceba76d09253429c11a13408a369aceb5f45fa",
+            "bytes": 617370
+          },
+          "settings.json": {
+            "sha256": "3db92b4928d4f701bc509208860a613f1dcde87c4f8fce2edf45650c47311595",
+            "bytes": 3174628
+          },
+          "session.jsonl": {
+            "sha256": "1aa7ac366c9627257f7c5a112d18412dd085421e2c59039cc23aef036b4bc0d8",
+            "bytes": 3813
+          },
+          "thermal.jsonl": {
+            "sha256": "690ee08831dd74bd45cc35962255dde08dfeb655c1361ebda9f318e797cbe79e",
+            "bytes": 15211
+          },
+          "metrics.json": {
+            "sha256": "8a6e0c99ab88778b791d23be67ad89af93c00f21b964882e9b3dc8d16b1bb809",
+            "bytes": 7297
+          }
+        },
+        "native_runner_sha256": "782a30d12a96abdcb6a32971f6cb3c95a4aeb53ddcbf13aaf6a607f1b026e6ed",
+        "package_receipt_sha256": "7f12d5fbb76e73cd7e7e7abc24338b3c62e7af5959e11f917d744cd43bb67a70",
+        "kernel_marker_records": 0,
+        "metrics_json_exists": true,
+        "metrics_if_present_proves_internal_timing": false,
+        "mapping_8003_warning_present": false
+      },
+      {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/logger-kernel-diag",
+        "status": "NO_INTERNAL_KERNEL_RECORDS_NOT_A_COMPLETION",
+        "raw_artifacts": {
+          "native.log": {
+            "sha256": "a46d0892feef20feae53a727d3d8fad272a86c3022a21f6a01f7e3cf6049e1b5",
+            "bytes": 8937
+          },
+          "profile.log": {
+            "sha256": "322087def782939f75caf9bc1b25ff05a102d1f5939f4beb6afd8a23605a6f9e",
+            "bytes": 617158
+          },
+          "settings.json": {
+            "sha256": "0afa2e4549220d3497f995cd776d5f318b8f70a726526e908e363ffbd8406e58",
+            "bytes": 3174655
+          },
+          "session.jsonl": {
+            "sha256": "58c6edfc1f27cc502994054cb4bd9dfd790ea295783ea80d3771bf3a5caf47d9",
+            "bytes": 3840
+          },
+          "thermal.jsonl": {
+            "sha256": "e796573482cfe355861b6310c5d9f59b2ac6917a2908f45014413c8d4d0bb83b",
+            "bytes": 15214
+          }
+        },
+        "native_runner_sha256": "8ad7de149128dc7e08f571a17bd6bc46b6b12f482d92e9c2c7c81458cbbc9749",
+        "package_receipt_sha256": "7f12d5fbb76e73cd7e7e7abc24338b3c62e7af5959e11f917d744cd43bb67a70",
+        "kernel_marker_records": 0,
+        "metrics_json_exists": false,
+        "metrics_if_present_proves_internal_timing": false,
+        "mapping_8003_warning_present": false
+      },
+      {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/shared-kernel-diag",
+        "status": "NO_INTERNAL_KERNEL_RECORDS_NOT_A_COMPLETION",
+        "raw_artifacts": {
+          "native.log": {
+            "sha256": "cdd7fe0be3266ec6122ac2987338e8a4bd222fad7934adfbfb410e52ef761ccf",
+            "bytes": 8940
+          },
+          "profile.log": {
+            "sha256": "719cacfdac5c7bf827ce8112350fc37f930cdd7dba9ce9ea34e63948d8f2fff1",
+            "bytes": 619912
+          },
+          "settings.json": {
+            "sha256": "fa0b518446de98791b6c85f1725a47c7a0ad4b01d4a782e8af6c63ffb823b8fa",
+            "bytes": 3174655
+          },
+          "session.jsonl": {
+            "sha256": "561ee33f9fe19ef1d7afa7bced94a98326481fdc78d74ff51219de83c1784006",
+            "bytes": 3840
+          },
+          "thermal.jsonl": {
+            "sha256": "635f91765b5ae9476357ed5e001f944a0bd8ee1305b46b0786940b4291274baa",
+            "bytes": 15209
+          }
+        },
+        "native_runner_sha256": "a6b46bfc9c39070cb2c16b7065ff21799ecfca78d034e26accc2f6310d47f17b",
+        "package_receipt_sha256": "7f12d5fbb76e73cd7e7e7abc24338b3c62e7af5959e11f917d744cd43bb67a70",
+        "kernel_marker_records": 0,
+        "metrics_json_exists": false,
+        "metrics_if_present_proves_internal_timing": false,
+        "mapping_8003_warning_present": true
+      }
+    ],
+    "post_diagnostic_control": {
+      "status": "PASS_ORDINARY_CONTROL_NUMERICAL_RECOVERY_ONLY",
+      "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/post-diagnostic-control",
+      "metrics_sha256": "581f26d839c18dacfaa83ddf079f80088a657d2b72e6d090c351a19524e51ab8",
+      "raw_evidence_sha256": {
+        "ar_000_kv.bin": "91a2f7fa9bde07040b91a5f84c818d527247536ab59432f01d505cdd1ca8c9b9",
+        "ar_000_tokens.i32": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+        "ar_000_token_000_logits.f32": "8bad0505e7742cb2cc65bb99d9da6ee7662f4d044ee22da743e6cb5583c22286",
+        "ar_000_token_001_logits.f32": "36a29e790bec1ba4a8d7ad03fa6fc5488f2d3072c56eb1c1613da9aaf6a2b243",
+        "ar_000_token_002_logits.f32": "ceaf9183d1a7cae906cc7d0795019aff617a3e98a2f99f0864956481b68d1e2f",
+        "native.log": "f946e33ec7fdd4082b357faf836b35e090f0da7dd174142dc82d400ed9bb20bf",
+        "profile.log": "c7aa3d292bd92659cbeafdc62fa34bb0d50a75d3fff581531fbeefc76fb8e48a",
+        "session.jsonl": "74d4e15094783b3483a343ca07dd620f5fa5a7159316ea86f66f27fdee4021e8",
+        "settings.json": "594699ad06a91fc59a43d7403ef19f026493d058b08e093dfa39bed433389082",
+        "thermal.jsonl": "60df5c156a39d00ea4eddaf358746c25e66dca35ebace0de5daceefe1f6bb5fc"
+      },
+      "native_runner_sha256": "a6b46bfc9c39070cb2c16b7065ff21799ecfca78d034e26accc2f6310d47f17b",
+      "package_receipt_sha256": "1447c201c6aeef1cec1c02b0b8debcb41b0061d02d6829da0d0205f819272a1e",
+      "stage_receipt_sha256": "7f4fd3e4ed8b7548d9385ebde7f6b20229f1d4efd8ca810004235e3d2f64a653",
+      "reference": {
+        "directory": "/mnt/d/TurboQuant-QNN/stages/decoder-profile-20260911.dtcdS3/final-control-diag",
+        "metrics_sha256": "082384a9eebc421df1506c527a811ebbafcde7116f35cf8abc5eb3caa5627c0d"
+      },
+      "native_returncode": 0,
+      "same_native_model_prompt_contexts_package_policy_as_final_control_diagnostic": true,
+      "qnn_profiling": false,
+      "kernel_instrumentation": false,
+      "diagnostic_logits": true,
+      "generated_outputs": 3,
+      "decode_calls": 2,
+      "integrated_graph_executes": 84,
+      "all_graph_calls": 90,
+      "numerical_gate": "ALL_THREE_LOGITS_TOKENS_AND_FULL_KV_BYTE_EXACT",
+      "numerical_runs": [
+        {
+          "iteration": 0,
+          "warmup": 0,
+          "tokens": [
+            304,
+            220,
+            17
+          ],
+          "tokens_sha256": "951a331551125c9ef99f0edb8908fa078bc3a0c5dfaec13c45447f1badaa90b7",
+          "kv_sha256": "91a2f7fa9bde07040b91a5f84c818d527247536ab59432f01d505cdd1ca8c9b9",
+          "kv_bytes": 30279680,
+          "logits_sha256": [
+            "8bad0505e7742cb2cc65bb99d9da6ee7662f4d044ee22da743e6cb5583c22286",
+            "36a29e790bec1ba4a8d7ad03fa6fc5488f2d3072c56eb1c1613da9aaf6a2b243",
+            "ceaf9183d1a7cae906cc7d0795019aff617a3e98a2f99f0864956481b68d1e2f"
+          ]
+        }
+      ],
+      "timing_eligible": false,
+      "scope": "Ordinary path remains numerically correct after the failed internal diagnostic; not a warmed TTFT/TPOT result and does not resolve the internal logging/resource blocker."
+    },
+    "next_safe_diagnostic": "Separate small DSP logging canary before another full-model internal-timer run; no further full-model timer retries were performed after this failure.",
+    "nonclaims": [
+      "QNN node/category diagnostics remain complete; internal encode/unpack/QK/softmax/PV timing does not.",
+      "Empty kernel.log does not identify whether logging setup or resource failure caused missing records.",
+      "Mapping8003 warnings existed in an earlier shared-backend attempt; FARF is not established as the cause of allocation failure.",
+      "Earlier kernel-diag metrics.json must not be treated as proof of completed kernel substage profiling.",
+      "A current-shell DSP_LIBRARY_PATH-unset observation is not retrospective environment provenance and is not used as a causal conclusion."
+    ]
+  },
+  "limits": [
+    "Node work shares are not wall-time shares; alternate trees and units are separate.",
+    "RPC, accelerator and resource event observations can be inclusive/overlapping.",
+    "Host-minus-accelerator difference is not attributed to dispatch or memory.",
+    "LM head/final norm have host timers only; detailed QNN events cover decoder layers.",
+    "Detailed profiling changes timing; collection is counted separately but create/free are not isolated.",
+    "Storage reads are not DRAM traffic; input/output nodes are not measured copy bytes.",
+    "Load-binary events do not provide complete eviction/context-switch observability.",
+    "Same launch thresholds do not establish equal DVFS clocks or statistical significance.",
+    "A permitted package change prevents isolating QNN-profiler-only overhead.",
+    "Measured baseline TTFT 17.796 s versus same-process warmup 5.009 s remains unexplained; clock/power/memory causes are not established.",
+    "Prefill load/deinit events are present; decode absence does not establish zero eviction. Context reprepare=0 observes application calls only.",
+    "Explicit copy/FP16-to-FP32 conversion counters are logical instrumented byte counts, not complete memory traffic or DRAM bandwidth.",
+    "Process CPU time can overlap HTP waits/work and must not be added to graph wall time.",
+    "Eager integrated registrations are cumulative 114996, registration wall is part of setup, and warmup is included in resource summary.",
+    "Only one measured run per condition; no statistical performance ranking, power/energy claim or new PPL result."
+  ]
+}

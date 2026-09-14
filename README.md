@@ -104,6 +104,21 @@ baseline**으로 구분합니다. 1.7B의 메모리 여유를 이용해 graph �
 현재 1.7B 성능 기준은 검증된 Fused 경로입니다. 새 1.7B Separate companion은
 교차-plan KV/logit 검증 미통과로 진단 전용이며, 일반 시간 측정은 차단합니다.
 
+[1.7B KV 복원·Prefill·핸들 최적화 실측](benchmarks/qwen3-1.7b-kernel-optimization-20260911.md)은
+같은 Context 구성을 유지한 별도 실험입니다. 단일 관측에서 복원 벡터화의 TPOT는
+1.14 → 0.74초/token이며, Prefill 최적화까지 적용한 eager 설정은 0.73초/token입니다.
+같은 커널의 rolling 설정은 준비 시간을 67.46 → 4.41초로 줄이지만 TPOT는
+0.82초/token으로 늘어납니다. 생성 속도와 초기 준비 시간용 설정을 구분하며,
+기존 기본값·4B 대표 품질 baseline은 변경하지 않았습니다.
+
+[Decoder 내부 병목 진단](docs/decoder-benchmark.md#decoder-bottleneck-diagnostics)은
+비계측 TTFT/TPOT와 별도로 Projection·MLP·Encode/Attention의 QNN 노드 비용을
+분류합니다. [실측 보고서](benchmarks/qwen3-1.7b-decoder-bottleneck-20260911.md)에
+QNN 계측·비계측의 수치 일치와 미확인 비용을 구분해 기록했습니다.
+선택적 내부 커널 계측은 기본 비활성인 실험 기능이며 실기기 검증은 아직
+미완료입니다. 모든 계측 실행은 일반 성능 표에서 제외하고,
+노드 cycle 비중은 TPOT 비중과 구분합니다.
+
 CPU reference는 TurboQuant Algorithm 1을 따르며, Algorithm 2에서 제안한
 QJL residual correction의 orthogonal 변형도 제공합니다. 또한 향후 HTP custom
 operation으로 옮기기 쉬운 signed Walsh-Hadamard 변형을 포함합니다.
